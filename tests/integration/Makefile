@@ -45,13 +45,14 @@ endgroup =
 endif
 
 BACKENDS := redis redis-deprecated memcached memcached-deprecated s3 azblob webdav basedirs multilevel multilevel-chain
-TOOLS := gcc clang cmake cmake-modules cmake-modules-v4 autotools coverage zstd file-prefix-map thinlto
+TOOLS := gcc clang clang-tidy cmake cmake-modules cmake-modules-v4 autotools coverage zstd file-prefix-map thinlto
 
 # Map backends to their compose profiles
 PROFILES_autotools := autotools
 PROFILES_azblob := azblob
 PROFILES_basedirs := basedirs redis memcached s3 azblob webdav
 PROFILES_clang := clang
+PROFILES_clang-tidy := clang-tidy
 PROFILES_cmake := cmake
 PROFILES_cmake-modules := cmake-modules
 PROFILES_cmake-modules-v4 := cmake-modules-v4
@@ -74,6 +75,7 @@ SERVICES_autotools :=
 SERVICES_azblob := azurite azurite-setup
 SERVICES_basedirs := redis memcached silo silo-setup azurite azurite-setup webdav
 SERVICES_clang :=
+SERVICES_clang-tidy :=
 SERVICES_cmake :=
 SERVICES_cmake-modules :=
 SERVICES_cmake-modules-v4 :=
@@ -109,6 +111,7 @@ help:
 	@echo "Compiler Integration Tests:"
 	@echo "  make test-gcc                Run GCC compiler test"
 	@echo "  make test-clang              Run Clang compiler test"
+	@echo "  make test-clang-tidy         Run clang-tidy test"
 	@echo ""
 	@echo "Build System Tests:"
 	@echo "  make test-cmake              Run CMake integration test"

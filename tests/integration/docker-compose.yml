@@ -277,6 +277,16 @@ services:
       - test
       - clang
 
+  test-clang-tidy:
+    <<: *test-runner
+    image: docker.io/silkeh/clang:21-trixie
+    entrypoint: /sccache/tests/integration/scripts/test-clang-tidy.sh
+    environment:
+      <<: *common-env
+    profiles:
+      - test
+      - clang-tidy
+
   test-thinlto:
     <<: *test-runner
     image: docker.io/silkeh/clang:21-trixie
