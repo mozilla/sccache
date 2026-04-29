@@ -234,6 +234,8 @@ Note that some env variables may need sccache server restart to take effect.
 * `SCCACHE_ERROR_LOG` path to a file where sccache will log errors
 * `SCCACHE_ERROR_LOG_MAX_SIZE` maximum size of the `SCCACHE_ERROR_LOG` file before it is rotated to `<file>.1`, as a byte count or a size with a K/M/G/T suffix (e.g. `10M`); overrides `error_log_max_size` from the configuration file
 * `SCCACHE_LOG` log level, accepting standard env_logger values, see [env_logger documentation](https://docs.rs/env_logger/latest/env_logger/#enabling-logging) for details
+* `SCCACHE_REQUEST_TIMEOUT_SECS` configurable timeout for requests sent by the Http Client.
+* `SCCACHE_CONNECT_TIMEOUT_SECS` configurable timeout for how long a Http Client will try to connect.
 
 ### cache configs
 
