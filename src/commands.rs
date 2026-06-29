@@ -603,7 +603,7 @@ where
 ///   in which case its copy in compiler's stderr is dropped.
 #[allow(clippy::too_many_arguments)]
 fn handle_compile_result<T>(
-    mut creator: T,
+    creator: T,
     runtime: &mut Runtime,
     response: CompileResponse,
     finished: Option<CompileFinished>,
@@ -636,6 +636,32 @@ where
         }
     }
 
+    run_compiler_locally(
+        creator,
+        runtime,
+        forwarded_notification,
+        exe,
+        cmdline,
+        cwd,
+        stdout,
+        stderr,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_compiler_locally<T>(
+    mut creator: T,
+    runtime: &mut Runtime,
+    forwarded_notification: bool,
+    exe: &Path,
+    cmdline: Vec<OsString>,
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<i32>
+where
+    T: CommandCreatorSync,
+{
     let mut cmd = creator.new_command_sync(exe);
     cmd.args(&cmdline).current_dir(cwd);
     // `spawn` strips the jobserver from the environment, so without this
@@ -1015,7 +1041,29 @@ pub fn run_command(cmd: Command) -> Result<i32> {
                 });
 
             let jobserver = Client::from_env_fifo().unwrap_or_else(Client::new);
-            let conn = connect_or_start_server(&get_addr(), startup_timeout)?;
+            let conn = match connect_or_start_server(&get_addr(), startup_timeout) {
+                Ok(conn) => conn,
+                Err(error) if ignore_all_server_io_errors() => {
+                    eprintln!(
+                        "sccache: warning: failed to connect to or start server, \
+                         compiling locally instead: {error:#}"
+                    );
+                    let mut runtime = new_client_runtime()?;
+                    let exe = which_in(Path::new(&exe), env::var_os("PATH"), &cwd)?;
+                    return run_compiler_locally(
+                        ProcessCommandCreator::new(&jobserver),
+                        &mut runtime,
+                        false,
+                        &exe,
+                        cmdline,
+                        &cwd,
+                        &mut io::stdout(),
+                        &mut io::stderr(),
+                    )
+                    .context("failed to execute compiler locally");
+                }
+                Err(error) => return Err(error),
+            };
             // One compile needs no worker threads of its own: starting two in
             // every invocation cost about 1ms per cache hit. The blocking
             // thread pool still absorbs zstd/zip work.
