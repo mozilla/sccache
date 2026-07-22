@@ -9,7 +9,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, macOS-latest, windows-latest ]
+        # Edera fork: lint on one platform is plenty.
+        os: [ ubuntu-latest ]
         component: [ clippy ]
         include:
           - component: rustfmt
@@ -67,59 +68,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-22.04
-            # Oldest supported version, keep in sync with README.md
-            rustc: "1.91.0"
-            extra_desc: dist-tests
-            extra_args: --no-default-features --features=dist-tests test_dist_
+          # Edera fork: test only the platforms we ship binaries for.
           - os: ubuntu-22.04
             rustc: stable
-            extra_desc: dist-server
-            extra_args: --features=dist-server
-          - os: ubuntu-22.04
-            rustc: stable
-            dtlto: true
-          - os: ubuntu-22.04
-            rustc: beta
-          - os: ubuntu-22.04
-            rustc: nightly
-            allow_failure: true
-            extra_args: --features=unstable
-          - os: ubuntu-22.04
-            extra_desc: no-default-features
-            extra_args: --no-default-features
-            allow_failure: true
-          - os: ubuntu-22.04
-            cuda: "11.8"
-            extra_desc: cuda11.8
-          - os: ubuntu-24.04
-            cuda: "12.8"
-            # Oldest supported version, keep in sync with README.md
-            rustc: "1.91.0"
-            extra_desc: cuda12.8
-            build_dir_check: true
-          # # M1 CPU
           - os: macos-15
-          - os: macos-15-intel
-          - os: windows-2022
-            cuda: "12.8"
-            # Oldest supported version, keep in sync with README.md
-            rustc: "1.91.0"
-            notest_cuda_compilers: clang++
-            extra_desc: cuda12.8
-          - os: windows-2022
-            cuda: "12.8"
-            rustc: nightly
-            allow_failure: true
-            extra_args: --features=unstable
-            notest_cuda_compilers: clang++
-            extra_desc: cuda12.8
-          - os: windows-2022
-            cuda: "12.8"
-            rustc: beta
-            notest_cuda_compilers: clang++
-            extra_desc: cuda12.8
-            no_coverage: true
     env:
       RUST_BACKTRACE: 1
       COVERAGE_REPORT_DIR: "target/debug"
@@ -207,44 +159,6 @@ jobs:
           echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"
           ./cargo-nextest nextest --version
 
-      - name: "`grcov` ~ install"
-        if: ${{ ! matrix.no_coverage }}
-        shell: bash
-        run: |
-          GRCOV_VERSION="0.10.8"
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            TARGET="x86_64-pc-windows-msvc"
-            EXT="zip"
-          elif [[ "$RUNNER_OS" == "macOS" && "$RUNNER_ARCH" == "ARM64" ]]; then
-            TARGET="aarch64-apple-darwin"
-            EXT="tar.bz2"
-          elif [[ "$RUNNER_OS" == "macOS" ]]; then
-            TARGET="x86_64-apple-darwin"
-            EXT="tar.bz2"
-          else
-            TARGET="x86_64-unknown-linux-musl"
-            EXT="tar.bz2"
-          fi
-          URL="https://github.com/mozilla/grcov/releases/download/v${GRCOV_VERSION}/grcov-${TARGET}.${EXT}"
-          curl -fsSL "$URL" -o "grcov.${EXT}"
-          # The macos-15 images don't install Rust under ~/.cargo, so the
-          # directory may not exist yet; create it and put it on PATH.
-          BIN_DIR="${CARGO_HOME:-$HOME/.cargo}/bin"
-          mkdir -p "$BIN_DIR"
-          if [[ "$EXT" == "zip" ]]; then
-            unzip -q "grcov.${EXT}" -d "$BIN_DIR"
-          else
-            tar -xjf "grcov.${EXT}" -C "$BIN_DIR"
-          fi
-          echo "$BIN_DIR" >> "$GITHUB_PATH"
-
-      - name: Create config for testing
-        if: ${{ ! matrix.no_coverage }}
-        run: |
-          mkdir -p .cargo
-          echo '[env]
-          LLVM_PROFILE_FILE = { value = "target/debug/coverage/default-%8m.profraw", relative = true }' >> .cargo/config.toml
-
       - if: ${{ matrix.cuda != '' && runner.os == 'Linux' }}
         name: Free disk space for CUDA tests
         run: |
@@ -256,7 +170,6 @@ jobs:
         env:
           CARGO_INCREMENTAL: "0"
           RUSTC_WRAPPER: ""
-          RUSTFLAGS: "-Cinstrument-coverage -Ccodegen-units=1 -Copt-level=0 -Coverflow-checks=off"
 
       # Catches tests that assume intermediates live under target/ (#2520, rust-lang/cargo#16147).
       # A separate target dir keeps this uninstrumented build from replacing the coverage binaries.
@@ -275,36 +188,8 @@ jobs:
         with:
           name: test-${{ matrix.os }}-${{ matrix.rustc || 'stable' }}-${{ matrix.extra_desc }}
 
-  # coverage:
-      - name: Display coverage files
-        if: ${{ ! matrix.no_coverage }}
-        shell: bash
-        run:
-          grcov . -s . --binary-path $BINARY_DIR --output-type files $GRCOV_IGNORE_OPTION $GRCOV_EXCLUDE_OPTION | sort --unique
-
-      - name: Generate coverage data (via `grcov`)
-        if: ${{ ! matrix.no_coverage }}
-        id: coverage
-        shell: bash
-        run: |
-          mkdir -p "${COVERAGE_REPORT_DIR}"
-          grcov . -s . --binary-path $BINARY_DIR --output-type lcov --output-path "${COVERAGE_REPORT_FILE}" --branch $GRCOV_IGNORE_OPTION $GRCOV_EXCLUDE_OPTION
-          echo "report=${COVERAGE_REPORT_FILE}" >> $GITHUB_OUTPUT
-
-      - name: Upload coverage results (to Codecov.io)
-        if: ${{ ! matrix.no_coverage }}
-        uses: codecov/codecov-action@v5
-        with:
-          files: ${{ steps.coverage.outputs.report }}
-          ## flags: IntegrationTests, UnitTests, ${{ steps.vars.outputs.CODECOV_FLAGS }}
-          flags: ${{ steps.vars.outputs.CODECOV_FLAGS }}
-          name: codecov-umbrella-${{ matrix.os }}-rust_${{ matrix.rustc || 'stable' }}-${{ matrix.extra_desc }}
-          fail_ci_if_error: true
-          # verbose: true
-        env:
-          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
-
-
+  # Edera fork: coverage generation/upload removed (no codecov token here,
+  # and fail_ci_if_error blocked the release job via `needs`).
 
   build:
     name: build ${{ matrix.binary || 'sccache' }} ${{ matrix.target }}
@@ -322,43 +207,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Edera fork: build only the targets we ship - the two musl
+          # binaries pinned in build images plus macOS for native host
+          # builds on developer laptops.
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-musl
             container: '{"image": "messense/rust-musl-cross:x86_64-musl"}'
             pgo: true
           - os: ubuntu-22.04
-            target: s390x-unknown-linux-musl
-            container: '{"image": "messense/rust-musl-cross:s390x-musl"}'
-            lto: "false"
-          - os: ubuntu-22.04
-            target: s390x-unknown-linux-gnu
-          - os: ubuntu-22.04
-            target: riscv64gc-unknown-linux-musl
-            container: '{"image": "messense/rust-musl-cross:riscv64gc-musl"}'
-            rustflags: -Ctarget-feature=+crt-static
-          - os: ubuntu-22.04
-            target: loongarch64-unknown-linux-musl
-            container: '{"image": "messense/rust-musl-cross:loongarch64-musl"}'
-            rustflags: -Ctarget-feature=+crt-static
-          - os: ubuntu-22.04
-            binary: sccache-dist
-            extra_args: --no-default-features --features="dist-server"
-            target: x86_64-unknown-linux-musl
-            container: '{"image": "messense/rust-musl-cross:x86_64-musl"}'
-          - os: ubuntu-22.04
             target: aarch64-unknown-linux-musl
             container: '{"image": "messense/rust-musl-cross:aarch64-musl"}'
-          - os: ubuntu-22.04
-            binary: sccache-dist
-            extra_args: --no-default-features --features="dist-server"
-            target: aarch64-unknown-linux-musl
-            container: '{"image": "messense/rust-musl-cross:aarch64-musl"}'
-          - os: ubuntu-22.04
-            target: armv7-unknown-linux-musleabi
-            container: '{"image": "messense/rust-musl-cross:armv7-musleabi"}'
-          - os: ubuntu-22.04
-            target: i686-unknown-linux-musl
-            container: '{"image": "messense/rust-musl-cross:i686-musl"}'
           - os: macos-15
             target: aarch64-apple-darwin
             macosx_deployment_target: 11.0
@@ -367,13 +225,6 @@ jobs:
             target: x86_64-apple-darwin
             macosx_deployment_target: 11.0
             pgo: true
-          - os: windows-2022
-            target: x86_64-pc-windows-msvc
-            rustflags: -Ctarget-feature=+crt-static
-            pgo: true
-          - os: windows-2022
-            target: aarch64-pc-windows-msvc
-            rustflags: -Ctarget-feature=+crt-static
     steps:
       - name: Clone repository
         uses: actions/checkout@v5
