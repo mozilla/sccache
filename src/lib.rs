@@ -43,6 +43,7 @@ pub mod dist;
 mod dtlto;
 mod git;
 mod jobserver;
+pub mod logging;
 pub mod lru_disk_cache;
 mod mock_command;
 mod net;
@@ -56,6 +57,7 @@ pub mod util;
 pub use compiler::PreprocessorCacheEntry;
 
 use std::env;
+use std::io::{self, Write};
 
 /// VERSION is the pkg version of sccache.
 ///
@@ -124,12 +126,7 @@ pub fn main() {
 
 fn init_logging(command: &cmdline::Command) -> anyhow::Result<()> {
     if env::var(LOGGING_ENV).is_ok() {
-        let mut builder = env_logger::Builder::from_env(LOGGING_ENV);
-
-        // Enable millisecond precision timestamps if SCCACHE_LOG_MILLIS is set
-        if env::var("SCCACHE_LOG_MILLIS").is_ok() {
-            builder.format_timestamp_millis();
-        }
+        let mut out: Box<dyn Write + Send> = Box::new(io::stderr());
 
         // A compiler wrapper (`sccache <compiler> ...`) shares stderr with the
         // wrapped compiler, and build tools such as libtool treat anything on
@@ -139,12 +136,10 @@ fn init_logging(command: &cmdline::Command) -> anyhow::Result<()> {
             && env::var("SCCACHE_ERROR_LOG").is_ok_and(|path| !path.is_empty())
         {
             let (file, _) = commands::create_error_log()?;
-            builder.target(env_logger::Target::Pipe(Box::new(file)));
+            out = Box::new(file);
         }
 
-        builder
-            .try_init()
-            .map_err(|e| anyhow::anyhow!("Failed to initialize logging: {e:?}"))?;
+        logging::init_to(out)?;
     }
     Ok(())
 }
