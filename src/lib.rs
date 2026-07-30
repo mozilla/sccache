@@ -125,17 +125,22 @@ pub fn main() {
 
 fn init_logging(command: &cmdline::Command) -> anyhow::Result<()> {
     if env::var(LOGGING_ENV).is_ok() {
-        // A compiler wrapper (`sccache <compiler> ...`) shares stderr with the
-        // wrapped compiler, and build tools such as libtool treat anything on
-        // stderr from a feature probe as a failure. SCCACHE_ERROR_LOG moves the
-        // client's records to that file, as it already does for the server.
-        if matches!(command, cmdline::Command::Compile { .. })
-            && env::var("SCCACHE_ERROR_LOG").is_ok_and(|path| !path.is_empty())
-        {
-            let (file, _) = commands::create_error_log()?;
-            logging::init_to(Box::new(file))?;
-        } else {
-            logging::init_to(Box::new(std::io::stderr()))?;
+        match command {
+            // A compiler wrapper (`sccache <compiler> ...`) shares stderr with the
+            // wrapped compiler, and build tools such as libtool treat anything on
+            // stderr from a feature probe as a failure. So fail if SCCACHE_ERROR_LOG
+            // can't be opened, rather than fall back to stderr like `logging::init`.
+            cmdline::Command::Compile { .. } if logging::error_log_path().is_some() => {
+                let (file, _) = commands::create_error_log()?;
+                logging::init_to(Box::new(file))?;
+            }
+            // The server redirects its stderr to SCCACHE_ERROR_LOG, and again each
+            // time it rotates that file: a handle of its own would keep logging to
+            // the rotated file.
+            cmdline::Command::InternalStartServer => {
+                logging::init_to(Box::new(std::io::stderr()))?;
+            }
+            _ => logging::init(),
         }
     }
     Ok(())
