@@ -112,6 +112,14 @@ pub fn main() {
         exit(2);
     }
 
+    // Log lines are attributed by pid; this is what a pid can be matched back
+    // to when several processes are logging to the same destination.
+    debug!(
+        "sccache {} invoked as: {:?}",
+        VERSION,
+        std::env::args_os().collect::<Vec<_>>()
+    );
+
     exit(match commands::run_command(command) {
         Ok(s) => s,
         Err(e) => {
