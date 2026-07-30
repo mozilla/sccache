@@ -43,6 +43,7 @@ pub mod dist;
 mod dtlto;
 mod git;
 mod jobserver;
+pub mod logging;
 pub mod lru_disk_cache;
 mod mock_command;
 mod net;
@@ -124,13 +125,6 @@ pub fn main() {
 
 fn init_logging(command: &cmdline::Command) -> anyhow::Result<()> {
     if env::var(LOGGING_ENV).is_ok() {
-        let mut builder = env_logger::Builder::from_env(LOGGING_ENV);
-
-        // Enable millisecond precision timestamps if SCCACHE_LOG_MILLIS is set
-        if env::var("SCCACHE_LOG_MILLIS").is_ok() {
-            builder.format_timestamp_millis();
-        }
-
         // A compiler wrapper (`sccache <compiler> ...`) shares stderr with the
         // wrapped compiler, and build tools such as libtool treat anything on
         // stderr from a feature probe as a failure. SCCACHE_ERROR_LOG moves the
@@ -139,12 +133,10 @@ fn init_logging(command: &cmdline::Command) -> anyhow::Result<()> {
             && env::var("SCCACHE_ERROR_LOG").is_ok_and(|path| !path.is_empty())
         {
             let (file, _) = commands::create_error_log()?;
-            builder.target(env_logger::Target::Pipe(Box::new(file)));
+            logging::init_to(Box::new(file))?;
+        } else {
+            logging::init_to(Box::new(std::io::stderr()))?;
         }
-
-        builder
-            .try_init()
-            .map_err(|e| anyhow::anyhow!("Failed to initialize logging: {e:?}"))?;
     }
     Ok(())
 }
