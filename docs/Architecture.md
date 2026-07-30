@@ -182,8 +182,7 @@ supported configuration in the future, with server-side mode eventually
 removed. It is currently mutually exclusive with:
 
 - **logging** (`SCCACHE_LOG`): the client logs to stderr, or to `SCCACHE_ERROR_LOG`
-  when that is set and sccache runs as a compiler wrapper, where concurrent CLI
-  processes append to the same file, and
+  when that is set, where concurrent CLI processes append to the same file, and
 - **distributed compilation** (a configured scheduler URL).
 
 If either is in use, the setting is ignored and sccache stays in server-side

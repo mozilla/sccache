@@ -131,12 +131,21 @@ fn init_logging(command: &cmdline::Command) -> anyhow::Result<()> {
         // A compiler wrapper (`sccache <compiler> ...`) shares stderr with the
         // wrapped compiler, and build tools such as libtool treat anything on
         // stderr from a feature probe as a failure. SCCACHE_ERROR_LOG moves the
-        // client's records to that file, as it already does for the server.
-        if matches!(command, cmdline::Command::Compile { .. })
-            && env::var("SCCACHE_ERROR_LOG").is_ok_and(|path| !path.is_empty())
+        // records to that file, but never file descriptor 2 itself: the
+        // compiler's diagnostics have to reach the build.
+        //
+        // The daemon keeps logging to stderr, which it redirects to the file
+        // (see `commands::run_command`): daemonizing closes any file opened
+        // here, and rotating the log only replaces stderr.
+        if !matches!(command, cmdline::Command::InternalStartServer)
+            && logging::error_log_path().is_some()
         {
-            let (file, _) = commands::create_error_log()?;
-            out = Box::new(file);
+            match commands::create_error_log() {
+                Ok((file, _)) => out = Box::new(file),
+                Err(e) if matches!(command, cmdline::Command::Compile { .. }) => return Err(e),
+                // No logger yet, so this cannot go through `log`.
+                Err(e) => eprintln!("sccache: {e}, logging to stderr instead"),
+            }
         }
 
         logging::init_to(out)?;
