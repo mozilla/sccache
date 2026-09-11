@@ -15,8 +15,8 @@
 use crate::cache::{FileObjectSource, Storage};
 use crate::compiler::args::*;
 use crate::compiler::{
-    CCompileCommand, CacheType, Cacheable, ColorMode, Compilation, CompileCommand,
-    CompileCommandImpl, Compiler, CompilerArguments, CompilerHasher, CompilerKind, CompilerProxy,
+    CCompileCommand, Cacheable, ColorMode, Compilation, CompileCommand, CompileCommandImpl,
+    Compiler, CompilerArguments, CompilerHasher, CompilerKind, CompilerProxy, DirectCacheType,
     HashResult, Language, SingleCompileCommand, c::ArtifactDescriptor,
 };
 #[cfg(feature = "dist-client")]
@@ -2411,7 +2411,7 @@ where
                 rlib_dep_reader: self.rlib_dep_reader.clone(),
             }),
             weak_toolchain_key,
-            hash_key_type: CacheType::DirectNotAttempted,
+            hash_key_type: DirectCacheType::NotAttempted,
         })
     }
 
