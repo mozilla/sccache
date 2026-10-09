@@ -609,7 +609,7 @@ where
             out_pretty,
             fmt_duration_as_secs(&start.elapsed())
         );
-        let (key, compilation, weak_toolchain_key, hash_key_type) = match result {
+        let (key, compilation, weak_toolchain_key, direct_cache_type) = match result {
             Err(e) => {
                 return match e.downcast::<ProcessError>() {
                     Ok(ProcessError(output)) => {
@@ -623,8 +623,8 @@ where
                 key,
                 compilation,
                 weak_toolchain_key,
-                hash_key_type,
-            }) => (key, compilation, weak_toolchain_key, hash_key_type),
+                direct_cache_type,
+            }) => (key, compilation, weak_toolchain_key, direct_cache_type),
         };
         debug!("[{}]: Hash key: {}", out_pretty, key);
         // If `ForceRecache` is enabled, we won't check the cache.
@@ -691,7 +691,7 @@ where
                     outputs.clone()
                 };
 
-                let hit = CompileResult::CacheHit(duration, hash_key_type);
+                let hit = CompileResult::CacheHit(duration, direct_cache_type);
                 match entry.extract_objects(filtered_outputs, &pool).await {
                     Ok(()) => Ok(CacheLookupResult::Success(hit, output)),
                     Err(e) => {
@@ -860,7 +860,13 @@ where
                 };
                 let future = Box::pin(future);
                 Ok((
-                    CompileResult::CacheMiss(miss_type, dist_type, duration_compilation, future),
+                    CompileResult::CacheMiss(
+                        miss_type,
+                        dist_type,
+                        duration_compilation,
+                        direct_cache_type,
+                        future,
+                    ),
                     compiler_result,
                 ))
             }
@@ -1214,7 +1220,8 @@ where
     pub compilation: Box<dyn Compilation<T> + 'static>,
     /// A weak key that may be used to identify the toolchain
     pub weak_toolchain_key: String,
-    pub hash_key_type: DirectCacheType,
+    /// The type of direct cache that was performed for a compiler command.
+    pub direct_cache_type: DirectCacheType,
 }
 
 /// Possible results of parsing compiler arguments.
@@ -1257,8 +1264,8 @@ pub enum DistType {
     Error,
 }
 
-/// Specifics about cache misses.
-#[derive(Debug, PartialEq, Eq)]
+/// Specifics about the direct cache hit types for direct mode.
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
 pub enum DirectCacheType {
     Hit,
     Miss,
@@ -1300,6 +1307,7 @@ pub enum CompileResult {
         MissType,
         DistType,
         Duration, // Compilation time
+        DirectCacheType,
         Pin<Box<dyn Future<Output = Result<CacheWriteInfo>> + Send>>,
     ),
     /// Not in cache and do not cache the results of the compilation.
@@ -1327,8 +1335,12 @@ impl fmt::Debug for CompileResult {
             CompileResult::CacheHit(ref d, ref ht) => {
                 write!(f, "CompileResult::CacheHit({:?}, {:?})", d, ht)
             }
-            CompileResult::CacheMiss(ref m, ref dt, ref d, _) => {
-                write!(f, "CompileResult::CacheMiss({:?}, {:?}, {:?}, _)", d, m, dt)
+            CompileResult::CacheMiss(ref m, ref dt, ref d, ref ht, _) => {
+                write!(
+                    f,
+                    "CompileResult::CacheMiss({:?}, {:?}, {:?}, {:?}, _)",
+                    d, m, dt, ht
+                )
             }
             CompileResult::NotCached(ref dt, ref d) => {
                 write!(f, "CompileResult::NotCached({:?}, {:?}_", dt, d)
@@ -1349,9 +1361,10 @@ impl PartialEq<CompileResult> for CompileResult {
         match (self, other) {
             (&CompileResult::Error, &CompileResult::Error) => true,
             (CompileResult::CacheHit(_, ht), CompileResult::CacheHit(_, ht2)) => ht == ht2,
-            (CompileResult::CacheMiss(m, dt, _, _), CompileResult::CacheMiss(n, dt2, _, _)) => {
-                m == n && dt == dt2
-            }
+            (
+                CompileResult::CacheMiss(m, dt, _, ht, _),
+                CompileResult::CacheMiss(n, dt2, _, ht2, _),
+            ) => m == n && dt == dt2 && ht == ht2,
             (CompileResult::NotCached(dt, _), CompileResult::NotCached(dt2, _)) => dt == dt2,
             (CompileResult::NotCacheable(dt, _), CompileResult::NotCacheable(dt2, _)) => dt == dt2,
             (CompileResult::CompileFailed(dt, _), CompileResult::CompileFailed(dt2, _)) => {
@@ -3115,7 +3128,7 @@ LLVM version: 6.0",
         // Ensure that the object file was created.
         assert!(fs::metadata(&obj).map(|m| m.len() > 0).unwrap());
         match cached {
-            CompileResult::CacheMiss(MissType::Normal, DistType::NoDist, _, f) => {
+            CompileResult::CacheMiss(MissType::Normal, DistType::NoDist, _, _, f) => {
                 // wait on cache write future so we don't race with it!
                 f.wait().unwrap();
             }
@@ -3151,8 +3164,13 @@ LLVM version: 6.0",
             .unwrap();
         // Ensure that the object file was created.
         assert!(fs::metadata(&obj).map(|m| m.len() > 0).unwrap());
+        let expected_direct = if preprocessor_cache_mode {
+            DirectCacheType::Miss
+        } else {
+            DirectCacheType::NotAttempted
+        };
         assert_eq!(
-            CompileResult::CacheHit(Duration::new(0, 0), DirectCacheType::Miss),
+            CompileResult::CacheHit(Duration::new(0, 0), expected_direct),
             cached
         );
         assert_eq!(exit_status(0), res.status);
@@ -3249,7 +3267,7 @@ LLVM version: 6.0",
         // Ensure that the object file was created.
         assert!(fs::metadata(&obj).map(|m| m.len() > 0).unwrap());
         match cached {
-            CompileResult::CacheMiss(MissType::Normal, DistType::Ok(_), _, f) => {
+            CompileResult::CacheMiss(MissType::Normal, DistType::Ok(_), _, _, f) => {
                 // wait on cache write future so we don't race with it!
                 f.wait().unwrap();
             }
@@ -3285,8 +3303,16 @@ LLVM version: 6.0",
             .unwrap();
         // Ensure that the object file was created.
         assert!(fs::metadata(&obj).map(|m| m.len() > 0).unwrap());
+        // The mock preprocessor output contains no include markers, so no
+        // preprocessor cache entry is ever written: the direct lookup is
+        // attempted (and misses) only when preprocessor cache mode is on.
+        let expected_direct = if preprocessor_cache_mode {
+            DirectCacheType::Miss
+        } else {
+            DirectCacheType::NotAttempted
+        };
         assert_eq!(
-            CompileResult::CacheHit(Duration::new(0, 0), DirectCacheType::Miss),
+            CompileResult::CacheHit(Duration::new(0, 0), expected_direct),
             cached
         );
         assert_eq!(exit_status(0), res.status);
@@ -3373,7 +3399,7 @@ LLVM version: 6.0",
         // Ensure that the object file was created.
         assert!(fs::metadata(&obj).map(|m| m.len() > 0).unwrap());
         match cached {
-            CompileResult::CacheMiss(MissType::CacheReadError, DistType::NoDist, _, f) => {
+            CompileResult::CacheMiss(MissType::CacheReadError, DistType::NoDist, _, _, f) => {
                 // wait on cache write future so we don't race with it!
                 let _ = f.wait();
             }
@@ -3563,7 +3589,7 @@ LLVM version: 6.0",
         // Ensure that the object file was created.
         assert!(fs::metadata(&obj).map(|m| m.len() > 0).unwrap());
         match cached {
-            CompileResult::CacheMiss(MissType::Normal, DistType::NoDist, _, f) => {
+            CompileResult::CacheMiss(MissType::Normal, DistType::NoDist, _, _, f) => {
                 // wait on cache write future so we don't race with it!
                 f.wait().unwrap();
             }
@@ -3591,7 +3617,13 @@ LLVM version: 6.0",
         // Ensure that the object file was created.
         assert!(fs::metadata(&obj).map(|m| m.len() > 0).unwrap());
         match cached {
-            CompileResult::CacheMiss(MissType::ForcedRecache, DistType::NoDist, _, f) => {
+            CompileResult::CacheMiss(
+                MissType::ForcedRecache,
+                DistType::NoDist,
+                _,
+                DirectCacheType::NotAttempted,
+                f,
+            ) => {
                 // wait on cache write future so we don't race with it!
                 f.wait().unwrap();
             }
@@ -3883,7 +3915,13 @@ LLVM version: 6.0",
             // Ensure that the object file was created.
             assert!(fs::metadata(&obj).map(|m| m.len() > 0).unwrap());
             match cached {
-                CompileResult::CacheMiss(MissType::ForcedRecache, DistType::Error, _, f) => {
+                CompileResult::CacheMiss(
+                    MissType::ForcedRecache,
+                    DistType::Error,
+                    _,
+                    DirectCacheType::NotAttempted,
+                    f,
+                ) => {
                     // wait on cache write future so we don't race with it!
                     f.wait().unwrap();
                 }
