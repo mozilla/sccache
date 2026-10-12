@@ -700,7 +700,7 @@ where
             );
 
             if let Err(e) = storage
-                .put_preprocessor_cache_entry(&preprocessor_key, preprocessor_cache_entry)
+                .put_preprocessor_cache_entry(preprocessor_key, preprocessor_cache_entry)
                 .await
             {
                 debug!("Failed to update preprocessor cache: {}", e);
