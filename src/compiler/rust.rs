@@ -1990,11 +1990,11 @@ where
         _may_dist: bool,
         pool: &tokio::runtime::Handle,
         _rewrite_includes_only: bool,
-        storage: Arc<dyn Storage>,
+        _storage: Arc<dyn Storage>,
+        basedirs: &[Vec<u8>],
         _cache_control: CacheControl,
     ) -> Result<HashResult<T>> {
         trace!("[{}]: generate_hash_key", self.parsed_args.crate_name);
-        let basedirs = storage.basedirs();
         // Keep the incremental directory out of the key, and out of the dep-info and
         // file-names runs so they don't touch it.
         let incremental = self.parsed_args.arguments.iter().any(is_incremental_arg);
@@ -3424,6 +3424,7 @@ pub fn is_rmeta_artifact_notification(line: &[u8]) -> bool {
 mod test {
     use super::*;
 
+    use crate::cache::CacheStorage;
     use crate::compiler::*;
     use crate::mock_command::*;
     use crate::test::mock_storage::MockStorage;
@@ -4581,6 +4582,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 &pool,
                 false,
                 Arc::new(MockStorage::new(None, preprocessor_cache_mode)),
+                &[],
                 CacheControl::Default,
             )
             .wait()
@@ -4672,6 +4674,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                     &pool,
                     false,
                     Arc::new(MockStorage::new(None, false)),
+                    &[],
                     CacheControl::Default,
                 )
                 .wait()
@@ -4761,6 +4764,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 &pool,
                 false,
                 Arc::new(MockStorage::new(None, false)),
+                &[],
                 CacheControl::Default,
             )
             .wait()
@@ -4841,6 +4845,7 @@ foo.rs:
                     &pool,
                     false,
                     Arc::new(MockStorage::new(None, false)),
+                    &[],
                     CacheControl::Default,
                 )
                 .wait()
@@ -4942,6 +4947,7 @@ foo.rs:
 
         mock_dep_info_with_env(&creator, &["foo.rs"], env_deps);
         mock_file_names(&creator, &["foo.rlib"]);
+        let basedirs = storage.basedirs().to_vec();
         hasher
             .generate_hash_key(
                 &creator,
@@ -4951,6 +4957,7 @@ foo.rs:
                 &pool,
                 false,
                 Arc::new(storage),
+                &basedirs,
                 CacheControl::Default,
             )
             .wait()
