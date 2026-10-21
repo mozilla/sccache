@@ -166,6 +166,19 @@ where
     deserializer.deserialize_any(StringOrU64Visitor)
 }
 
+/// Like `deserialize_size_from_str`, for optional fields. An explicit null (as
+/// JSON configs emit for `None`) is `None`.
+fn deserialize_opt_size_from_str<'de, D>(deserializer: D) -> StdResult<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct Size(#[serde(deserialize_with = "deserialize_size_from_str")] u64);
+
+    Ok(Option::<Size>::deserialize(deserializer)?.map(|Size(size)| size))
+}
+
 pub fn parse_size(val: &str) -> Option<u64> {
     let multiplier = match val.chars().last().map(|v| v.to_ascii_uppercase()) {
         Some('K') => 1024,
@@ -858,6 +871,8 @@ pub struct FileConfig {
     pub cache: CacheConfigs,
     pub dist: DistConfig,
     pub server_startup_timeout_ms: Option<u64>,
+    #[serde(deserialize_with = "deserialize_opt_size_from_str")]
+    pub error_log_max_size: Option<u64>,
     /// Base directories to strip from paths for cache key computation.
     pub basedirs: Vec<String>,
     pub client_side_mode: bool,
@@ -1455,6 +1470,7 @@ pub struct Config {
     pub fallback_cache: DiskCacheConfig,
     pub dist: DistConfig,
     pub server_startup_timeout: Option<std::time::Duration>,
+    pub error_log_max_size: Option<u64>,
     pub skip_cache_check: bool,
     /// Base directory (or directories) to strip from paths for cache key computation.
     /// Similar to ccache's CCACHE_BASEDIR.
@@ -1484,6 +1500,7 @@ impl Config {
             cache,
             mut dist,
             server_startup_timeout_ms,
+            error_log_max_size,
             basedirs: file_basedirs,
             client_side_mode: file_client_side_mode,
         } = file_conf;
@@ -1545,6 +1562,7 @@ impl Config {
             fallback_cache,
             dist,
             server_startup_timeout,
+            error_log_max_size,
             skip_cache_check: false,
             basedirs,
             client_side_mode,
@@ -3058,9 +3076,36 @@ fn test_gcs_fallback_requires_a_bucket() {
 }
 
 #[test]
+fn error_log_max_size_parse() {
+    let conf: FileConfig = toml::from_str("error_log_max_size = 4096").unwrap();
+    assert_eq!(conf.error_log_max_size, Some(4096));
+
+    let conf: FileConfig = toml::from_str(r#"error_log_max_size = "2K""#).unwrap();
+    assert_eq!(conf.error_log_max_size, Some(2048));
+
+    let conf: FileConfig = toml::from_str("").unwrap();
+    assert_eq!(conf.error_log_max_size, None);
+
+    assert!(toml::from_str::<FileConfig>(r#"error_log_max_size = "bogus""#).is_err());
+    assert!(toml::from_str::<FileConfig>("error_log_max_size = -1").is_err());
+
+    // JSON configs (as written by the test harness) emit `null` for `None`.
+    let conf: FileConfig = serde_json::from_str(r#"{"error_log_max_size": null}"#).unwrap();
+    assert_eq!(conf.error_log_max_size, None);
+    let conf: FileConfig = serde_json::from_str(r#"{"error_log_max_size": "10M"}"#).unwrap();
+    assert_eq!(conf.error_log_max_size, Some(10 * 1024 * 1024));
+
+    // A default config must survive a JSON round trip.
+    let json = serde_json::to_string(&FileConfig::default()).unwrap();
+    let conf: FileConfig = serde_json::from_str(&json).unwrap();
+    assert_eq!(conf, FileConfig::default());
+}
+
+#[test]
 fn full_toml_parse() {
     const CONFIG_STR: &str = r#"
 server_startup_timeout_ms = 10000
+error_log_max_size = "10M"
 
 [dist]
 # where to find the scheduler
@@ -3257,6 +3302,7 @@ key_prefix = "cosprefix"
                 rewrite_includes_only: false,
             },
             server_startup_timeout_ms: Some(10000),
+            error_log_max_size: Some(10 * 1024 * 1024),
             basedirs: vec![],
             client_side_mode: false,
         }

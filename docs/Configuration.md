@@ -6,6 +6,13 @@
 # If specified, wait this long for the server to start up.
 server_startup_timeout_ms = 10000
 
+# If specified, cap the size of the server log file written when
+# `SCCACHE_ERROR_LOG` is set. Once the file grows past this size, the
+# server renames it to `<file>.1`, replacing any earlier one, and starts a
+# new log; it checks when it starts and then periodically while running.
+# Accepts a byte count or a string with a K/M/G/T suffix.
+error_log_max_size = "10M"
+
 # Base directories to strip from source paths during cache key
 # computation.
 #
