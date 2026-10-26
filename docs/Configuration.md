@@ -46,6 +46,9 @@ scheduler_url = "http://1.2.3.4:10600"
 toolchains = []
 # the maximum size of the toolchain cache in bytes
 toolchain_cache_size = 5368709120
+# recompile locally when a distributed compile fails on the build server or
+# leaves out a declared output. With false the remote result is reported as is.
+fallback = true
 cache_dir = "/home/user/.cache/sccache-dist-client"
 
 [dist.auth]
