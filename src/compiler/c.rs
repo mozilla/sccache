@@ -1343,6 +1343,13 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
                 }),
         )
     }
+
+    /// The dependency file, key "d", is written by the local preprocessor.
+    /// `gcc::parse_arguments` sets it for gcc, clang, nvcc and nvhpc; the other
+    /// compilers have no such output.
+    fn returned_by_dist_server(&self, output: &FileObjectSource) -> bool {
+        output.key != "d"
+    }
 }
 
 #[cfg(feature = "dist-client")]
