@@ -508,6 +508,8 @@ where
             None
         };
 
+        let direct_attempted = preprocessor_key.is_some() && cache_control == CacheControl::Default;
+
         // The checkout this compilation belongs to. Basedirs make every checkout
         // listed share one preprocessor cache entry, so the include files it
         // records have to be checked against this tree's copies and not against
@@ -716,9 +718,6 @@ where
             self.executable_digest
         );
 
-        let direct_attempted = needs_preprocessing
-            && preprocessor_key.is_some()
-            && cache_control == CacheControl::Default;
         Ok(HashResult {
             key,
             compilation: Box::new(CCompilation {
