@@ -15,7 +15,9 @@
 #![allow(unused_imports, dead_code, unused_variables)]
 
 use crate::compiler::args::*;
-use crate::compiler::c::{ArtifactDescriptor, CCompilerImpl, CCompilerKind, ParsedArguments};
+use crate::compiler::c::{
+    ArtifactDescriptor, CCompilerImpl, CCompilerImplDescriptor, CCompilerKind, ParsedArguments,
+};
 use crate::compiler::gcc::ArgData::*;
 use crate::compiler::{
     AssemblerProbe, CCompileCommand, Cacheable, CompileCommand, CompilerArguments, Language, gcc,
@@ -28,6 +30,7 @@ use async_trait::async_trait;
 use fs::File;
 use fs_err as fs;
 use semver::{BuildMetadata, Prerelease, Version};
+use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::future::Future;
 use std::io::{self, Write};
@@ -37,7 +40,7 @@ use std::process;
 use crate::errors::*;
 
 /// A struct on which to implement `CCompilerImpl`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Clang {
     /// true iff this is clang++.
     pub clangplusplus: bool,
@@ -45,7 +48,9 @@ pub struct Clang {
     pub is_appleclang: bool,
     /// String from __VERSION__ macro.
     pub version: Option<String>,
-    /// The assembler used with -fno-integrated-as.
+    /// The assembler used with -fno-integrated-as. Not sent to other processes:
+    /// `CompilerDescriptor::into_compiler` sets it up again.
+    #[serde(skip)]
     pub assembler: Option<AssemblerProbe>,
 }
 
@@ -86,6 +91,9 @@ impl Clang {
 impl CCompilerImpl for Clang {
     fn kind(&self) -> CCompilerKind {
         CCompilerKind::Clang
+    }
+    fn descriptor(&self) -> Option<CCompilerImplDescriptor> {
+        Some(CCompilerImplDescriptor::Clang(self.clone()))
     }
     fn plusplus(&self) -> bool {
         self.clangplusplus
