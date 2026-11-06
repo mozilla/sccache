@@ -977,12 +977,18 @@ pub fn run_command(cmd: Command) -> Result<i32> {
             trace!("Command::InternalStartServer");
             if env::var_os(crate::logging::ERROR_LOG_ENV).is_some() {
                 let (f, log_path) = create_error_log()?;
+                // Only needed for a relative log path, which was just resolved.
+                let cwd = env::current_dir().unwrap_or_default();
                 #[cfg(not(windows))]
                 let preserve = [f.as_raw_fd()];
                 #[cfg(windows)]
                 let preserve = [f.as_raw_handle()];
                 // Can't report failure here, we're already daemonized.
                 daemonize(&preserve)?;
+                // A per-process log path named the file after the pid this
+                // process had before daemonizing.
+                let (f, log_path) = crate::logging::reopen_error_log(&log_path, &cwd)?
+                    .unwrap_or((f, log_path));
                 redirect_error_log(f)?;
                 if let Some(max_size) = config.error_log_max_size {
                     start_error_log_size_limiter(
