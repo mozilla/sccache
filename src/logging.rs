@@ -42,6 +42,21 @@ use crate::errors::*;
 /// Environment variable naming a file to append log output to.
 pub const ERROR_LOG_ENV: &str = "SCCACHE_ERROR_LOG";
 
+/// Open the error log this process should write to, when that is not `opened`:
+/// a per-process path (`%p`, or a directory) resolves to another file once the
+/// daemon has forked. Returns the newly opened file and its path, if any.
+///
+/// `value` is the value of `SCCACHE_ERROR_LOG`, made absolute before
+/// daemonizing since that can change the working directory.
+pub(crate) fn reopen_error_log(value: &Path, opened: &Path) -> Result<Option<(File, PathBuf)>> {
+    let path = resolve_error_log_path(value, std::process::id());
+    if path == opened {
+        return Ok(None);
+    }
+    let file = open_error_log(&path)?;
+    Ok(Some((file, path)))
+}
+
 /// Initialise logging from the `SCCACHE_LOG` environment variable, to the file
 /// `SCCACHE_ERROR_LOG` names or else to stderr.
 ///
@@ -79,11 +94,11 @@ pub fn init() {
 /// Fails if a logger has already been installed.
 pub(crate) fn init_to(out: Box<dyn Write + Send>) -> anyhow::Result<()> {
     let millis = std::env::var_os("SCCACHE_LOG_MILLIS").is_some();
-    let pid = std::process::id();
 
     let mut builder = env_logger::Builder::from_env(crate::LOGGING_ENV);
     builder
-        .format(move |buf, record| format_record(buf, record, pid, millis))
+        // The pid is read for each record: the daemon forks after this.
+        .format(move |buf, record| format_record(buf, record, std::process::id(), millis))
         .target(env_logger::Target::Pipe(Box::new(LineWriter::new(out))));
 
     builder
