@@ -79,11 +79,11 @@ pub fn init() {
 /// Fails if a logger has already been installed.
 pub(crate) fn init_to(out: Box<dyn Write + Send>) -> anyhow::Result<()> {
     let millis = std::env::var_os("SCCACHE_LOG_MILLIS").is_some();
-    let pid = std::process::id();
 
     let mut builder = env_logger::Builder::from_env(crate::LOGGING_ENV);
     builder
-        .format(move |buf, record| format_record(buf, record, pid, millis))
+        // The pid is read for each record: the daemon forks after this.
+        .format(move |buf, record| format_record(buf, record, std::process::id(), millis))
         .target(env_logger::Target::Pipe(Box::new(LineWriter::new(out))));
 
     builder
@@ -113,7 +113,7 @@ pub fn error_log_path() -> Option<PathBuf> {
 /// * a value naming an existing directory becomes `sccache.<pid>.log` in it.
 ///
 /// Anything else is used as-is, so the shared-file behaviour is unchanged.
-fn resolve_error_log_path(value: &Path, pid: u32) -> PathBuf {
+pub(crate) fn resolve_error_log_path(value: &Path, pid: u32) -> PathBuf {
     if let Some(value) = value.to_str()
         && value.contains("%p")
     {

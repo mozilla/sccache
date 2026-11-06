@@ -975,14 +975,24 @@ pub fn run_command(cmd: Command) -> Result<i32> {
         }
         Command::InternalStartServer => {
             trace!("Command::InternalStartServer");
-            if env::var("SCCACHE_ERROR_LOG").is_ok() {
+            if let Ok(error_log) = env::var("SCCACHE_ERROR_LOG") {
                 let (f, log_path) = create_error_log()?;
+                // Daemonizing may change the current directory.
+                let error_log = std::path::absolute(error_log)?;
                 #[cfg(not(windows))]
                 let preserve = [f.as_raw_fd()];
                 #[cfg(windows)]
                 let preserve = [f.as_raw_handle()];
                 // Can't report failure here, we're already daemonized.
                 daemonize(&preserve)?;
+                // A per-process log path named the file after the pid this
+                // process had before daemonizing.
+                let path = crate::logging::resolve_error_log_path(&error_log, process::id());
+                let (f, log_path) = if path == log_path {
+                    (f, log_path)
+                } else {
+                    (crate::logging::open_error_log(&path)?, path)
+                };
                 redirect_error_log(f)?;
                 if let Some(max_size) = config.error_log_max_size {
                     start_error_log_size_limiter(
