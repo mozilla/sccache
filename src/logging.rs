@@ -61,11 +61,11 @@ pub fn init() {
 /// Fails if a logger has already been installed.
 pub(crate) fn init_to(out: Box<dyn Write + Send>) -> anyhow::Result<()> {
     let millis = std::env::var_os("SCCACHE_LOG_MILLIS").is_some();
-    let pid = std::process::id();
 
     let mut builder = env_logger::Builder::from_env(crate::LOGGING_ENV);
     builder
-        .format(move |buf, record| format_record(buf, record, pid, millis))
+        // The pid is read for each record: the daemon forks after this.
+        .format(move |buf, record| format_record(buf, record, std::process::id(), millis))
         .target(env_logger::Target::Pipe(Box::new(LineWriter::new(out))));
 
     builder

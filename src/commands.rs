@@ -975,14 +975,23 @@ pub fn run_command(cmd: Command) -> Result<i32> {
         }
         Command::InternalStartServer => {
             trace!("Command::InternalStartServer");
-            if crate::logging::error_log_path().is_some() {
-                let (f, log_path) = create_error_log()?;
+            let opened_path = crate::logging::error_log_path();
+            if opened_path.is_some() {
+                let (mut f, mut log_path) = create_error_log()?;
                 #[cfg(not(windows))]
                 let preserve = [f.as_raw_fd()];
                 #[cfg(windows)]
                 let preserve = [f.as_raw_handle()];
                 // Can't report failure here, we're already daemonized.
                 daemonize(&preserve)?;
+                // A per-process log path named the file after the pid this
+                // process had before daemonizing. Keep that file if the one
+                // for the current pid cannot be opened.
+                if crate::logging::error_log_path() != opened_path
+                    && let Ok(reopened) = create_error_log()
+                {
+                    (f, log_path) = reopened;
+                }
                 redirect_error_log(f)?;
                 if let Some(max_size) = config.error_log_max_size {
                     start_error_log_size_limiter(
