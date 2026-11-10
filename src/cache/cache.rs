@@ -22,6 +22,7 @@ use crate::cache::gcs::GCSCache;
 #[cfg(feature = "gha")]
 use crate::cache::gha::GHACache;
 #[cfg(feature = "memcached")]
+use crate::cache::backend_backoff::BackoffStorage;
 use crate::cache::memcached::MemcachedCache;
 use crate::cache::multilevel::MultiLevelStorage;
 #[cfg(feature = "oss")]
@@ -310,13 +311,19 @@ pub fn storage_from_config(
     if let Some(cache_type) = &config.cache {
         debug!("Configuring single cache from CacheType");
         let storage = build_single_cache(cache_type, &config.basedirs, config.skip_cache_check)?;
+        // A standalone backend bounds its own reads and carries the per-level
+        // backoff gate (the degenerate one-level chain). The GCS fallback, if
+        // one is configured, becomes a second level of its own — and a
+        // two-level chain wraps both levels, so the gate still rides.
         if let Some(fallback) =
             gcs_fallback_storage(cache_type, &config.basedirs, config.skip_cache_check)?
         {
             debug!("Adding the gcs fallback as a second cache level");
-            return Ok(Arc::new(MultiLevelStorage::new(vec![storage, fallback])));
+            return Ok(BackoffStorage::chain_level(Arc::new(MultiLevelStorage::new(vec![
+                storage, fallback,
+            ]))));
         }
-        return Ok(storage);
+        return Ok(BackoffStorage::standalone(storage));
     }
 
     // No remote cache configured - use disk cache only

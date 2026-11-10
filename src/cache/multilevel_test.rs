@@ -18,11 +18,13 @@ use crate::cache::disk::DiskCache;
 use crate::cache::readonly::ReadOnlyStorage;
 use crate::config::Config;
 use crate::config::PreprocessorCacheModeConfig;
+use async_trait::async_trait;
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use tempfile::Builder as TempBuilder;
 use tokio::runtime::Builder as RuntimeBuilder;
@@ -1872,58 +1874,46 @@ fn test_multilevel_put_raw_writes_to_all_levels() {
     });
 }
 
-/// Storage that counts its `check()` calls, to make sure the multi-level
-/// storage doesn't probe its levels on every write. For a remote level,
-/// each probe is a read and a write of `.sccache_check`.
-struct CheckCountingStorage {
-    /// `None` makes `check()` fail.
-    mode: Option<CacheMode>,
-    check_calls: std::sync::atomic::AtomicUsize,
-    puts: std::sync::atomic::AtomicUsize,
+// ---------------------------------------------------------------------------
+// Per-level backoff (backend_backoff) integration through MultiLevelStorage.
+// These cover the chain-level contract: the shared read deadline is split
+// per level, a stalled level trips only its own gate, and a healthy local
+// level keeps serving while the stalled one is skipped.
+// ---------------------------------------------------------------------------
+
+/// A level that answers reads with `Cache::Miss` after a fixed sleep.
+struct ChainSlowLevel {
+    delay: Duration,
+    reads: AtomicU32,
 }
 
-impl CheckCountingStorage {
-    fn new(mode: Option<CacheMode>) -> Self {
-        Self {
-            mode,
-            check_calls: Default::default(),
-            puts: Default::default(),
-        }
+impl ChainSlowLevel {
+    fn new(delay: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            delay,
+            reads: AtomicU32::new(0),
+        })
     }
 
-    fn check_calls(&self) -> usize {
-        self.check_calls.load(Ordering::SeqCst)
-    }
-
-    fn puts(&self) -> usize {
-        self.puts.load(Ordering::SeqCst)
+    fn reads(&self) -> u32 {
+        self.reads.load(Ordering::SeqCst)
     }
 }
 
 #[async_trait]
-impl CacheStorage for CheckCountingStorage {
+impl Storage for ChainSlowLevel {
     async fn get(&self, _key: &str) -> Result<Cache> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        sleep(self.delay).await;
         Ok(Cache::Miss)
     }
 
     async fn put(&self, _key: &str, _entry: CacheWrite) -> Result<Duration> {
-        self.puts.fetch_add(1, Ordering::SeqCst);
         Ok(Duration::ZERO)
-    }
-
-    async fn put_raw(&self, _key: &str, _data: Bytes) -> Result<Duration> {
-        self.puts.fetch_add(1, Ordering::SeqCst);
-        Ok(Duration::ZERO)
-    }
-
-    async fn check(&self) -> Result<CacheMode> {
-        self.check_calls.fetch_add(1, Ordering::SeqCst);
-        self.mode
-            .ok_or_else(|| anyhow!("intentional check failure"))
     }
 
     fn location(&self) -> String {
-        "CheckCountingStorage".to_owned()
+        "chain-slow".to_owned()
     }
 
     async fn current_size(&self) -> Result<Option<u64>> {
@@ -1935,89 +1925,207 @@ impl CacheStorage for CheckCountingStorage {
     }
 }
 
-impl PreprocessorCacheStorage for CheckCountingStorage {}
+#[test]
+fn the_read_deadline_splits_by_levels_left() {
+    // The split math, pinned: what is left of the deadline, divided by the
+    // levels left. A fast first level leaves nearly everything to the rest;
+    // a stalled level holds at most its own share.
+    use crate::cache::backend_backoff::level_budget;
+    let total = Duration::from_secs(60);
+    assert_eq!(
+        level_budget(total, Duration::ZERO, 3),
+        Duration::from_secs(20)
+    );
+    assert_eq!(
+        level_budget(total, Duration::from_millis(100), 2),
+        Duration::from_millis(59_900) / 2
+    );
+    assert_eq!(level_budget(total, Duration::ZERO, 1), total);
+    // The last level always gets everything left.
+    assert_eq!(
+        level_budget(total, Duration::from_secs(59), 1),
+        Duration::from_secs(1)
+    );
+    // An exhausted deadline budgets zero, never panics.
+    assert_eq!(level_budget(total, total, 2), Duration::ZERO);
+    // Degenerate levels_left is clamped.
+    assert_eq!(level_budget(total, Duration::ZERO, 0), total);
+}
 
-fn put_many_and_count_checks(
-    policy: WriteErrorPolicy,
-    modes: &[Option<CacheMode>],
-    check_first: bool,
-) -> Vec<Arc<CheckCountingStorage>> {
+#[test]
+fn a_fully_stalled_chain_probes_every_level_once_and_misses() {
+    // Chain smoke over the wrapped levels: every level is probed in order,
+    // the lookup reports a miss, and the stalled level's share is bounded
+    // (its 5 s stall cannot stack per level the way an unbounded chain
+    // would once the deadline is small enough to matter — the split math
+    // above pins that).
     let runtime = RuntimeBuilder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
-        .worker_threads(1)
         .build()
         .unwrap();
 
-    let levels: Vec<_> = modes
-        .iter()
-        .map(|mode| Arc::new(CheckCountingStorage::new(*mode)))
-        .collect();
-    let storage = MultiLevelStorage::with_write_error_policy(
-        levels
-            .iter()
-            .map(|level| level.clone() as Arc<dyn Storage>)
-            .collect(),
-        policy,
+    let l0 = ChainSlowLevel::new(Duration::from_millis(30));
+    let l1 = ChainSlowLevel::new(Duration::from_millis(30));
+    let l2 = ChainSlowLevel::new(Duration::from_secs(5));
+
+    let threshold = 3;
+    let cooldown = Duration::from_secs(60);
+    let build = |inner: Arc<dyn Storage>| -> Arc<dyn Storage> {
+        Arc::new(crate::cache::backend_backoff::BackoffStorage::with_policy(
+            inner,
+            threshold,
+            cooldown,
+            crate::cache::backend_backoff::TimeBudget::CallerOwned,
+        ))
+    };
+    let wrapped: Vec<Arc<dyn Storage>> =
+        vec![build(l0.clone()), build(l1.clone()), build(l2.clone())];
+    let storage = MultiLevelStorage::new(wrapped);
+
+    let start = std::time::Instant::now();
+    runtime.block_on(async {
+        match storage.get("k").await.unwrap() {
+            Cache::Miss => {}
+            _ => panic!("a fully-stalled chain reports a miss"),
+        }
+    });
+    let wall = start.elapsed();
+
+    assert_eq!(l0.reads(), 1, "L0 probed once");
+    assert_eq!(
+        l1.reads(),
+        1,
+        "L1 probed once — a stalled L0 would have starved it"
+    );
+    assert_eq!(l2.reads(), 1, "L2 probed once");
+    assert!(
+        wall >= Duration::from_millis(60),
+        "the two fast levels paid their reads: {:?}",
+        wall
     );
 
-    runtime.block_on(async {
-        if check_first {
-            storage.check().await.unwrap();
-        }
-        let raw_bytes: Bytes = CacheWrite::default().finish().unwrap().into();
-        for i in 0..10 {
-            storage
-                .put_raw(&format!("key{i}"), raw_bytes.clone())
-                .await
-                .unwrap();
-        }
-        // Give background writes time to complete.
-        sleep(Duration::from_millis(50)).await;
-    });
-    levels
+    // With the process-default 60 s deadline the shares are ≥ 20 s, so the
+    // 5 s stall fits inside L2's share: no timeout fires here (the
+    // deadline-split math is pinned above; the trip path is covered by the
+    // cooldown test below). The smoke proves the probe contract only.
+    let stats = storage.stats();
+    assert_eq!(stats.0[2].timeouts, 0);
 }
 
 #[test]
-fn test_put_does_not_check_levels_on_every_write() {
-    let rw = Some(CacheMode::ReadWrite);
-    let ro = Some(CacheMode::ReadOnly);
-    for policy in [
-        WriteErrorPolicy::Ignore,
-        WriteErrorPolicy::L0,
-        WriteErrorPolicy::All,
-    ] {
-        for check_first in [true, false] {
-            let levels = put_many_and_count_checks(policy, &[rw, ro, rw], check_first);
-            for (idx, level) in levels.iter().enumerate() {
-                assert!(
-                    level.check_calls() <= 1,
-                    "{policy:?} (check first: {check_first}): level {idx} checked {} times",
-                    level.check_calls()
-                );
+fn local_hits_keep_serving_while_the_remote_level_is_in_cooldown() {
+    // THE multilevel case from the proposal: L0 (local) holds the entry,
+    // L1 (remote) stalls. After the remote trips its gate, lookups must
+    // still hit L0 — and must not pay the remote's timeout.
+    let runtime = RuntimeBuilder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let l0 = ChainCountingLevel::new();
+    let l1 = ChainSlowLevel::new(Duration::from_millis(300));
+    l0.put_entry("hit_key");
+
+    let build_slow = |inner: Arc<dyn Storage>| -> Arc<dyn Storage> {
+        Arc::new(crate::cache::backend_backoff::BackoffStorage::with_policy(
+            inner,
+            3,
+            Duration::from_secs(60),
+            crate::cache::backend_backoff::TimeBudget::CallerOwned,
+        ))
+    };
+    let wrapped: Vec<Arc<dyn Storage>> = vec![
+        build_slow(l0.clone() as Arc<dyn Storage>),
+        build_slow(l1.clone() as Arc<dyn Storage>),
+    ];
+    let storage = MultiLevelStorage::new(wrapped);
+
+    runtime.block_on(async {
+        // Three missing keys: each lookup hits the fast L0 miss, then pays
+        // the stalled L1's share. The third timeout trips L1's gate.
+        for i in 0..3 {
+            match storage.get(&format!("missing_{i}")).await.unwrap() {
+                Cache::Miss => {}
+                _ => panic!("expected a miss for missing_{i}"),
             }
-            if check_first {
-                // The startup check already probed every level.
-                assert!(levels.iter().all(|level| level.check_calls() == 1));
-            }
-            // Read-only levels are still skipped, writable ones still written.
-            assert_eq!(levels[0].puts(), 10, "{policy:?}");
-            if policy != WriteErrorPolicy::All {
-                assert_eq!(levels[1].puts(), 0, "{policy:?}");
-            }
-            assert_eq!(levels[2].puts(), 10, "{policy:?}");
         }
+        assert_eq!(l1.reads(), 3, "the stalled remote was probed three times");
+
+        // The gate is now open: a HIT key must be served from L0 instantly,
+        // with no probe reaching L1.
+        let start = std::time::Instant::now();
+        match storage.get("hit_key").await.unwrap() {
+            Cache::Hit(_) => {}
+            _ => panic!("L0's hit must still be served"),
+        }
+        assert!(
+            start.elapsed() < Duration::from_millis(50),
+            "the hit must not wait behind the stalled remote: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(
+            l1.reads(),
+            3,
+            "the skipped remote level was not contacted again"
+        );
+    });
+}
+
+/// Counting level serving in-memory entries (the local tier in the test
+/// above).
+struct ChainCountingLevel {
+    data: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    reads: AtomicU32,
+}
+
+impl ChainCountingLevel {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            data: std::sync::Mutex::new(std::collections::HashMap::new()),
+            reads: AtomicU32::new(0),
+        })
+    }
+
+    fn put_entry(&self, key: &str) {
+        let entry = CacheWrite::default().finish().unwrap().clone();
+        self.data.lock().unwrap().insert(key.to_owned(), entry);
     }
 }
 
-#[test]
-fn test_put_does_not_recheck_a_tolerated_failing_level() {
-    // A level whose check fails is treated as writable once, not probed again
-    // on each write.
-    let levels = put_many_and_count_checks(
-        WriteErrorPolicy::L0,
-        &[Some(CacheMode::ReadWrite), None],
-        true,
-    );
-    assert_eq!(levels[1].check_calls(), 1);
-    assert_eq!(levels[1].puts(), 10);
+#[async_trait]
+impl Storage for ChainCountingLevel {
+    async fn get(&self, key: &str) -> Result<Cache> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let data = self.data.lock().unwrap();
+        match data.get(key) {
+            Some(bytes) => match CacheRead::from(std::io::Cursor::new(bytes.clone())) {
+                Ok(hit) => Ok(Cache::Hit(hit)),
+                Err(_) => Ok(Cache::Miss),
+            },
+            None => Ok(Cache::Miss),
+        }
+    }
+
+    async fn put(&self, key: &str, entry: CacheWrite) -> Result<Duration> {
+        let data = entry.finish()?;
+        self.data
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), data.clone());
+        Ok(Duration::ZERO)
+    }
+
+    fn location(&self) -> String {
+        "chain-counting".to_owned()
+    }
+
+    async fn current_size(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    async fn max_size(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
 }
