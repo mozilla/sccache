@@ -614,7 +614,8 @@ where
             out_pretty,
             fmt_duration_as_secs(&start.elapsed())
         );
-        let (key, key_cacheable, compilation, weak_toolchain_key, direct_cache_type) = match result {
+        let (key, key_cacheable, compilation, weak_toolchain_key, direct_cache_type) = match result
+        {
             Err(e) => {
                 return match e.downcast::<ProcessError>() {
                     Ok(ProcessError(output)) => {
@@ -630,7 +631,13 @@ where
                 compilation,
                 weak_toolchain_key,
                 direct_cache_type,
-            }) => (key, cacheable, compilation, weak_toolchain_key, direct_cache_type),
+            }) => (
+                key,
+                cacheable,
+                compilation,
+                weak_toolchain_key,
+                direct_cache_type,
+            ),
         };
         debug!("[{}]: Hash key: {}", out_pretty, key);
         // If `ForceRecache` is enabled, we won't check the cache.
