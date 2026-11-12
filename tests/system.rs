@@ -633,6 +633,56 @@ fn test_gcc_clang_depfile(compiler: Compiler, tempdir: &Path) {
     assert_ne!(first, second);
 }
 
+fn test_gcc_clang_embed(compiler: Compiler, tempdir: &Path) {
+    println!("test_gcc_clang_embed: {}", compiler.name);
+    const SRC: &str = "embed.c";
+    fs::create_dir_all(tempdir.join("embed-data")).unwrap();
+    write_source(tempdir, "embed-data/data.bin", "first");
+    write_source(
+        tempdir,
+        SRC,
+        "const char data[] = {
+#embed <data.bin>
+};
+",
+    );
+    const EMBED_ARGS: &[&str] = &["-std=c2x", "--embed-dir=embed-data"];
+    if !Command::new(&compiler.exe)
+        .args(compile_args(compiler.name, SRC, OUTPUT))
+        .args(EMBED_ARGS)
+        .current_dir(tempdir)
+        .envs(compiler.env_vars.clone())
+        .status()
+        .unwrap()
+        .success()
+    {
+        warn!("{} does not support #embed, skipping test", compiler.name);
+        return;
+    }
+
+    zero_stats();
+    let compile = || {
+        compiler
+            .compile(tempdir, SRC, OUTPUT)
+            .args(EMBED_ARGS)
+            .assert()
+            .success();
+    };
+    compile();
+    compile();
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_hits.all());
+        assert_eq!(1, info.stats.cache_misses.all());
+    });
+    // Only the embedded file changes.
+    write_source(tempdir, "embed-data/data.bin", "second");
+    compile();
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_hits.all());
+        assert_eq!(2, info.stats.cache_misses.all());
+    });
+}
+
 fn run_sccache_command_tests(compiler: Compiler, tempdir: &Path, preprocessor_cache_mode: bool) {
     if compiler.name != "clang++" {
         test_basic_compile(compiler.clone(), tempdir);
@@ -659,6 +709,7 @@ fn run_sccache_command_tests(compiler: Compiler, tempdir: &Path, preprocessor_ca
         test_gcc_clang_no_warnings_from_macro_expansion(compiler.clone(), tempdir);
         test_split_dwarf_object_generate_output_dir_changes(compiler.clone(), tempdir);
         test_gcc_clang_depfile(compiler.clone(), tempdir);
+        test_gcc_clang_embed(compiler.clone(), tempdir);
     }
     if compiler.name == "clang++" {
         test_clang_multicall(compiler.clone(), tempdir);
