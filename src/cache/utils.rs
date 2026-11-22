@@ -98,6 +98,6 @@ mod test {
         assert_eq!(
             make_key_path("dinosaurbig").unwrap(),
             PathBuf::from_str("d/i/dinosaurbig").unwrap()
-        )
+        );
     }
 }
