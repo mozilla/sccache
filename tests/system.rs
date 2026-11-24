@@ -758,8 +758,9 @@ fn test_compile_with_define(compiler: Compiler, tempdir: &Path) {
         .stderr(predicates::str::contains("warning:").from_utf8().not());
 }
 
-/// The same source compiled from two directories, each compile naming its own
-/// in `SCCACHE_BASEDIRS`, with none configured on the server: the second is a hit.
+/// The same source compiled from two directories with none configured on the
+/// server: the second misses until its compile names it in `SCCACHE_BASEDIRS`,
+/// as the first one's did.
 fn test_basedirs_from_compile_env(compiler: Compiler, tempdir: &Path) {
     let Compiler {
         name,
@@ -768,31 +769,37 @@ fn test_basedirs_from_compile_env(compiler: Compiler, tempdir: &Path) {
     } = compiler;
     println!("test_basedirs_from_compile_env: {}", name);
     zero_stats();
-    for dir in ["basedirs-a", "basedirs-b"] {
+    let dirs = ["basedirs-a", "basedirs-b"].map(|dir| {
         let dir = tempdir.join(dir);
         fs::create_dir_all(&dir).unwrap();
         copy_to_tempdir(&[INPUT_FOR_BASEDIRS], &dir);
-        // The absolute input and the include path name the directory. Only the
-        // preprocessor cache key holds it: the object key hashes output
-        // preprocessed without line markers (-P, or -EP for cl.exe).
+        dir
+    });
+    let compile = |dir: &Path, set_basedirs: bool| {
+        // The absolute input and the include path name the directory.
         let input = dir.join(INPUT_FOR_BASEDIRS);
         let include = OsString::from(format!("-I{}", dir.display()));
-        sccache_command()
-            .args(compile_cmdline(
-                name,
-                &exe,
-                input.to_str().unwrap(),
-                OUTPUT,
-                vec![include],
-            ))
-            .current_dir(&dir)
-            .envs(env_vars.clone())
-            .env("SCCACHE_BASEDIRS", &dir)
-            .assert()
-            .success();
-    }
+        let mut cmd = sccache_command();
+        if set_basedirs {
+            cmd.env("SCCACHE_BASEDIRS", dir);
+        }
+        cmd.args(compile_cmdline(
+            name,
+            &exe,
+            input.to_str().unwrap(),
+            OUTPUT,
+            vec![include],
+        ))
+        .current_dir(dir)
+        .envs(env_vars.clone())
+        .assert()
+        .success();
+    };
+    compile(&dirs[0], true);
+    compile(&dirs[1], false);
+    compile(&dirs[1], true);
     get_stats(|info| {
-        assert_eq!(&1, info.stats.cache_misses.get("C/C++").unwrap());
+        assert_eq!(&2, info.stats.cache_misses.get("C/C++").unwrap());
         assert_eq!(&1, info.stats.cache_hits.get("C/C++").unwrap());
     });
 }
@@ -852,7 +859,11 @@ fn run_sccache_command_tests(compiler: Compiler, tempdir: &Path, preprocessor_ca
         test_basic_compile(compiler.clone(), tempdir);
         test_basic_compile_into_null(compiler.clone(), tempdir);
         test_basic_compile_into_dev_stdout(compiler.clone(), tempdir);
-        test_basedirs_from_compile_env(compiler.clone(), tempdir);
+        // Otherwise sccache preprocesses without line markers (-P, or -EP for
+        // cl.exe) and the key holds no directory to strip.
+        if preprocessor_cache_mode {
+            test_basedirs_from_compile_env(compiler.clone(), tempdir);
+        }
     }
     test_compile_with_define(compiler.clone(), tempdir);
     if compiler.name == "cl.exe" {
@@ -2525,10 +2536,11 @@ fn test_unreadable_preprocessor_cache_entry_is_a_miss() {
 /// the include files the entry records have to be checked in the tree being
 /// compiled. Two checkouts whose headers disagree cannot have the same object.
 /// See issue #2863.
-#[test]
+#[test_case(false ; "basedirs at startup")]
+#[test_case(true ; "basedirs per compile")]
 #[serial]
 #[cfg(all(unix, not(target_os = "macos")))]
-fn test_basedirs_preprocessor_cache_checks_own_tree() {
+fn test_basedirs_preprocessor_cache_checks_own_tree(per_compile: bool) {
     let _ = env_logger::try_init();
     let tempdir = tempfile::Builder::new()
         .prefix("sccache_system_test")
@@ -2569,26 +2581,31 @@ fn test_basedirs_preprocessor_cache_checks_own_tree() {
     }
 
     let mut sccache_cfg = sccache_client_cfg(tempdir.path(), true);
-    sccache_cfg.basedirs = trees
-        .iter()
-        .map(|tree| tree.to_str().unwrap().to_string())
-        .collect();
+    if !per_compile {
+        sccache_cfg.basedirs = trees
+            .iter()
+            .map(|tree| tree.to_str().unwrap().to_string())
+            .collect();
+    }
     restart_local_daemon_with(tempdir.path(), &sccache_cfg);
     zero_stats();
 
     let compile = |tree: &Path| {
-        sccache_command()
-            .args(compile_cmdline(
-                compiler.name,
-                &compiler.exe,
-                "main.c",
-                "main.o",
-                vec![OsString::from(format!("-I{}", tree.join("inc").display()))],
-            ))
-            .current_dir(tree)
-            .envs(compiler.env_vars.clone())
-            .assert()
-            .success();
+        let mut cmd = sccache_command();
+        if per_compile {
+            cmd.env("SCCACHE_BASEDIRS", tree);
+        }
+        cmd.args(compile_cmdline(
+            compiler.name,
+            &compiler.exe,
+            "main.c",
+            "main.o",
+            vec![OsString::from(format!("-I{}", tree.join("inc").display()))],
+        ))
+        .current_dir(tree)
+        .envs(compiler.env_vars.clone())
+        .assert()
+        .success();
         fs::read(tree.join("main.o")).unwrap()
     };
 
