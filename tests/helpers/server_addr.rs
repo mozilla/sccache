@@ -38,23 +38,30 @@ impl ServerAddr {
     fn new() -> Self {
         let dir = std::env::temp_dir().join("sccache_test_ports");
         std::fs::create_dir_all(&dir).unwrap();
-        loop {
+        for _ in 0..100 {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let reservation = dir.join(port.to_string());
-            if std::fs::OpenOptions::new()
+            match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&reservation)
-                .is_ok()
             {
-                return ServerAddr {
-                    var: "SCCACHE_SERVER_PORT",
-                    value: port.to_string().into(),
-                    reservation,
-                };
+                Ok(_) => {
+                    return ServerAddr {
+                        var: "SCCACHE_SERVER_PORT",
+                        value: port.to_string().into(),
+                        reservation,
+                    };
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("failed to reserve {}: {e}", reservation.display()),
             }
         }
+        panic!(
+            "no free port without a reservation in {}; remove stale files there",
+            dir.display()
+        );
     }
 }
 
