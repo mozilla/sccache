@@ -219,7 +219,7 @@ jobs:
         run: |
           mkdir -p .cargo
           echo '[env]
-          LLVM_PROFILE_FILE = { value = "target/debug/coverage/default-%p-%8m.profraw", relative = true }' >> .cargo/config.toml
+          LLVM_PROFILE_FILE = { value = "target/debug/coverage/default-%8m.profraw", relative = true }' >> .cargo/config.toml
 
       - if: ${{ matrix.cuda != '' && runner.os == 'Linux' }}
         name: Free disk space for CUDA tests
