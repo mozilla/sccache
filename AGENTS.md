@@ -56,10 +56,12 @@ cargo nextest run --locked --lib --bins --tests
 Also keep in mind:
 
 - CI runs tests with [cargo-nextest](https://nexte.st), one process per test.
-  `#[serial]` only serializes within a process, so tests that share state
-  across processes (the default server port, `tests/test-crate`) also need to
-  be in the `sccache-server` test group in `.config/nextest.toml`. Plain
-  `cargo test` still works.
+  `#[serial]` only serializes within a process. Integration tests get their
+  own server address through `tests/harness` or `tests/helpers` (and
+  `SccacheTest` copies `tests/test-crate` into its tempdir), so they can run
+  in parallel; tests that still share state across processes (fixed ports,
+  container names) need the `sccache-server` test group in
+  `.config/nextest.toml`. Plain `cargo test` still works.
 
 - MSRV is the `rust-version` in `Cargo.toml` (kept in sync with `README.md` and
   the CI toolchain). Do not use newer language or std features.

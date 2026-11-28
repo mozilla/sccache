@@ -4,18 +4,9 @@ sccache-server = { max-threads = 1 }
 # nextest runs each test in its own process, so serial_test's in-process locks
 # no longer apply. The `#[serial]` tests in src/ and tests/sccache_dist.rs only
 # guard process-local state (env vars, child reaping) and need nothing here.
-# These binaries start or query the sccache server on the default port, share
-# tests/test-crate, or (dist) use fixed ports and container names, so none of
-# their tests may overlap, even across binaries.
+# The dist tests use fixed ports and container names, so none may overlap.
 [[profile.default.overrides]]
-filter = """
-binary_id(sccache::cache_hit_rate)
-| binary_id(sccache::dist)
-| binary_id(sccache::logging)
-| binary_id(sccache::sccache_args)
-| binary_id(sccache::sccache_cargo)
-| binary_id(sccache::system)
-"""
+filter = "binary_id(sccache::dist)"
 test-group = "sccache-server"
 
 [profile.ci]

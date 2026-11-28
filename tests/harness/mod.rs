@@ -43,6 +43,9 @@ const SERVER_PORT: u16 = 12345; // arbitrary
 
 const TC_CACHE_SIZE: u64 = 1024 * 1024 * 1024; // 1 gig
 
+#[path = "../helpers/server_addr.rs"]
+mod server_addr;
+
 pub fn start_local_daemon(cfg_path: &Path, cached_cfg_path: &Path) {
     // Don't run this with run() because on Windows `wait_with_output`
     // will hang because the internal server process is not detached.
@@ -127,7 +130,8 @@ pub fn init_cargo(path: &Path, cargo_name: &str) -> PathBuf {
     cargo_path
 }
 
-// Prune any environment variables that could adversely affect test execution.
+// Prune any environment variables that could adversely affect test execution,
+// and point the command at this test's own server.
 pub fn prune_command(mut cmd: Command) -> Command {
     use sccache::util::OsStrExt;
 
@@ -136,6 +140,7 @@ pub fn prune_command(mut cmd: Command) -> Command {
             cmd.env_remove(var);
         }
     }
+    server_addr::with_server_env(&mut cmd);
     cmd
 }
 

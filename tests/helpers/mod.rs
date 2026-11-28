@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
+mod server_addr;
+
 pub static CRATE_DIR: LazyLock<PathBuf> =
     LazyLock::new(|| Path::new(file!()).parent().unwrap().join("../test-crate"));
 pub static CARGO: LazyLock<OsString> = LazyLock::new(|| std::env::var_os("CARGO").unwrap());
@@ -43,6 +45,8 @@ pub struct SccacheTest<'a> {
     #[allow(dead_code)]
     pub tempdir: tempfile::TempDir,
     pub env: Vec<(&'a str, std::ffi::OsString)>,
+    /// A copy of the test crate, so concurrent tests don't share its directory.
+    pub crate_dir: PathBuf,
 }
 
 impl SccacheTest<'_> {
@@ -58,13 +62,18 @@ impl SccacheTest<'_> {
         fs::create_dir(&cache_dir)?;
         let cargo_dir = tempdir.path().join("cargo");
         fs::create_dir(&cargo_dir)?;
+        let crate_dir = tempdir.path().join("test-crate");
+        fs::create_dir_all(crate_dir.join("src"))?;
+        for file in ["Cargo.toml", "Cargo.lock", "src/lib.rs", "src/bin.rs"] {
+            fs::copy(CRATE_DIR.join(file), crate_dir.join(file))?;
+        }
 
         // Ensure there's no existing sccache server running.
         stop_sccache()?;
 
         trace!("sccache --start-server");
 
-        Command::new(SCCACHE_BIN.as_os_str())
+        sccache_command()
             .arg("--start-server")
             .env("SCCACHE_DIR", &cache_dir)
             .assert()
@@ -80,6 +89,7 @@ impl SccacheTest<'_> {
             // Explicitly disable incremental compilation, which sccache doesn't cache by default.
             ("CARGO_INCREMENTAL", OsString::from("0")),
             ("TEST_ENV_VAR", OsString::from("1")),
+            server_addr::server_env(),
         ];
 
         if let Some(vec) = additional_envs {
@@ -89,6 +99,7 @@ impl SccacheTest<'_> {
         Ok(SccacheTest {
             tempdir,
             env: env.clone(),
+            crate_dir,
         })
     }
 
@@ -97,7 +108,7 @@ impl SccacheTest<'_> {
     pub fn show_stats(&self) -> assert_cmd::assert::AssertResult {
         trace!("sccache --show-stats");
 
-        Command::new(SCCACHE_BIN.as_os_str())
+        sccache_command()
             .args(["--show-stats", "--stats-format=json"])
             .assert()
             .try_success()
@@ -112,7 +123,7 @@ impl SccacheTest<'_> {
 
         trace!("sccache {cmd}");
 
-        Command::new(SCCACHE_BIN.as_os_str())
+        sccache_command()
             .args([cmd, "--stats-format=text"])
             .assert()
             .try_success()
@@ -125,10 +136,17 @@ impl Drop for SccacheTest<'_> {
     }
 }
 
+/// A sccache command that talks to the current test's server.
+pub fn sccache_command() -> Command {
+    let mut cmd = Command::new(SCCACHE_BIN.as_os_str());
+    server_addr::with_server_env(&mut cmd);
+    cmd
+}
+
 pub fn stop_sccache() -> Result<()> {
     trace!("sccache --stop-server");
 
-    Command::new(SCCACHE_BIN.as_os_str())
+    sccache_command()
         .arg("--stop-server")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -141,7 +159,7 @@ pub fn cargo_clean(test_info: &SccacheTest) -> Result<()> {
     Command::new(CARGO.as_os_str())
         .args(["clean"])
         .envs(test_info.env.iter().cloned())
-        .current_dir(CRATE_DIR.as_os_str())
+        .current_dir(&test_info.crate_dir)
         .assert()
         .try_success()?;
     Ok(())

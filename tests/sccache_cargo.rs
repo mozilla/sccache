@@ -6,13 +6,12 @@
 pub mod helpers;
 
 use anyhow::{Context, Result, bail};
-use helpers::{CARGO, CRATE_DIR, cargo_clean, stop_sccache};
+use helpers::{CARGO, CRATE_DIR, cargo_clean, sccache_command, stop_sccache};
 
 use assert_cmd::prelude::*;
 use fs_err as fs;
-use helpers::{SCCACHE_BIN, SccacheTest};
+use helpers::SccacheTest;
 use predicates::prelude::*;
-use serial_test::serial;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,36 +20,31 @@ use std::process::Command;
 extern crate log;
 
 #[test]
-#[serial]
 fn test_rust_cargo_check() -> Result<()> {
     test_rust_cargo_cmd("check", SccacheTest::new(None)?)
 }
 
 #[test]
-#[serial]
 fn test_rust_cargo_check_readonly() -> Result<()> {
     test_rust_cargo_cmd_readonly("check", SccacheTest::new(None)?)
 }
 
 #[test]
-#[serial]
 fn test_rust_cargo_build() -> Result<()> {
     test_rust_cargo_cmd("build", SccacheTest::new(None)?)
 }
 
 #[test]
-#[serial]
 fn test_rust_cargo_build_readonly() -> Result<()> {
     test_rust_cargo_cmd_readonly("build", SccacheTest::new(None)?)
 }
 
 #[test]
-#[serial]
 #[cfg(unix)]
 fn test_run_log_no_perm() -> Result<()> {
     trace!("sccache with log");
     stop_sccache()?;
-    let mut cmd = Command::new(SCCACHE_BIN.as_os_str());
+    let mut cmd = sccache_command();
     cmd.arg("gcc")
         .env("SCCACHE_ERROR_LOG", "/no-perm.log") // Should not work
         .env("SCCACHE_LOG", "debug");
@@ -62,7 +56,6 @@ fn test_run_log_no_perm() -> Result<()> {
 }
 
 #[test]
-#[serial]
 fn test_run_log() -> Result<()> {
     trace!("sccache with log");
     stop_sccache()?;
@@ -72,7 +65,7 @@ fn test_run_log() -> Result<()> {
         .tempdir()
         .context("Failed to create tempdir")?;
     let tmppath = tempdir.path().join("perm.log");
-    let mut cmd = Command::new(SCCACHE_BIN.as_os_str());
+    let mut cmd = sccache_command();
     cmd.arg("--start-server")
         .env("SCCACHE_ERROR_LOG", &tmppath) // Should not work
         .env("SCCACHE_LOG", "debug");
@@ -86,14 +79,12 @@ fn test_run_log() -> Result<()> {
 /// This test checks that changing an environment variable reference by env! is detected by
 /// sccache, causes a rebuild and is correctly printed to stdout.
 #[test]
-#[serial]
 fn test_rust_cargo_run_with_env_dep_parsing() -> Result<()> {
     test_rust_cargo_env_dep(SccacheTest::new(None)?)
 }
 
 #[cfg(feature = "unstable")]
 #[test]
-#[serial]
 fn test_rust_cargo_check_nightly() -> Result<()> {
     use std::ffi::OsString;
 
@@ -108,7 +99,6 @@ fn test_rust_cargo_check_nightly() -> Result<()> {
 
 #[cfg(feature = "unstable")]
 #[test]
-#[serial]
 fn test_rust_cargo_check_nightly_readonly() -> Result<()> {
     use std::ffi::OsString;
 
@@ -123,7 +113,6 @@ fn test_rust_cargo_check_nightly_readonly() -> Result<()> {
 
 #[cfg(feature = "unstable")]
 #[test]
-#[serial]
 fn test_rust_cargo_build_nightly() -> Result<()> {
     use std::ffi::OsString;
 
@@ -138,7 +127,6 @@ fn test_rust_cargo_build_nightly() -> Result<()> {
 
 #[cfg(feature = "unstable")]
 #[test]
-#[serial]
 fn test_rust_cargo_build_nightly_readonly() -> Result<()> {
     use std::ffi::OsString;
 
@@ -162,7 +150,7 @@ fn test_rust_cargo_cmd(cmd: &str, test_info: SccacheTest) -> Result<()> {
     Command::new(CARGO.as_os_str())
         .args([cmd, "--color=never"])
         .envs(test_info.env.iter().cloned())
-        .current_dir(CRATE_DIR.as_os_str())
+        .current_dir(&test_info.crate_dir)
         .assert()
         .try_stderr(predicates::str::contains("\x1b[").from_utf8().not())?
         .try_success()?;
@@ -171,7 +159,7 @@ fn test_rust_cargo_cmd(cmd: &str, test_info: SccacheTest) -> Result<()> {
     Command::new(CARGO.as_os_str())
         .args([cmd, "--color=always"])
         .envs(test_info.env.iter().cloned())
-        .current_dir(CRATE_DIR.as_os_str())
+        .current_dir(&test_info.crate_dir)
         .assert()
         .try_stderr(predicates::str::contains("\x1b[").from_utf8())?
         .try_success()?;
@@ -199,7 +187,7 @@ fn restart_sccache(
 
     trace!("sccache --start-server");
 
-    let mut cmd = Command::new(SCCACHE_BIN.as_os_str());
+    let mut cmd = sccache_command();
     cmd.arg("--start-server");
     cmd.env("SCCACHE_DIR", &cache_dir);
 
@@ -235,7 +223,7 @@ fn test_rust_cargo_cmd_readonly(cmd: &str, test_info: SccacheTest) -> Result<()>
     Command::new(CARGO.as_os_str())
         .args([cmd, "--color=never"])
         .envs(test_info.env.iter().cloned())
-        .current_dir(CRATE_DIR.as_os_str())
+        .current_dir(&test_info.crate_dir)
         .assert()
         .try_stderr(predicates::str::contains("\x1b[").from_utf8().not())?
         .try_success()?;
@@ -262,7 +250,7 @@ fn test_rust_cargo_cmd_readonly(cmd: &str, test_info: SccacheTest) -> Result<()>
     Command::new(CARGO.as_os_str())
         .args([cmd, "--color=always"])
         .envs(test_info.env.iter().cloned())
-        .current_dir(CRATE_DIR.as_os_str())
+        .current_dir(&test_info.crate_dir)
         .assert()
         .try_stderr(predicates::str::contains("\x1b[").from_utf8())?
         .try_success()?;
@@ -288,7 +276,7 @@ fn test_rust_cargo_cmd_readonly(cmd: &str, test_info: SccacheTest) -> Result<()>
     Command::new(CARGO.as_os_str())
         .args([cmd, "--color=always"])
         .envs(test_info.env.iter().cloned())
-        .current_dir(CRATE_DIR.as_os_str())
+        .current_dir(&test_info.crate_dir)
         .assert()
         .try_stderr(predicates::str::contains("\x1b[").from_utf8())?
         .try_success()?;
@@ -316,7 +304,7 @@ fn test_rust_cargo_env_dep(test_info: SccacheTest) -> Result<()> {
     Command::new(CARGO.as_os_str())
         .args(["run", "--color=never"])
         .envs(test_info.env.iter().cloned())
-        .current_dir(CRATE_DIR.as_os_str())
+        .current_dir(&test_info.crate_dir)
         .assert()
         .try_stderr(predicates::str::contains("\x1b[").from_utf8().not())?
         .try_stdout(predicates::str::contains("Env var: 1"))?
@@ -328,7 +316,7 @@ fn test_rust_cargo_env_dep(test_info: SccacheTest) -> Result<()> {
         .args(["run", "--color=always"])
         .envs(test_info.env.iter().cloned())
         .env("TEST_ENV_VAR", "OTHER_VALUE")
-        .current_dir(CRATE_DIR.as_os_str())
+        .current_dir(&test_info.crate_dir)
         .assert()
         .try_stderr(predicates::str::contains("\x1b[").from_utf8())?
         .try_stdout(predicates::str::contains("Env var: OTHER_VALUE"))?
@@ -349,7 +337,6 @@ fn test_rust_cargo_env_dep(test_info: SccacheTest) -> Result<()> {
 /// Test that building a simple Rust crate with cargo using sccache in read-only mode with an empty cache results in
 /// a cache miss that is produced by the readonly storage wrapper (and does not attempt to write to the underlying cache).
 #[test]
-#[serial]
 fn test_rust_cargo_cmd_readonly_preemtive_block() -> Result<()> {
     let test_info = SccacheTest::new(None)?;
     // `cargo clean` first, just to be sure there's no leftover build objects.
@@ -376,7 +363,7 @@ fn test_rust_cargo_cmd_readonly_preemtive_block() -> Result<()> {
     Command::new(CARGO.as_os_str())
         .args(["build", "--color=never"])
         .envs(test_info.env.iter().cloned())
-        .current_dir(CRATE_DIR.as_os_str())
+        .current_dir(&test_info.crate_dir)
         .assert()
         .try_stderr(predicates::str::contains("\x1b[").from_utf8().not())?
         .try_success()?;
@@ -489,7 +476,6 @@ fn read_dep_info(target_dir: &Path, name: &str) -> Result<String> {
 /// The same dependency built from two checkouts, the second one being a cache hit.
 /// Whose paths does the second checkout's dep-info name? (mozilla/sccache#984)
 #[test]
-#[serial]
 fn test_rust_cargo_dep_info_from_other_checkout() -> Result<()> {
     let test_info = SccacheTest::new(None)?;
 
@@ -567,7 +553,6 @@ fn real_tempdir(test_info: &SccacheTest) -> Result<PathBuf> {
 /// A crate and its path dependency, built from two checkouts listed in `SCCACHE_BASEDIRS`,
 /// hit in the second one, whose dep-info still names its own files.
 #[test]
-#[serial]
 fn test_rust_cargo_basedirs_other_checkout() -> Result<()> {
     let test_info = SccacheTest::new(None)?;
     let tempdir = real_tempdir(&test_info)?;
@@ -580,7 +565,7 @@ fn test_rust_cargo_basedirs_other_checkout() -> Result<()> {
 
     write_out_dir_crate(&a)?;
     cargo_build(&test_info, &a)?;
-    Command::new(SCCACHE_BIN.as_os_str())
+    sccache_command()
         .arg("--zero-stats")
         .assert()
         .try_success()?;
@@ -617,7 +602,6 @@ fn test_rust_cargo_basedirs_other_checkout() -> Result<()> {
 /// `SCCACHE_BASEDIRS` set for each build rather than for the server: each checkout
 /// names only its own root and the second one still hits.
 #[test]
-#[serial]
 fn test_rust_cargo_basedirs_from_compile_env() -> Result<()> {
     let test_info = SccacheTest::new(None)?;
     let tempdir = real_tempdir(&test_info)?;
@@ -626,7 +610,7 @@ fn test_rust_cargo_basedirs_from_compile_env() -> Result<()> {
 
     write_out_dir_crate(&a)?;
     cargo_build_with_env(&test_info, &a, &[("SCCACHE_BASEDIRS", a.as_os_str())])?;
-    Command::new(SCCACHE_BIN.as_os_str())
+    sccache_command()
         .arg("--zero-stats")
         .assert()
         .try_success()?;
@@ -653,7 +637,6 @@ fn test_rust_cargo_basedirs_from_compile_env() -> Result<()> {
 /// Test that without `SCCACHE_ALLOW_INCREMENTAL`, enabling cargo's incremental
 /// compilation still makes sccache refuse to run.
 #[test]
-#[serial]
 fn test_rust_cargo_incremental_refused_by_default() -> Result<()> {
     let test_info = SccacheTest::new(None)?;
     // Clean before setting the env var below: the refusal fires on any rustc
@@ -667,7 +650,7 @@ fn test_rust_cargo_incremental_refused_by_default() -> Result<()> {
         // Explicitly off, so the default is still tested on a machine that opted
         // in globally (`.env_remove` cannot undo cargo's `[env]` table).
         .env("SCCACHE_ALLOW_INCREMENTAL", "0")
-        .current_dir(CRATE_DIR.as_os_str())
+        .current_dir(&test_info.crate_dir)
         .assert()
         .try_stderr(predicates::str::contains("incremental compilation is prohibited").from_utf8())?
         .try_failure()?;
@@ -687,7 +670,7 @@ fn build_incremental_twice(test_info: &SccacheTest, allow: &str) -> Result<[bool
             .envs(test_info.env.iter().cloned())
             .env("CARGO_INCREMENTAL", "1")
             .env("SCCACHE_ALLOW_INCREMENTAL", allow)
-            .current_dir(CRATE_DIR.as_os_str())
+            .current_dir(&test_info.crate_dir)
             .assert()
             .try_success()?;
         *session = std::fs::read_dir(&incremental_dir).is_ok_and(|dir| {
@@ -702,7 +685,6 @@ fn build_incremental_twice(test_info: &SccacheTest, allow: &str) -> Result<[bool
 /// splits per invocation: the workspace crates cargo hands `-C incremental=`
 /// bypass the cache, while its registry dependencies keep hitting it.
 #[test]
-#[serial]
 fn test_rust_cargo_incremental_allowed_deps_cached() -> Result<()> {
     let test_info = SccacheTest::new(None)?;
 
@@ -730,7 +712,6 @@ fn test_rust_cargo_incremental_allowed_deps_cached() -> Result<()> {
 /// Test that with `SCCACHE_ALLOW_INCREMENTAL=cache` the workspace crates cargo hands
 /// `-C incremental=` are cached too.
 #[test]
-#[serial]
 fn test_rust_cargo_incremental_cached() -> Result<()> {
     let test_info = SccacheTest::new(None)?;
 
@@ -761,7 +742,6 @@ fn test_rust_cargo_incremental_cached() -> Result<()> {
 /// different target directory. On macOS the linker writes the proc-macro dylib's own path into
 /// it, so hashing the whole file gave every target directory its own key.
 #[test]
-#[serial]
 fn test_rust_cargo_proc_macro_in_another_target_dir() -> Result<()> {
     let test_info = SccacheTest::new(None)?;
     let root = test_info.tempdir.path();

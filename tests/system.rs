@@ -30,7 +30,6 @@ use log::Level::Trace;
 use predicates::prelude::*;
 use regex::Regex;
 use sccache::lru_disk_cache::CACHEDIR_TAG_FILE_NAME;
-use serial_test::serial;
 use std::collections::HashMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -2001,7 +2000,9 @@ fn find_cuda_compilers() -> Vec<Compiler> {
 //    AMD's official debian packages.
 // 3. Otherwise, just bail.
 fn find_hip_compiler() -> Option<Compiler> {
-    let env_vars: Vec<(OsString, OsString)> = env::vars_os().collect();
+    let env_vars: Vec<(OsString, OsString)> = env::vars_os()
+        .filter(|(var, _)| !var.to_string_lossy().starts_with("SCCACHE_"))
+        .collect();
 
     if let Ok(hip_clang_path) = env::var("HIP_CLANG_PATH") {
         let clang_path = Path::new(&hip_clang_path).join("clang");
@@ -2034,7 +2035,6 @@ fn find_hip_compiler() -> Option<Compiler> {
 // are not run.
 #[test_case(true ; "with preprocessor cache")]
 #[test_case(false ; "without preprocessor cache")]
-#[serial]
 #[cfg(any(unix, target_env = "msvc"))]
 fn test_sccache_command(preprocessor_cache_mode: bool) {
     let _ = env_logger::try_init();
@@ -2092,7 +2092,6 @@ fn test_sccache_command(preprocessor_cache_mode: bool) {
 /// part of that key too.
 #[test_case(true ; "with preprocessor cache")]
 #[test_case(false ; "without preprocessor cache")]
-#[serial]
 #[cfg(all(unix, not(target_os = "macos")))]
 fn test_assembler_affects_cache(preprocessor_cache_mode: bool) {
     use fs_err::os::unix::fs::OpenOptionsExt;
@@ -2264,7 +2263,6 @@ const MULTIARCH_INCLUDING_SRC: &str = "#ifdef __SSE2__\n#include \"sse2_impl.h\"
 #[test_case(false, false ; "without preprocessor cache, code in the source")]
 #[test_case(true, true ; "with preprocessor cache, code in headers")]
 #[test_case(false, true ; "without preprocessor cache, code in headers")]
-#[serial]
 #[cfg(target_os = "macos")]
 fn test_multiarch_slice_specific_code_affects_cache(
     preprocessor_cache_mode: bool,
@@ -2330,7 +2328,6 @@ fn test_multiarch_slice_specific_code_affects_cache(
 /// `-arch`'s includes only; sccache must match it on a miss and on a hit.
 #[test_case(true ; "with preprocessor cache")]
 #[test_case(false ; "without preprocessor cache")]
-#[serial]
 #[cfg(target_os = "macos")]
 fn test_multiarch_depfile_matches_compiler(preprocessor_cache_mode: bool) {
     let _ = env_logger::try_init();
@@ -2415,7 +2412,6 @@ fn restart_local_daemon_with(dir: &Path, cfg: &sccache::config::FileConfig) {
 /// A preprocessor cache entry sccache cannot read, whether truncated or in a
 /// format it does not know, must not fail the compilation.
 #[test]
-#[serial]
 #[cfg(all(unix, not(target_os = "macos")))]
 fn test_unreadable_preprocessor_cache_entry_is_a_miss() {
     let _ = env_logger::try_init();
@@ -2485,7 +2481,6 @@ fn test_unreadable_preprocessor_cache_entry_is_a_miss() {
 /// compiled. Two checkouts whose headers disagree cannot have the same object.
 /// See issue #2863.
 #[test]
-#[serial]
 #[cfg(all(unix, not(target_os = "macos")))]
 fn test_basedirs_preprocessor_cache_checks_own_tree() {
     let _ = env_logger::try_init();
@@ -2580,7 +2575,6 @@ fn test_basedirs_preprocessor_cache_checks_own_tree() {
 /// build tree, must be checked where the compiler found it, even when the
 /// source's basedir holds a file of the same name at the same relative path.
 #[test]
-#[serial]
 #[cfg(all(unix, not(target_os = "macos")))]
 fn test_basedirs_preprocessor_cache_checks_header_in_other_basedir() {
     let _ = env_logger::try_init();
@@ -2668,7 +2662,6 @@ fn test_basedirs_preprocessor_cache_checks_header_in_other_basedir() {
 /// checkout names only its own root and the second one still hits.
 #[test_case(true ; "with preprocessor cache")]
 #[test_case(false ; "without preprocessor cache")]
-#[serial]
 #[cfg(unix)]
 fn test_basedirs_from_compile_env(preprocessor_cache_mode: bool) {
     let _ = env_logger::try_init();
@@ -2748,7 +2741,6 @@ fn test_basedirs_from_compile_env(preprocessor_cache_mode: bool) {
 }
 
 #[test]
-#[serial]
 fn test_stats_no_server() {
     // Ensure there's no existing sccache server running.
     stop_local_daemon();
@@ -2761,7 +2753,6 @@ fn test_stats_no_server() {
 
 #[test_case(true ; "with preprocessor cache")]
 #[test_case(false ; "without preprocessor cache")]
-#[serial]
 #[cfg(any(unix, target_env = "msvc"))]
 fn test_cuda_sccache_command(preprocessor_cache_mode: bool) {
     let _ = env_logger::try_init();
@@ -2806,7 +2797,6 @@ fn test_cuda_sccache_command(preprocessor_cache_mode: bool) {
 
 #[test_case(true ; "with preprocessor cache")]
 #[test_case(false ; "without preprocessor cache")]
-#[serial]
 #[cfg(any(unix, target_env = "msvc"))]
 fn test_hip_sccache_command(preprocessor_cache_mode: bool) {
     let _ = env_logger::try_init();
@@ -2835,7 +2825,6 @@ fn test_hip_sccache_command(preprocessor_cache_mode: bool) {
 
 // Test that invoking (e.g.) a symlink called "gcc" to "sccache" results in sccache invoking gcc
 #[test]
-#[serial]
 #[cfg(unix)]
 fn test_symlinked_exe() {
     let compilers = find_compilers();
@@ -2875,8 +2864,10 @@ fn test_symlinked_exe() {
         let sccache_compiler_alias = tempdir.path().join(exe_filename);
         unix_fs::symlink(&sccache_path, &sccache_compiler_alias).unwrap();
 
-        let compiler_alias_ver_stdout =
-            get_version(Command::new(&sccache_compiler_alias).envs(compiler.env_vars.clone()));
+        let compiler_alias_ver_stdout = get_version(
+            harness::prune_command(Command::new(&sccache_compiler_alias))
+                .envs(compiler.env_vars.clone()),
+        );
         assert_eq!(compiler_ver_stdout, compiler_alias_ver_stdout);
 
         fs::remove_file(&sccache_compiler_alias).unwrap();
@@ -2896,7 +2887,7 @@ fn test_symlinked_exe() {
         )
         .unwrap();
         let compiler_alias_ver_stdout = get_version(
-            Command::new(&sccache_compiler_alias)
+            harness::prune_command(Command::new(&sccache_compiler_alias))
                 .envs(compiler.env_vars)
                 .env("PATH", path),
         );
