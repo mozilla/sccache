@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-use assert_cmd::Command;
+use assert_cmd::{Command, cargo::cargo_bin_cmd};
 use tempfile::tempdir;
 
 use std::{
@@ -206,8 +206,7 @@ fn run_sccache(root: &Path, path: &Path, port: u16, client_side: bool) -> std::p
     paths.push(":");
     paths.push(var_os("PATH").unwrap());
 
-    Command::cargo_bin("sccache")
-        .unwrap()
+    cargo_bin_cmd!("sccache")
         .current_dir(root)
         .env("PATH", paths)
         .env("SCCACHE_DIR", root.join("sccache"))
