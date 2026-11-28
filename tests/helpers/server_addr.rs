@@ -6,13 +6,17 @@
 use std::ffi::OsString;
 use std::process::{Command, Stdio};
 
+#[cfg(not(unix))]
+#[path = "port_reservation.rs"]
+mod port_reservation;
+
 struct ServerAddr {
     var: &'static str,
     value: OsString,
     #[cfg(unix)]
     _dir: tempfile::TempDir,
     #[cfg(not(unix))]
-    reservation: std::path::PathBuf,
+    _port: port_reservation::PortReservation,
 }
 
 impl ServerAddr {
@@ -32,36 +36,14 @@ impl ServerAddr {
         }
     }
 
-    // The port is released before the server binds it, so reserve it with a
-    // file to keep other test processes from picking it too.
     #[cfg(not(unix))]
     fn new() -> Self {
-        let dir = std::env::temp_dir().join("sccache_test_ports");
-        std::fs::create_dir_all(&dir).unwrap();
-        for _ in 0..100 {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let reservation = dir.join(port.to_string());
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&reservation)
-            {
-                Ok(_) => {
-                    return ServerAddr {
-                        var: "SCCACHE_SERVER_PORT",
-                        value: port.to_string().into(),
-                        reservation,
-                    };
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => panic!("failed to reserve {}: {e}", reservation.display()),
-            }
+        let port = port_reservation::PortReservation::new();
+        ServerAddr {
+            var: "SCCACHE_SERVER_PORT",
+            value: port.port.to_string().into(),
+            _port: port,
         }
-        panic!(
-            "no free port without a reservation in {}; remove stale files there",
-            dir.display()
-        );
     }
 }
 
@@ -76,8 +58,6 @@ impl Drop for ServerAddr {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        #[cfg(not(unix))]
-        let _ = std::fs::remove_file(&self.reservation);
     }
 }
 
