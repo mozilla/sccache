@@ -443,6 +443,7 @@ fn cargo_build_with_env(
         .args(["build", "--color=never", "--target-dir"])
         .arg(&target_dir)
         .envs(test_info.env.iter().cloned())
+        .env("CARGO_BUILD_BUILD_DIR", &target_dir)
         .envs(env.iter().copied())
         .current_dir(checkout)
         .assert()
@@ -821,6 +822,7 @@ fn test_rust_cargo_proc_macro_in_another_target_dir() -> Result<()> {
             .args(["build", "--color=never", "--target-dir"])
             .arg(root.join(target_dir))
             .envs(env.iter().cloned())
+            .env("CARGO_BUILD_BUILD_DIR", root.join(target_dir))
             .current_dir(&src)
             .assert()
             .try_success()?;
