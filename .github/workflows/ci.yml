@@ -165,9 +165,23 @@ jobs:
           cuda-version: ${{ matrix.cuda }}
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest@0.9.152
+        shell: bash
+        run: |
+          NEXTEST_VERSION="0.9.152"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            PLATFORM="windows-tar"
+          elif [[ "$RUNNER_OS" == "macOS" ]]; then
+            PLATFORM="mac"
+          elif [[ "$RUNNER_ARCH" == "ARM64" ]]; then
+            PLATFORM="linux-arm"
+          else
+            PLATFORM="linux"
+          fi
+          mkdir -p "$RUNNER_TEMP/nextest"
+          cd "$RUNNER_TEMP/nextest"
+          curl -LsSf --retry 3 "https://get.nexte.st/${NEXTEST_VERSION}/${PLATFORM}" | tar xzf -
+          echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"
+          ./cargo-nextest nextest --version
 
       - name: "`grcov` ~ install"
         if: ${{ ! matrix.no_coverage }}
