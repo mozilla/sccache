@@ -50,10 +50,16 @@ Before sending anything:
 cargo fmt -- --check
 cargo clippy --locked --all-targets -- -D warnings -A unknown-lints \
     -A clippy::type_complexity -A clippy::new-without-default
-cargo test --locked --lib --bins --tests
+cargo nextest run --locked --lib --bins --tests
 ```
 
 Also keep in mind:
+
+- CI runs tests with [cargo-nextest](https://nexte.st), one process per test.
+  `#[serial]` only serializes within a process, so tests that share state
+  across processes (the default server port, `tests/test-crate`) also need to
+  be in the `sccache-server` test group in `.config/nextest.toml`. Plain
+  `cargo test` still works.
 
 - MSRV is the `rust-version` in `Cargo.toml` (kept in sync with `README.md` and
   the CI toolchain). Do not use newer language or std features.

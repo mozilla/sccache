@@ -71,7 +71,7 @@ jobs:
             # Oldest supported version, keep in sync with README.md
             rustc: "1.91.0"
             extra_desc: dist-tests
-            extra_args: --no-default-features --features=dist-tests test_dist_ -- --test-threads 1
+            extra_args: --no-default-features --features=dist-tests test_dist_
           - os: ubuntu-22.04
             rustc: stable
             extra_desc: dist-server
@@ -104,7 +104,6 @@ jobs:
             cuda: "12.8"
             # Oldest supported version, keep in sync with README.md
             rustc: "1.91.0"
-            extra_args: --no-fail-fast
             notest_cuda_compilers: clang++
             extra_desc: cuda12.8
           - os: windows-2022
@@ -165,6 +164,11 @@ jobs:
         with:
           cuda-version: ${{ matrix.cuda }}
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+
       - name: "`grcov` ~ install"
         if: ${{ ! matrix.no_coverage }}
         shell: bash
@@ -210,7 +214,7 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /usr/share/swift /var/lib/apt/lists/*
 
       - name: Execute tests
-        run: cargo test --locked --lib --bins --tests ${{ matrix.extra_args }}
+        run: cargo nextest run --locked --profile ci --lib --bins --tests ${{ matrix.extra_args }}
         env:
           CARGO_INCREMENTAL: "0"
           RUSTC_WRAPPER: ""
