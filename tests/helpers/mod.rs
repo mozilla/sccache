@@ -132,7 +132,6 @@ impl Drop for SccacheTest<'_> {
     }
 }
 
-/// A sccache command that talks to the current test's server.
 /// Copies `tests/test-crate` to `parent/name`, so tests don't build in a shared directory.
 pub fn copy_test_crate(parent: &Path, name: &str) -> Result<PathBuf> {
     let dest = parent.join(name);
@@ -143,6 +142,7 @@ pub fn copy_test_crate(parent: &Path, name: &str) -> Result<PathBuf> {
     Ok(dest)
 }
 
+/// A sccache command that talks to the current test's server.
 pub fn sccache_command() -> Command {
     let mut cmd = Command::new(SCCACHE_BIN.as_os_str());
     server_addr::with_server_env(&mut cmd);
