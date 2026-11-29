@@ -351,7 +351,7 @@ mod tests {
         );
     }
 
-    // `generate-jwt-hs256-key` prints URL-safe base64, so about one key in 32 starts with `-`
+    // `generate-jwt-hs256-key` prints URL-safe base64, so about one key in 64 starts with `-`
     #[test]
     fn auth_generate_jwt_hs256_server_token_secret_key_starting_with_hyphen() {
         let key = "-9LcjCfJykRqRV6hR4sb37JFaVEmSiXVPKr-GJGBtkU";
