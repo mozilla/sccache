@@ -6,7 +6,7 @@
 pub mod helpers;
 
 use anyhow::{Context, Result, bail};
-use helpers::{CARGO, CRATE_DIR, cargo_clean, sccache_command, stop_sccache};
+use helpers::{CARGO, cargo_clean, copy_test_crate, sccache_command, stop_sccache};
 
 use assert_cmd::prelude::*;
 use fs_err as fs;
@@ -403,11 +403,7 @@ fn test_rust_cargo_cmd_readonly_preemtive_block() -> Result<()> {
 ///
 /// Returns the checkout's target directory.
 fn build_checkout(test_info: &SccacheTest, name: &str) -> Result<PathBuf> {
-    let checkout = test_info.tempdir.path().join(name);
-    fs::create_dir_all(checkout.join("src"))?;
-    for file in ["Cargo.toml", "Cargo.lock", "src/lib.rs", "src/bin.rs"] {
-        fs::copy(CRATE_DIR.join(file), checkout.join(file))?;
-    }
+    let checkout = copy_test_crate(test_info.tempdir.path(), name)?;
     cargo_build(test_info, &checkout)
 }
 

@@ -62,11 +62,7 @@ impl SccacheTest<'_> {
         fs::create_dir(&cache_dir)?;
         let cargo_dir = tempdir.path().join("cargo");
         fs::create_dir(&cargo_dir)?;
-        let crate_dir = tempdir.path().join("test-crate");
-        fs::create_dir_all(crate_dir.join("src"))?;
-        for file in ["Cargo.toml", "Cargo.lock", "src/lib.rs", "src/bin.rs"] {
-            fs::copy(CRATE_DIR.join(file), crate_dir.join(file))?;
-        }
+        let crate_dir = copy_test_crate(tempdir.path(), "test-crate")?;
 
         // Ensure there's no existing sccache server running.
         stop_sccache()?;
@@ -137,6 +133,16 @@ impl Drop for SccacheTest<'_> {
 }
 
 /// A sccache command that talks to the current test's server.
+/// Copies `tests/test-crate` to `parent/name`, so tests don't build in a shared directory.
+pub fn copy_test_crate(parent: &Path, name: &str) -> Result<PathBuf> {
+    let dest = parent.join(name);
+    fs::create_dir_all(dest.join("src"))?;
+    for file in ["Cargo.toml", "Cargo.lock", "src/lib.rs", "src/bin.rs"] {
+        fs::copy(CRATE_DIR.join(file), dest.join(file))?;
+    }
+    Ok(dest)
+}
+
 pub fn sccache_command() -> Command {
     let mut cmd = Command::new(SCCACHE_BIN.as_os_str());
     server_addr::with_server_env(&mut cmd);

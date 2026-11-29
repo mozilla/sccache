@@ -1,11 +1,8 @@
 use std::fs::{File, TryLockError};
 
-/// A free TCP port that other test processes won't pick until this is dropped.
-/// The OS can hand the same port out again as soon as the probing listener
-/// closes, so the port is also claimed with a lock on a file in a shared temp
-/// directory. The lock goes away with the process, so a killed test doesn't
-/// leave the port claimed. The files are never removed: unlinking one while
-/// another process has it open would let two processes lock the same port.
+/// A free TCP port that other tests won't pick until this is dropped. The OS can
+/// reuse a probed port right away, so it's also claimed with a file lock, which
+/// is released even if the process is killed. Lock files are never deleted.
 pub struct PortReservation {
     pub port: u16,
     _lock: File,

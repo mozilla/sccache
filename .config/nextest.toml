@@ -1,9 +1,5 @@
-# nextest runs each test in its own process, so serial_test's in-process locks
-# no longer apply. The `#[serial]` tests in src/ and tests/sccache_dist.rs only
-# guard process-local state (env vars, child reaping). Integration tests get
-# their own server address, ports and temp dirs. A test that has to share state
-# across processes needs a test group with `max-threads = 1`:
-# https://nexte.st/docs/configuration/test-groups/
+# Each test runs in its own process, so `#[serial]` only matters for plain
+# `cargo test`. State shared across processes needs a test group.
 
 [profile.ci]
 fail-fast = false
