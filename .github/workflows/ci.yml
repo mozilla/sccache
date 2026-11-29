@@ -249,7 +249,7 @@ jobs:
       # A separate target dir keeps this uninstrumented build from replacing the coverage binaries.
       - if: ${{ matrix.build_dir_check }}
         name: Execute tests with an external build-dir
-        run: cargo test --locked --test sccache_rustc --test sccache_cargo --test cache_hit_rate
+        run: cargo nextest run --locked --profile ci --test sccache_rustc --test sccache_cargo --test cache_hit_rate
         env:
           CARGO_BUILD_BUILD_DIR: "{cargo-cache-home}/build/{workspace-path-hash}"
           CARGO_TARGET_DIR: target/build-dir-check
