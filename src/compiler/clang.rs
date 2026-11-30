@@ -1270,6 +1270,16 @@ mod test {
     }
 
     #[test]
+    fn test_parse_arguments_sample_profile_with_no_argument() {
+        for flag in ["-fauto-profile", "-fprofile-sample-use"] {
+            let a = parses!("-c", "foo.c", "-o", "foo.o", flag);
+
+            assert_eq!(ovec![flag], a.common_args);
+            assert!(a.extra_hash_files.is_empty());
+        }
+    }
+
+    #[test]
     fn test_parse_arguments_pgo_cancellation() {
         assert_eq!(
             CompilerArguments::CannotCache("-fno-profile-use", None),
