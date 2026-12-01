@@ -1908,6 +1908,12 @@ impl CacheStorage for ChainSlowLevel {
         Ok(Cache::Miss)
     }
 
+    async fn get_raw(&self, _key: &str) -> Result<Option<Bytes>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        sleep(self.delay).await;
+        Ok(None)
+    }
+
     async fn put(&self, _key: &str, _entry: CacheWrite) -> Result<Duration> {
         Ok(Duration::ZERO)
     }
@@ -2018,6 +2024,115 @@ fn a_fully_stalled_chain_probes_every_level_once_and_misses() {
 }
 
 #[test]
+fn stats_count_a_timeout_a_miss_and_a_skip_the_same_on_both_read_paths() {
+    // The stats contract on both read paths (get and get_raw): a level
+    // cut by its budget counts a timeout and never a miss; a level that
+    // answered counts a miss and never a timeout; a level the gate
+    // skipped counts neither.
+    let runtime = RuntimeBuilder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let build = |inner: Arc<dyn Storage>| -> Arc<dyn Storage> {
+        Arc::new(crate::cache::backend_backoff::BackoffStorage::with_policy(
+            inner,
+            60,
+            Duration::from_secs(60),
+            crate::cache::backend_backoff::TimeBudget::CallerOwned,
+        ))
+    };
+
+    // L0 stalls past its share on get and get_raw; L1 answers.
+    let l0 = ChainSlowLevel::new(Duration::from_secs(5));
+    let l1 = ChainCountingLevel::new();
+    let storage = MultiLevelStorage::with_total_budget_override(
+        vec![build(l0.clone()), build(l1.clone())],
+        Duration::from_millis(100),
+    );
+
+    runtime.block_on(async {
+        // get: L0 is cut at its 50 ms share (a timeout), L1 answers a miss.
+        match storage.get("k").await {
+            Err(error) if error.is::<crate::cache::backend_backoff::LevelTimedOut>() => {}
+            other => panic!(
+                "expected the timeout marker, got {:?}",
+                other.map(|_| ()).map_err(|e| e.to_string())
+            ),
+        }
+        let stats = storage.stats();
+        assert_eq!(stats.0[0].timeouts, 1, "the cut level counts a timeout");
+        assert_eq!(
+            stats.0[0].misses, 0,
+            "a timed-out level is never counted as a miss"
+        );
+        assert_eq!(stats.0[1].misses, 1, "the answered level counts a miss");
+        assert_eq!(stats.0[1].timeouts, 0);
+
+        // get_raw: the same shape on the raw path.
+        match storage.get_raw("k").await {
+            Err(error) if error.is::<crate::cache::backend_backoff::LevelTimedOut>() => {}
+            other => panic!(
+                "expected the timeout marker on the raw path, got {:?}",
+                other.map(|_| ()).map_err(|e| e.to_string())
+            ),
+        }
+        let stats = storage.stats();
+        assert_eq!(stats.0[0].timeouts, 2);
+        assert_eq!(stats.0[0].misses, 0);
+        assert_eq!(stats.0[1].misses, 2);
+        assert_eq!(stats.0[1].timeouts, 0);
+    });
+
+    // A clean two-level miss on both paths: one miss per probed level per
+    // lookup, no timeout anywhere.
+    let storage = MultiLevelStorage::with_total_budget_override(
+        vec![
+            build(ChainCountingLevel::new()),
+            build(ChainCountingLevel::new()),
+        ],
+        Duration::from_millis(100),
+    );
+    runtime.block_on(async {
+        assert!(matches!(storage.get("k").await, Ok(Cache::Miss)));
+        assert!(matches!(storage.get_raw("k").await, Ok(None)));
+    });
+    let stats = storage.stats();
+    for level in &stats.0 {
+        assert_eq!(level.misses, 2, "one miss per probed level per lookup");
+        assert_eq!(level.timeouts, 0);
+    }
+
+    // The skip row: a gate-open level counts neither a miss nor a
+    // timeout; the healthy level behind it still counts its misses.
+    let build_trip = |inner: Arc<dyn Storage>| -> Arc<dyn Storage> {
+        Arc::new(crate::cache::backend_backoff::BackoffStorage::with_policy(
+            inner,
+            1,
+            Duration::from_secs(60),
+            crate::cache::backend_backoff::TimeBudget::CallerOwned,
+        ))
+    };
+    let storage = MultiLevelStorage::with_total_budget_override(
+        vec![
+            build_trip(ChainSlowLevel::new(Duration::from_secs(5))),
+            build_trip(ChainCountingLevel::new()),
+        ],
+        Duration::from_millis(100),
+    );
+    runtime.block_on(async {
+        // The first lookup trips L0's threshold-1 gate with a real cut.
+        storage.get("k").await.unwrap_err();
+        // The second lookup skips L0 by its open gate.
+        storage.get("k").await.unwrap_err();
+    });
+    let stats = storage.stats();
+    assert_eq!(stats.0[0].timeouts, 1);
+    assert_eq!(stats.0[0].misses, 0, "a skipped level counts no miss");
+    assert_eq!(stats.0[1].misses, 2, "the healthy level answered twice");
+}
+
+#[test]
 fn a_slow_first_level_exceeds_its_share_trips_its_gate_and_a_healthy_level_serves() {
     // The timeout-driven fallback the two neighbors avoid by design: the
     // first level really outlasts the share the chain cuts it at — the
@@ -2093,7 +2208,15 @@ fn a_slow_first_level_exceeds_its_share_trips_its_gate_and_a_healthy_level_serve
         "the chain counted L0's real timeout"
     );
     assert_eq!(stats.0[0].hits, 0);
+    assert_eq!(
+        stats.0[0].misses, 0,
+        "the timed-out level is counted once, under timeouts"
+    );
     assert_eq!(stats.0[1].hits, 2);
+    assert_eq!(
+        stats.0[1].misses, 1,
+        "the level that answered the missing key counts one miss"
+    );
 }
 
 #[test]
