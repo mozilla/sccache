@@ -1456,6 +1456,7 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("--time=", OsString, Concatenated, TooHard),
     take_arg!("--x", OsString, CanBeSeparated(b'='), Language),
 
+    flag!("-G", PassThroughFlag),
     take_arg!("-Werror", OsString, CanBeSeparated(b'='), PreprocessorArgument),
     take_arg!("-Xarchive", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("-Xcompiler", OsString, CanBeSeparated(b'='), PreprocessorArgument),
@@ -2201,6 +2202,19 @@ mod test {
             a.dependency_args
         );
         assert_eq!(ovec!["-fabc", "-c"], a.common_args);
+    }
+
+    #[test]
+    fn test_parse_device_debug_flag_before_md() {
+        let a = parses!(
+            "-G", "-MD", "-MT", "foo.o", "-MF", "foo.o.d", "-x", "cu", "-c", "foo.c", "-o", "foo.o"
+        );
+        assert_eq!(Some("foo.c"), a.input.to_str());
+        assert_eq!(
+            ovec!["-MD", "-MF", "foo.o.d", "-MT", "foo.o"],
+            a.dependency_args
+        );
+        assert_eq!(ovec!["-G", "-c"], a.common_args);
     }
 
     #[test]
