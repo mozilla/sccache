@@ -108,6 +108,15 @@ pub trait CacheStorage: Send + Sync {
         Ok(CacheMode::ReadWrite)
     }
 
+    /// Mode to assume when [`CacheStorage::check`] cannot complete in time.
+    ///
+    /// Falling back to read-only for every slow backend can disable healthy
+    /// levels (for example, a local disk in a multi-level cache), so wrappers
+    /// that know their configured mode override this.
+    fn timeout_mode(&self) -> CacheMode {
+        CacheMode::ReadWrite
+    }
+
     /// Get the storage location.
     fn location(&self) -> String;
 
@@ -295,6 +304,10 @@ impl CacheStorage for RemoteStorage {
         debug!("storage check result: {mode:?}");
 
         Ok(mode)
+    }
+
+    fn timeout_mode(&self) -> CacheMode {
+        self.rw_mode
     }
 
     fn location(&self) -> String {

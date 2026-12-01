@@ -811,6 +811,18 @@ impl CacheStorage for MultiLevelStorage {
         Ok(result)
     }
 
+    fn timeout_mode(&self) -> CacheMode {
+        if self
+            .levels
+            .iter()
+            .any(|level| level.timeout_mode() == CacheMode::ReadWrite)
+        {
+            CacheMode::ReadWrite
+        } else {
+            CacheMode::ReadOnly
+        }
+    }
+
     fn location(&self) -> String {
         format!("Multi-level ({} levels)", self.levels.len())
     }

@@ -141,6 +141,10 @@ impl CacheStorage for IpcStorage {
         Ok(self.handshake.cache_mode)
     }
 
+    fn timeout_mode(&self) -> CacheMode {
+        self.handshake.cache_mode
+    }
+
     fn location(&self) -> String {
         self.handshake.location.clone()
     }

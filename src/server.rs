@@ -14,6 +14,7 @@
 
 use crate::cache::readonly::ReadOnlyStorage;
 use crate::cache::{CacheMode, Storage, storage_from_config};
+use crate::commands::SERVER_STARTUP_TIMEOUT;
 use crate::compiler::PreprocessorCacheEntry;
 use crate::compiler::{
     CacheControl, CompileResult, Compiler, CompilerArguments, CompilerHasher, CompilerKind,
@@ -493,6 +494,39 @@ thread_local! {
     static PANIC_LOCATION: Cell<Option<(String, u32, u32)>> = const { Cell::new(None) };
 }
 
+/// Reserve time for server setup after the cache check.
+///
+/// The check can involve several retried remote requests. Give it the
+/// configured startup budget minus this margin so a slow or rate-limited
+/// backend cannot consume the client's whole server startup timeout and
+/// fail the build before compilation even starts.
+const STORAGE_CHECK_STARTUP_MARGIN: Duration = Duration::from_secs(2);
+
+fn storage_check_timeout(startup_timeout: Option<Duration>) -> Duration {
+    startup_timeout
+        .unwrap_or(SERVER_STARTUP_TIMEOUT)
+        .saturating_sub(STORAGE_CHECK_STARTUP_MARGIN)
+}
+
+async fn check_storage_with_timeout<F>(
+    check: F,
+    timeout: Duration,
+    timeout_mode: CacheMode,
+) -> Result<CacheMode>
+where
+    F: Future<Output = Result<CacheMode>>,
+{
+    match tokio::time::timeout(timeout, check).await {
+        Ok(result) => result,
+        Err(_) => {
+            warn!(
+                "storage check did not complete within {timeout:?}; continuing with a {timeout_mode:?} cache"
+            );
+            Ok(timeout_mode)
+        }
+    }
+}
+
 /// Start an sccache server, listening on `addr`.
 ///
 /// Spins an event loop handling client connections until a client
@@ -535,8 +569,10 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
         }
     };
 
+    let timeout_mode = raw_storage.timeout_mode();
+    let check_timeout = storage_check_timeout(config.server_startup_timeout);
     let cache_mode = runtime.block_on(async {
-        match raw_storage.check().await {
+        match check_storage_with_timeout(raw_storage.check(), check_timeout, timeout_mode).await {
             Ok(mode) => Ok(mode),
             Err(err) => {
                 error!("storage check failed for: {err:?}");
@@ -3336,5 +3372,58 @@ mod tests {
              sccache: error: outer\n\
              sccache: caused by: inner\n"
         );
+    }
+
+    #[test]
+    fn storage_check_timeout_reserves_startup_margin() {
+        assert_eq!(
+            storage_check_timeout(None),
+            Duration::from_secs(8),
+            "default startup timeout is 10s"
+        );
+        assert_eq!(
+            storage_check_timeout(Some(Duration::from_secs(10))),
+            Duration::from_secs(8)
+        );
+        assert_eq!(
+            storage_check_timeout(Some(Duration::from_secs(60))),
+            Duration::from_secs(58)
+        );
+        assert_eq!(
+            storage_check_timeout(Some(Duration::from_secs(3))),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            storage_check_timeout(Some(Duration::from_secs(1))),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn storage_check_returns_mode_when_it_finishes_in_time() {
+        let runtime = Runtime::new().unwrap();
+        let mode = runtime
+            .block_on(check_storage_with_timeout(
+                async { Ok(CacheMode::ReadWrite) },
+                Duration::from_secs(1),
+                CacheMode::ReadOnly,
+            ))
+            .unwrap();
+        assert_eq!(mode, CacheMode::ReadWrite);
+    }
+
+    #[test]
+    fn storage_check_timeout_falls_back_to_configured_mode() {
+        let runtime = Runtime::new().unwrap();
+        for expected in [CacheMode::ReadOnly, CacheMode::ReadWrite] {
+            let mode = runtime
+                .block_on(check_storage_with_timeout(
+                    std::future::pending::<Result<CacheMode>>(),
+                    Duration::from_millis(10),
+                    expected,
+                ))
+                .unwrap();
+            assert_eq!(mode, expected);
+        }
     }
 }

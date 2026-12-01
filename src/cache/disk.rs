@@ -215,6 +215,10 @@ impl CacheStorage for DiskCache {
         Ok(self.rw_mode)
     }
 
+    fn timeout_mode(&self) -> CacheMode {
+        self.rw_mode
+    }
+
     fn location(&self) -> String {
         format!("Local disk: {:?}", self.lru.lock().unwrap().path())
     }

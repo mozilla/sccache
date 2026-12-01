@@ -48,6 +48,10 @@ impl CacheStorage for ReadOnlyStorage {
         Ok(CacheMode::ReadOnly)
     }
 
+    fn timeout_mode(&self) -> CacheMode {
+        CacheMode::ReadOnly
+    }
+
     /// Get the storage location.
     fn location(&self) -> String {
         self.0.location()
@@ -122,6 +126,7 @@ mod test {
             storage.check().now_or_never().unwrap().unwrap(),
             CacheMode::ReadOnly
         );
+        assert_eq!(storage.timeout_mode(), CacheMode::ReadOnly);
     }
 
     #[test]
