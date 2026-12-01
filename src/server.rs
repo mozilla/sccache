@@ -1034,7 +1034,7 @@ where
                         {
                             // Expected while a level is in backoff or out of
                             // budget: reported to the client as an absent
-                            // entry, never as a backend read error — a skip
+                            // entry, never as a backend read error - a skip
                             // is not a failure the client should count.
                             debug!("storage_get_raw skipped/timed out: {e:#}");
                             Response::StorageGetRaw(None)

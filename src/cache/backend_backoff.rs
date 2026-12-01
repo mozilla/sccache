@@ -14,35 +14,28 @@
 
 //! Per-cache-level backoff for an unhealthy cache backend.
 //!
-//! A cache backend that stalls on every read makes each compilation wait for
-//! the full read timeout (see `SCCACHE_CACHE_READ_TIMEOUT_SECS`) before the
-//! compile proceeds locally. Those waits accumulate along a build's dependency
-//! graph and recur in every build served by the same daemon session.
+//! A cache backend that stalls on every read makes each compilation wait
+//! for the full read timeout before the compile proceeds locally. Each
+//! level wrapped in [`BackoffStorage`] tracks its own consecutive
+//! timed-out reads; past the threshold, its reads are skipped for a
+//! cooldown window (reported as a timed-out lookup), and any read the
+//! level answers resets the counter. A stalled level of a chain therefore
+//! trips only its own gate, and faster local levels keep serving.
 //!
-//! The gate is per cache level, not per lookup. Each level wrapped in
-//! [`BackoffStorage`] tracks its own consecutive timed-out reads; once a
-//! level has timed out at least the threshold in a row, reads to that level
-//! are skipped outright for a cooldown window (reported as a timed-out
-//! lookup, so builds proceed without paying the wait), and any read the
-//! level answers (hit, miss or fast error) resets its counter. In a
-//! multi-level chain a stalled remote level therefore trips only its own
-//! gate, and faster local levels keep serving while the remote is skipped.
+//! In a chain each probed level is bounded by its share of the read
+//! deadline (applied by `MultiLevelStorage`); a standalone backend applies
+//! the full read timeout itself. Writes are never gated.
 //!
-//! In a chain each probed level is additionally bounded by its own share of
-//! the read deadline (the remaining time divided by the levels left,
-//! applied by `MultiLevelStorage`), so one stalled level cannot consume the
-//! whole lookup budget before the later levels are tried. A standalone
-//! backend applies the full read timeout itself. Writes are never gated.
-//!
-//! Configuration, evaluated per level, read once when the storage is built:
+//! Per level, read once when the storage is built:
 //! - `SCCACHE_BACKEND_BACKOFF_THRESHOLD`: consecutive timed-out reads a
-//!   level tolerates before its reads are skipped (default 3). `0` disables
-//!   the skip gate for that level.
+//!   level tolerates before its reads are skipped (default 3). `0`
+//!   disables the skip gate.
 //! - `SCCACHE_BACKEND_BACKOFF_COOLDOWN_SECS`: how long a tripped level's
 //!   reads stay skipped (default 60).
 
 use std::env;
 use std::fmt;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -56,12 +49,9 @@ use crate::errors::*;
 const DEFAULT_THRESHOLD: u32 = 3;
 const DEFAULT_COOLDOWN: Duration = Duration::from_secs(60);
 
-/// How long an admitted probe is trusted to come back on its own before the
-/// gate lets another lookup through anyway. The probe read is already cut at
-/// its own budget (the wrapper's timeout in Full mode, the chain's per-level
-/// share in CallerOwned mode), so this margin only matters if the probe
-/// state wedges — the cost of the net is one extra probe, never a stuck
-/// level.
+/// How long an admitted probe is trusted on its own before a fresh probe
+/// is let through. The probe read is already cut at its own budget, so
+/// this only matters if the probe state wedges.
 const PROBE_DEADLINE_MARGIN: Duration = Duration::from_secs(10);
 
 /// A read that was skipped because the level's backoff gate is open.
@@ -88,11 +78,10 @@ impl fmt::Display for LevelTimedOut {
 
 impl std::error::Error for LevelTimedOut {}
 
-/// What an admitted read is to the gate: a plain read that only ever
-/// touches the counter and the cooldown, or the single recovery probe,
-/// carrying the generation it was admitted at. Only the probe's own
-/// timeout matches the armed reservation, so a timeout from a read
-/// admitted earlier can never end a probe it does not belong to.
+/// What an admitted read is to the gate: a plain read, or the single
+/// recovery probe with the generation it was admitted at. Only the
+/// probe's own timeout matches the armed reservation, so an older read's
+/// timeout can never end a probe it does not belong to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Admission {
     Read,
@@ -102,18 +91,13 @@ pub(crate) enum Admission {
 struct GateState {
     consecutive_timeouts: u32,
     open_until: Option<Instant>,
-    /// The generation handed to the probe currently holding the safety
-    /// window, set when an expired cooldown admits its one probe. A
-    /// timeout carrying a different generation — a read admitted before
-    /// the gate opened, or a superseded probe — restarts the cooldown
-    /// without ending this reservation.
+    /// The generation of the probe holding the safety window, if any.
     probe_id: Option<u64>,
     /// The generation handed out by the next probe admission.
     probe_generation: u64,
-    /// The recovery probe's safety window: set when an expired cooldown
-    /// admits its one probe, so concurrent lookups keep skipping until the
-    /// probe answers. Cleared by an answer, by the probe timing out, or —
-    /// as a last resort — by expiring, which admits a fresh probe.
+    /// The recovery probe's safety window: lookups keep skipping until
+    /// the probe answers, it times out, or it expires (which admits a
+    /// fresh probe).
     probe_deadline: Option<Instant>,
 }
 
@@ -154,9 +138,8 @@ impl BackendBackoff {
     }
 
     /// Whether reads to this level should be skipped right now. A pure
-    /// question — tests and logs ask this; the gated read entries go
-    /// through [`BackendBackoff::try_admit`], the only caller that moves
-    /// the gate forward.
+    /// question for tests and logs; [`BackendBackoff::try_admit`] is the
+    /// only caller that moves the gate forward.
     #[cfg(test)]
     pub(crate) fn is_open(&self) -> bool {
         if self.threshold == 0 {
@@ -178,10 +161,8 @@ impl BackendBackoff {
     /// | `Some(t)`, expired | none, or window passed  | admit as the probe, arm `probe_deadline` |
     /// | `Some(t)`, expired | window still in future  | refuse |
     ///
-    /// `None` refuses the lookup; an admitted read gets the
-    /// [`Admission`] it must carry back to [`BackendBackoff::record_timed_out`],
-    /// so a timeout from a read admitted earlier can never clear the
-    /// current probe's reservation.
+    /// `None` refuses the lookup; an admitted read carries its
+    /// [`Admission`] back to [`BackendBackoff::record_timed_out`].
     fn try_admit(&self) -> Option<Admission> {
         if self.threshold == 0 {
             return Some(Admission::Read);
@@ -208,14 +189,10 @@ impl BackendBackoff {
         Some(Admission::Read)
     }
 
-    /// Record a read that ran out of time. Called only by `ReadGuard::drop`
-    /// when a gated read is cancelled before it answers, carrying the
-    /// [`Admission`] the read was handed. Only the probe's own timeout ends
-    /// the probe state: a probe that times out (or is cancelled by any
-    /// outer timer) restarts the cooldown, while a timeout from a read
-    /// admitted earlier — before the gate opened, or while a newer probe
-    /// holds the window — restarts the cooldown without clearing the
-    /// current reservation, so two probes can never be out at once.
+    /// Record a read that ran out of time (only `ReadGuard::drop` calls
+    /// this). Only the probe's own timeout ends the probe state; any
+    /// other timeout restarts the cooldown without clearing the current
+    /// reservation, so two probes can never be out at once.
     pub(crate) fn record_timed_out(&self, admission: Admission) {
         if self.threshold == 0 {
             return;
@@ -241,10 +218,9 @@ impl BackendBackoff {
         }
     }
 
-    /// Record a read the level answered (hit, miss or fast error). Resets
-    /// the counter and reopens the level: an answer — including a late
-    /// in-flight read finishing during the cooldown — is evidence the
-    /// level serves again, so `open_until` and the probe state clear too.
+    /// Record a read the level answered. An answer - including a late
+    /// in-flight read during the cooldown - is evidence the level serves
+    /// again, so the counter, the cooldown and the probe state all clear.
     fn record_response(&self) {
         if self.threshold == 0 {
             return;
@@ -315,14 +291,12 @@ pub(crate) enum TimeBudget {
 }
 
 /// Records a timeout if the read it guards is dropped before it answers.
-/// Every timer that can cancel a gated read — the wrapper's own (Full
-/// mode), a chain level's share of the lookup deadline, or the lookup-level
-/// timeout, which can land within microseconds of an inner deadline and
-/// win on poll order — drops this future mid-await, so the Drop impl is
-/// the one recording path that cannot lose a timeout to a timer race. A
-/// read cancelled for another reason (a client disconnect) also counts as
-/// a timeout; one answered read resets the counter, so the cost of that
-/// is one extra cooldown probe later, never a stuck gate.
+/// Every timer that can cancel a gated read (the wrapper's own, a chain
+/// level's share of the deadline, or the lookup-level one) drops this
+/// future mid-await, so the Drop impl cannot lose a timeout to a timer
+/// race. A read cancelled for any other reason (a client disconnect)
+/// counts too; one answered read resets the counter, so the cost is one
+/// extra cooldown probe, never a stuck gate.
 struct ReadGuard<'a> {
     backoff: &'a BackendBackoff,
     admission: Admission,
@@ -337,17 +311,13 @@ impl Drop for ReadGuard<'_> {
     }
 }
 
-/// Wraps one cache level with the per-level backoff gate.
-///
-/// Reads only: every other operation is forwarded untouched, so a level in
-/// cooldown keeps accepting writes and startup checks. Recovery is
-/// half-open: when a cooldown ends, exactly one lookup probes the level
-/// while the rest keep skipping until it answers — an answer reopens the
-/// level immediately, a probe that times out restarts the cooldown. The
-/// wrapper reports [`LevelSkipped`] while its gate is open (or, when it
-/// owns the read timeout, [`LevelTimedOut`] once the level outlasts it);
-/// callers recognize both and report the lookup the same way a lookup that
-/// ran out of time is reported.
+/// Wraps one cache level with the per-level backoff gate. Reads only;
+/// every other operation is forwarded untouched. Recovery is half-open:
+/// when a cooldown ends, exactly one lookup probes the level while the
+/// rest keep skipping until it answers. The wrapper reports
+/// [`LevelSkipped`] while its gate is open (or, when it owns the read
+/// timeout, [`LevelTimedOut`] once the level outlasts it); callers
+/// recognize both and report the lookup as timed out.
 pub(crate) struct BackoffStorage {
     inner: Arc<dyn Storage>,
     backoff: BackendBackoff,
@@ -372,8 +342,8 @@ impl BackoffStorage {
     }
 
     /// Wrap a standalone (single) cache backend. The wrapper applies the
-    /// full read timeout itself. (No remote cache, no standalone backend —
-    /// the wrapper is chain-levels only in that posture.)
+    /// full read timeout itself. (Without a remote cache feature there is
+    /// no standalone backend; the wrapper then wraps chain levels only.)
     #[cfg_attr(not(any_cache_remote), allow(dead_code))]
     pub(crate) fn standalone(inner: Arc<dyn Storage>) -> Arc<dyn Storage> {
         Arc::new(Self {
@@ -401,7 +371,7 @@ impl BackoffStorage {
     }
 
     /// Full mode with an explicit read timeout, so a test can drive the
-    /// wrapper's own Elapsed arm deterministically.
+    /// wrapper's Elapsed arm deterministically.
     #[cfg(test)]
     pub(crate) fn with_full_policy_and_timeout(
         inner: Arc<dyn Storage>,
@@ -417,46 +387,43 @@ impl BackoffStorage {
         }
     }
 
-    /// The gate handle, for tests and introspection only. The gate state is
-    /// moved by the wrapper's own read guard (a read that is dropped before
-    /// it answers records a timeout), never by a caller reaching in.
+    /// The gate handle, for tests and introspection only.
     #[cfg(test)]
     pub(crate) fn gate(&self) -> &BackendBackoff {
         &self.backoff
     }
 
-    async fn gated_get(&self, key: &str) -> Result<Cache> {
+    /// The read budget a Full-mode wrapper applies to each read.
+    fn read_budget(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(budget) = self.timeout_override {
+            return budget;
+        }
+        read_timeout()
+    }
+
+    /// Gate one read: admit it, run it under the wrapper's budget (Full
+    /// mode) or as the caller owns it (CallerOwned), and record the
+    /// outcome. The guard records a timeout if any timer cancels the read
+    /// before it answers (see [`ReadGuard`]); an answered read resets the
+    /// counter.
+    async fn gated_read<R, F>(&self, make_read: impl FnOnce() -> F) -> Result<R>
+    where
+        F: Future<Output = Result<R>>,
+    {
         let Some(admission) = self.backoff.try_admit() else {
             return Err(anyhow::Error::new(LevelSkipped));
         };
-        // Any timer that cancels this read — this wrapper's own (Full mode),
-        // a chain level's share of the lookup deadline, or the lookup-level
-        // timeout, which can land within microseconds of the inner one and
-        // win on poll order — drops this future before it answers. The guard
-        // turns every such cancellation into a recorded timeout, so the
-        // gate's counter cannot miss one to a timer race. A read cancelled
-        // for another reason (a client disconnect) also counts as a timeout;
-        // one answered read resets the counter, so the cost of that is one
-        // extra cooldown probe later, not a stuck gate.
         let mut guard = ReadGuard {
             backoff: &self.backoff,
             admission,
             answered: false,
         };
-        // `None` = the read ran out of its time budget (Full mode): the
-        // guard stays armed, so its Drop records the timeout and the
-        // counter is NOT reset. `Some` = the level answered (hit, miss or
-        // fast error): disarm and reset.
         let outcome = match self.budget {
-            TimeBudget::Full => {
-                #[cfg(test)]
-                let budget = self.timeout_override.unwrap_or_else(read_timeout);
-                #[cfg(not(test))]
-                let budget = read_timeout();
-                let outcome = tokio::time::timeout(budget, self.inner.get(key)).await;
-                outcome.ok()
-            }
-            TimeBudget::CallerOwned => Some(self.inner.get(key).await),
+            TimeBudget::Full => tokio::time::timeout(self.read_budget(), make_read())
+                .await
+                .ok(),
+            TimeBudget::CallerOwned => Some(make_read().await),
         };
         match outcome {
             Some(result) => {
@@ -468,69 +435,16 @@ impl BackoffStorage {
         }
     }
 
-    async fn gated_get_with_raw(&self, key: &str) -> Result<(Cache, Option<Bytes>)> {
-        let Some(admission) = self.backoff.try_admit() else {
-            return Err(anyhow::Error::new(LevelSkipped));
-        };
-        // See `gated_get` for the guard contract.
-        let mut guard = ReadGuard {
-            backoff: &self.backoff,
-            admission,
-            answered: false,
-        };
-        let outcome = match self.budget {
-            TimeBudget::Full => {
-                #[cfg(test)]
-                let budget = self.timeout_override.unwrap_or_else(read_timeout);
-                #[cfg(not(test))]
-                let budget = read_timeout();
-                let outcome = tokio::time::timeout(budget, self.inner.get_with_raw(key)).await;
-                outcome.ok()
-            }
-            TimeBudget::CallerOwned => Some(self.inner.get_with_raw(key).await),
-        };
-        match outcome {
-            Some(result) => {
-                guard.answered = true;
-                self.backoff.record_response();
-                result
-            }
-            None => Err(anyhow::Error::new(LevelTimedOut)),
-        }
+    async fn gated_get(&self, key: &str) -> Result<Cache> {
+        self.gated_read(|| self.inner.get(key)).await
     }
+
+    async fn gated_get_with_raw(&self, key: &str) -> Result<(Cache, Option<Bytes>)> {
+        self.gated_read(|| self.inner.get_with_raw(key)).await
+    }
+
     async fn gated_get_raw(&self, key: &str) -> Result<Option<Bytes>> {
-        let Some(admission) = self.backoff.try_admit() else {
-            return Err(anyhow::Error::new(LevelSkipped));
-        };
-        // Same contract as `gated_get`: the guard records a timeout when a
-        // timer (this wrapper's, a chain level's, or the lookup-level one)
-        // cancels the read before it answers, and one answered read resets
-        // the counter. Client-side mode serves compile lookups through this
-        // path, so a stalled standalone backend trips the gate here too.
-        let mut guard = ReadGuard {
-            backoff: &self.backoff,
-            admission,
-            answered: false,
-        };
-        let outcome = match self.budget {
-            TimeBudget::Full => {
-                #[cfg(test)]
-                let budget = self.timeout_override.unwrap_or_else(read_timeout);
-                #[cfg(not(test))]
-                let budget = read_timeout();
-                let outcome = tokio::time::timeout(budget, self.inner.get_raw(key)).await;
-                outcome.ok()
-            }
-            TimeBudget::CallerOwned => Some(self.inner.get_raw(key).await),
-        };
-        match outcome {
-            Some(result) => {
-                guard.answered = true;
-                self.backoff.record_response();
-                result
-            }
-            None => Err(anyhow::Error::new(LevelTimedOut)),
-        }
+        self.gated_read(|| self.inner.get_raw(key)).await
     }
 }
 
@@ -614,30 +528,31 @@ impl PreprocessorCacheStorage for BackoffStorage {
     }
 }
 
+/// Test levels shared by the wrapper tests here and the chain tests in
+/// `multilevel`.
 #[cfg(test)]
-mod test {
+pub(crate) mod test_levels {
     use super::*;
-    use crate::cache::{CacheRead, CacheWrite};
+    use crate::cache::CacheRead;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use tokio::runtime::Builder as RuntimeBuilder;
 
     /// A level that answers every read with `Cache::Miss` after a fixed
-    /// sleep, counting how many reads reached it.
-    struct SlowMissingLevel {
+    /// sleep (on get and get_raw), counting how many reads reached it.
+    pub(crate) struct SlowMissingLevel {
         delay: Duration,
         reads: AtomicU32,
     }
 
     impl SlowMissingLevel {
-        fn new(delay: Duration) -> Arc<Self> {
+        pub(crate) fn new(delay: Duration) -> Arc<Self> {
             Arc::new(Self {
                 delay,
                 reads: AtomicU32::new(0),
             })
         }
 
-        fn reads(&self) -> u32 {
+        pub(crate) fn reads(&self) -> u32 {
             self.reads.load(Ordering::SeqCst)
         }
     }
@@ -648,6 +563,12 @@ mod test {
             self.reads.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.delay).await;
             Ok(Cache::Miss)
+        }
+
+        async fn get_raw(&self, _key: &str) -> Result<Option<Bytes>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            Ok(None)
         }
 
         async fn put(&self, _key: &str, _entry: CacheWrite) -> Result<Duration> {
@@ -671,21 +592,26 @@ mod test {
     impl PreprocessorCacheStorage for SlowMissingLevel {}
 
     /// A level serving in-memory entries, counting reads.
-    struct CountingLevel {
-        data: Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    pub(crate) struct CountingLevel {
+        pub(crate) data: Mutex<std::collections::HashMap<String, Vec<u8>>>,
         reads: AtomicU32,
     }
 
     impl CountingLevel {
-        fn new() -> Arc<Self> {
+        pub(crate) fn new() -> Arc<Self> {
             Arc::new(Self {
                 data: Mutex::new(std::collections::HashMap::new()),
                 reads: AtomicU32::new(0),
             })
         }
 
-        fn reads(&self) -> u32 {
+        pub(crate) fn reads(&self) -> u32 {
             self.reads.load(Ordering::SeqCst)
+        }
+
+        pub(crate) fn put_entry(&self, key: &str) {
+            let entry = CacheWrite::default().finish().unwrap().clone();
+            self.data.lock().unwrap().insert(key.to_owned(), entry);
         }
     }
 
@@ -727,6 +653,16 @@ mod test {
 
     #[async_trait]
     impl PreprocessorCacheStorage for CountingLevel {}
+}
+
+#[cfg(test)]
+mod test {
+    use super::test_levels::{CountingLevel, SlowMissingLevel};
+    use super::*;
+    use crate::cache::CacheWrite;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use tokio::runtime::Builder as RuntimeBuilder;
 
     fn miss_is(result: &Result<Cache>) -> bool {
         matches!(result, Ok(Cache::Miss))
@@ -799,7 +735,7 @@ mod test {
 
     #[test]
     fn an_answered_read_reopens_a_level_in_cooldown() {
-        // Beyond the counter reset: an answer — hit, miss or fast error — is
+        // Beyond the counter reset: an answer - hit, miss or fast error - is
         // evidence the level serves again, so an open cooldown clears
         // instead of waiting itself out. A late in-flight read finishing
         // during the cooldown reopens the level the same way.
@@ -839,7 +775,7 @@ mod test {
         // the read timeout, a read admitted before the gate opened is still
         // pending when the cooldown expires and the probe goes out. That
         // older read's timeout restarts the cooldown but must leave the
-        // probe's reservation alone — otherwise a second probe is admitted
+        // probe's reservation alone - otherwise a second probe is admitted
         // while the first is still out.
         let backoff = BackendBackoff::new(1, Duration::from_millis(20));
         // A read admitted while the level was healthy, still pending.
@@ -879,7 +815,7 @@ mod test {
             backoff.is_open(),
             "the probe's own timeout restarts the cooldown"
         );
-        // After the cooldown, a fresh probe is admitted — a new generation.
+        // After the cooldown, a fresh probe is admitted - a new generation.
         std::thread::sleep(Duration::from_millis(40));
         let Some(Admission::Probe(fresh_generation)) = backoff.try_admit() else {
             panic!("the expired cooldown admits the fresh probe");
@@ -894,7 +830,7 @@ mod test {
     fn a_superseded_probe_timeout_cannot_clear_the_new_probe_reservation() {
         // The wedged-window net admits a fresh probe while the old one is
         // still out; the old probe's late timeout must not clear the new
-        // probe's reservation either — only the matching generation does.
+        // probe's reservation either - only the matching generation does.
         let backoff = BackendBackoff::new(1, Duration::from_millis(20));
         backoff.record_timed_out(Admission::Read);
         std::thread::sleep(Duration::from_millis(40));
@@ -967,11 +903,8 @@ mod test {
         );
 
         runtime.block_on(async {
-            // Reads here run against a wrapper whose own timeout would be
-            // the real one; hand the test a short budget by relying on the
-            // level's own 1s sleep versus the wrapper timeout — instead,
-            // drive the gate through the record path for the timeout
-            // evidence and prove the skip through the wrapper.
+            // Two recorded timeouts trip the gate; the skip is proven
+            // through the wrapper's public read.
             storage.backoff.record_timed_out(Admission::Read);
             storage.backoff.record_timed_out(Admission::Read);
 
@@ -988,31 +921,6 @@ mod test {
             );
         });
         assert_eq!(inner.reads(), 0, "no read reached the stalled level");
-    }
-
-    #[test]
-    fn standalone_wrapper_reports_its_own_timeout_as_timed_out() {
-        let runtime = standalone_runtime();
-        let inner = SlowMissingLevel::new(Duration::from_millis(500));
-        let storage = BackoffStorage::with_policy(
-            inner.clone() as Arc<dyn Storage>,
-            0,
-            Duration::from_secs(60),
-            TimeBudget::Full,
-        );
-
-        runtime.block_on(async {
-            // A threshold of 0 never opens the gate, but the wrapper still
-            // bounds the read; this test only proves the error mapping, so
-            // shrink the wait by timing out against the wrapper's full
-            // budget is not possible here — instead call the level via the
-            // caller-owned path with no budget and check the response was
-            // recorded.
-            let _ = storage.inner.get("k").await;
-        });
-        assert_eq!(inner.reads(), 1);
-        let state = storage.backoff.state.lock().unwrap();
-        assert_eq!(state.consecutive_timeouts, 0);
     }
 
     #[test]
@@ -1090,11 +998,8 @@ mod test {
 
     #[test]
     fn a_full_mode_timeout_moves_the_gate_and_does_not_reset_it() {
-        // The wrapper's OWN Elapsed arm end-to-end: each timed-out read must
-        // move the gate counter (the guard stays armed on the None path) and
-        // must NOT reset it — a timeout is not an answer. This is the exact
-        // shape a regression broke: an earlier draft reset the counter on
-        // every timeout, so the gate never tripped.
+        // The wrapper's own Elapsed arm end-to-end: each timeout moves the
+        // counter (the guard stays armed) and never resets it.
         let runtime = RuntimeBuilder::new_current_thread()
             .enable_all()
             .build()
@@ -1188,10 +1093,9 @@ mod test {
 
     #[test]
     fn raw_reads_carry_the_same_gate_contract_as_cache_reads() {
-        // Client-side mode serves lookups through get_raw: the raw path must
-        // bound the read, move the gate on a timeout, reset on an answered
-        // read, and skip while the gate is open - the same contract the
-        // compile path has.
+        // The raw path must bound the read, move the gate on a timeout,
+        // reset on an answer, and skip while open - the compile-path
+        // contract.
         let runtime = RuntimeBuilder::new_current_thread()
             .enable_all()
             .build()
@@ -1245,7 +1149,7 @@ mod test {
         // The timer-race fix, pinned deterministically: a gated read that is
         // dropped before it answers (a caller-owned timeout winning on poll
         // order, a client disconnect) must move the gate's counter. No sleep
-        // racing — the read is polled once, left pending, and dropped.
+        // racing - the read is polled once, left pending, and dropped.
         let runtime = RuntimeBuilder::new_current_thread()
             .enable_all()
             .build()
@@ -1264,10 +1168,8 @@ mod test {
 
         runtime.block_on(async {
             for round in 0..3 {
-                // The future is dropped at the end of this block; the guard
-                // inside it records the timeout (drop_non_drop fires on an
-                // explicit drop of the Pin<&mut>, but the boxed future under
-                // it is the Drop-able value and drops at scope end).
+                // The future is dropped at the end of this block; the
+                // guard records the timeout.
                 let fut = wrapped.get("k");
                 tokio::pin!(fut);
                 assert!(fut.as_mut().poll(&mut cx).is_pending());
