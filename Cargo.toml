@@ -231,7 +231,7 @@ redis = [
   "opendal-layer-logging",
   "opendal-layer-timeout",
 ]
-reqwest = ["dep:reqwest", "dep:webpki-root-certs"]
+reqwest = ["dep:reqwest"]
 s3 = [
   "opendal/services-s3",
   "opendal-layer-logging",
@@ -244,6 +244,7 @@ webdav = [
   "opendal-http-transport-reqwest",
   "reqwest",
 ]
+vendored-cert-store = ["dep:webpki-root-certs"]
 # Enable features that will build a vendored version of openssl and
 # statically linked with it, instead of linking against the system-wide openssl
 # dynamically or statically.

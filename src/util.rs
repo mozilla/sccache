@@ -1173,7 +1173,7 @@ pub fn daemonize(_preserve_fds: &[std::os::windows::io::RawHandle]) -> Result<()
     Ok(())
 }
 
-#[cfg(all(feature = "reqwest", not(target_os = "android")))]
+#[cfg(all(feature = "vendored-cert-store", not(target_os = "android")))]
 fn mozilla_root_certificates() -> reqwest::Result<Vec<reqwest::Certificate>> {
     webpki_root_certs::TLS_SERVER_ROOT_CERTS
         .iter()
@@ -1182,31 +1182,33 @@ fn mozilla_root_certificates() -> reqwest::Result<Vec<reqwest::Certificate>> {
 }
 
 /// Create an async reqwest client builder using the platform verifier, augmented with
-/// Mozilla roots when the verifier supports additional trust anchors.
+/// Mozilla roots if feature vendored-cert-store is enabled and the verifier supports
+/// additional trust anchors.
 #[cfg(feature = "reqwest")]
 pub(crate) fn new_reqwest_client_builder() -> reqwest::Result<reqwest::ClientBuilder> {
     let builder = reqwest::Client::builder();
 
     // rustls-platform-verifier's Android backend intentionally has no
     // `new_with_extra_roots`; adding roots there makes reqwest fail at build time.
-    #[cfg(target_os = "android")]
+    #[cfg(not(all(feature = "vendored-cert-store", not(target_os = "android"))))]
     return Ok(builder);
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(feature = "vendored-cert-store", not(target_os = "android")))]
     Ok(builder.tls_certs_merge(mozilla_root_certificates()?))
 }
 
 /// Create a blocking reqwest client builder using the platform verifier, augmented with
-/// Mozilla roots when the verifier supports additional trust anchors.
+/// Mozilla roots if feature vendored-cert-store is enabled and the verifier supports
+/// additional trust anchors.
 #[cfg(any_dist)]
 pub(crate) fn new_reqwest_blocking_builder() -> reqwest::Result<reqwest::blocking::ClientBuilder> {
     let builder = reqwest::blocking::Client::builder();
 
     // See `new_reqwest_client_builder`: Android cannot merge extra verifier roots.
-    #[cfg(target_os = "android")]
+    #[cfg(not(all(feature = "vendored-cert-store", not(target_os = "android"))))]
     return Ok(builder);
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(feature = "vendored-cert-store", not(target_os = "android")))]
     Ok(builder.tls_certs_merge(mozilla_root_certificates()?))
 }
 
@@ -1912,7 +1914,7 @@ mod tests {
         assert_eq!(exit_status_from_code(-2).code(), Some(-2));
     }
 
-    #[cfg(all(any_dist, target_os = "linux"))]
+    #[cfg(all(any_dist, feature = "vendored-cert-store", target_os = "linux"))]
     #[test]
     #[serial_test::serial(reqwest_tls_env)]
     fn blocking_http_client_builds_with_invalid_native_ca_paths() -> reqwest::Result<()> {
