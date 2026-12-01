@@ -365,10 +365,8 @@ pub struct MultiLevelStorage {
     atomic_stats: Vec<Arc<AtomicLevelStats>>,
     /// Base directories for path normalization, propagated to compiler pipeline
     basedirs: Vec<Vec<u8>>,
-    /// Test-only: pins the lookup deadline so a test can drive the
-    /// per-level cut without racing the process-wide LazyLock env read
-    /// (mirroring the wrapper's `timeout_override` for its Full-mode
-    /// timeout).
+    /// Test-only: pins the lookup deadline (mirrors the wrapper's
+    /// `timeout_override`).
     #[cfg(test)]
     total_budget_override: Option<Duration>,
 }
@@ -432,10 +430,10 @@ impl MultiLevelStorage {
     /// The read deadline a lookup splits across its levels.
     fn total_read_budget(&self) -> Duration {
         #[cfg(test)]
-        let overridden = self.total_budget_override;
-        #[cfg(not(test))]
-        let overridden = None::<Duration>;
-        overridden.unwrap_or_else(crate::cache::backend_backoff::read_timeout)
+        if let Some(budget) = self.total_budget_override {
+            return budget;
+        }
+        crate::cache::backend_backoff::read_timeout()
     }
 
     /// Run one level's read under its share of the lookup deadline and
@@ -562,9 +560,15 @@ impl MultiLevelStorage {
                     storage,
                 ));
                 trace!("Added cache level: {}", level_name);
+                // The fallback bucket is a read-only second level. It is NOT
+                // individually gated: its levels share the gate through the
+                // chain wrapper the same way the paired single-cache form does
+                // (gate on the chain, never on an unprefixed tail level).
                 if let Some(fallback) =
                     gcs_fallback_storage(&cache_type, &config.basedirs, config.skip_cache_check)?
                 {
+                    let fallback =
+                        crate::cache::backend_backoff::BackoffStorage::chain_level(fallback);
                     storages.push(fallback);
                     trace!("Added the fallback level of: {}", level_name);
                 }

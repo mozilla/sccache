@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::cache::CacheRead;
+use crate::cache::backend_backoff::test_levels::{CountingLevel, SlowMissingLevel};
 use crate::cache::disk::DiskCache;
 use crate::cache::readonly::ReadOnlyStorage;
 use crate::config::Config;
@@ -24,7 +25,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use tempfile::Builder as TempBuilder;
 use tokio::runtime::Builder as RuntimeBuilder;
@@ -1726,12 +1726,8 @@ fn test_multilevel_get_raw_backfills_lower_levels() {
 
 #[test]
 fn test_multilevel_get_raw_skips_levels_without_raw_support() {
-    // Verifies that MultiLevelStorage::get_raw gracefully skips a level
-    // that inherits the default no-op get_raw (returns Ok(None)) and
-    // continues to the next level.  This is the exact scenario that
-    // motivated adding get_raw to MultiLevelStorage: without an explicit
-    // implementation, calling get_raw on the MultiLevelStorage itself
-    // would always return None even when data is present.
+    // A level inheriting the default no-op get_raw (Ok(None)) is
+    // answered, and the lookup continues to the next level.
     let runtime = RuntimeBuilder::new_multi_thread()
         .enable_all()
         .worker_threads(1)
@@ -1881,59 +1877,6 @@ fn test_multilevel_put_raw_writes_to_all_levels() {
 // level keeps serving while the stalled one is skipped.
 // ---------------------------------------------------------------------------
 
-/// A level that answers reads with `Cache::Miss` after a fixed sleep.
-struct ChainSlowLevel {
-    delay: Duration,
-    reads: AtomicU32,
-}
-
-impl ChainSlowLevel {
-    fn new(delay: Duration) -> Arc<Self> {
-        Arc::new(Self {
-            delay,
-            reads: AtomicU32::new(0),
-        })
-    }
-
-    fn reads(&self) -> u32 {
-        self.reads.load(Ordering::SeqCst)
-    }
-}
-
-#[async_trait]
-impl CacheStorage for ChainSlowLevel {
-    async fn get(&self, _key: &str) -> Result<Cache> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        sleep(self.delay).await;
-        Ok(Cache::Miss)
-    }
-
-    async fn get_raw(&self, _key: &str) -> Result<Option<Bytes>> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        sleep(self.delay).await;
-        Ok(None)
-    }
-
-    async fn put(&self, _key: &str, _entry: CacheWrite) -> Result<Duration> {
-        Ok(Duration::ZERO)
-    }
-
-    fn location(&self) -> String {
-        "chain-slow".to_owned()
-    }
-
-    async fn current_size(&self) -> Result<Option<u64>> {
-        Ok(None)
-    }
-
-    async fn max_size(&self) -> Result<Option<u64>> {
-        Ok(None)
-    }
-}
-
-#[async_trait]
-impl PreprocessorCacheStorage for ChainSlowLevel {}
-
 #[test]
 fn the_read_deadline_splits_by_levels_left() {
     // The split math, pinned: what is left of the deadline, divided by the
@@ -1963,20 +1906,17 @@ fn the_read_deadline_splits_by_levels_left() {
 
 #[test]
 fn a_fully_stalled_chain_probes_every_level_once_and_misses() {
-    // Chain smoke over the wrapped levels: every level is probed in order,
-    // the lookup reports a miss, and the stalled level's share is bounded
-    // (its 5 s stall cannot stack per level the way an unbounded chain
-    // would once the deadline is small enough to matter — the split math
-    // above pins that).
+    // Chain smoke over the wrapped levels: every level is probed in
+    // order and the lookup reports a miss.
     let runtime = RuntimeBuilder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .unwrap();
 
-    let l0 = ChainSlowLevel::new(Duration::from_millis(30));
-    let l1 = ChainSlowLevel::new(Duration::from_millis(30));
-    let l2 = ChainSlowLevel::new(Duration::from_secs(5));
+    let l0 = SlowMissingLevel::new(Duration::from_millis(30));
+    let l1 = SlowMissingLevel::new(Duration::from_millis(30));
+    let l2 = SlowMissingLevel::new(Duration::from_secs(5));
 
     let threshold = 3;
     let cooldown = Duration::from_secs(60);
@@ -2005,7 +1945,7 @@ fn a_fully_stalled_chain_probes_every_level_once_and_misses() {
     assert_eq!(
         l1.reads(),
         1,
-        "L1 probed once — a stalled L0 would have starved it"
+        "L1 probed once - a stalled L0 would have starved it"
     );
     assert_eq!(l2.reads(), 1, "L2 probed once");
     assert!(
@@ -2014,11 +1954,8 @@ fn a_fully_stalled_chain_probes_every_level_once_and_misses() {
         wall
     );
 
-    // With the process-default 60 s deadline the shares are ≥ 20 s, so the
-    // 5 s stall fits inside L2's share: no timeout fires here (the
-    // deadline-split math is pinned above; the trip path is covered by the
-    // real-timeout test below and the seeded cooldown test under it). The
-    // smoke proves the probe contract only.
+    // The shares are ≥ 20 s, so the 5 s stall fits inside L2's share:
+    // no timeout fires; the smoke proves the probe contract only.
     let stats = storage.stats();
     assert_eq!(stats.0[2].timeouts, 0);
 }
@@ -2044,8 +1981,8 @@ fn stats_count_a_timeout_a_miss_and_a_skip_the_same_on_both_read_paths() {
     };
 
     // L0 stalls past its share on get and get_raw; L1 answers.
-    let l0 = ChainSlowLevel::new(Duration::from_secs(5));
-    let l1 = ChainCountingLevel::new();
+    let l0 = SlowMissingLevel::new(Duration::from_secs(5));
+    let l1 = CountingLevel::new();
     let storage = MultiLevelStorage::with_total_budget_override(
         vec![build(l0.clone()), build(l1.clone())],
         Duration::from_millis(100),
@@ -2087,10 +2024,7 @@ fn stats_count_a_timeout_a_miss_and_a_skip_the_same_on_both_read_paths() {
     // A clean two-level miss on both paths: one miss per probed level per
     // lookup, no timeout anywhere.
     let storage = MultiLevelStorage::with_total_budget_override(
-        vec![
-            build(ChainCountingLevel::new()),
-            build(ChainCountingLevel::new()),
-        ],
+        vec![build(CountingLevel::new()), build(CountingLevel::new())],
         Duration::from_millis(100),
     );
     runtime.block_on(async {
@@ -2115,8 +2049,8 @@ fn stats_count_a_timeout_a_miss_and_a_skip_the_same_on_both_read_paths() {
     };
     let storage = MultiLevelStorage::with_total_budget_override(
         vec![
-            build_trip(ChainSlowLevel::new(Duration::from_secs(5))),
-            build_trip(ChainCountingLevel::new()),
+            build_trip(SlowMissingLevel::new(Duration::from_secs(5))),
+            build_trip(CountingLevel::new()),
         ],
         Duration::from_millis(100),
     );
@@ -2134,22 +2068,18 @@ fn stats_count_a_timeout_a_miss_and_a_skip_the_same_on_both_read_paths() {
 
 #[test]
 fn a_slow_first_level_exceeds_its_share_trips_its_gate_and_a_healthy_level_serves() {
-    // The timeout-driven fallback the two neighbors avoid by design: the
-    // first level really outlasts the share the chain cuts it at — the
-    // chain's own per-level timer cancels the read, the wrapper's drop
-    // guard records the timeout, the gate trips, and the same lookup
-    // falls through to the healthy second level. No seeded gate state.
+    // The first level really outlasts the share the chain cuts it at:
+    // the chain's own timer cancels the read, the gate trips, and the
+    // same lookup falls through to the healthy second level.
     let runtime = RuntimeBuilder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
 
-    // The lookup deadline is pinned to 100 ms (the cfg(test) budget
-    // override, mirroring the wrapper's timeout_override — the process-wide
-    // env read cannot be raced from a test), so the two-level chain assigns
-    // L0 a 50 ms share; L0's 5 s stall cannot fit inside it.
-    let l0 = ChainSlowLevel::new(Duration::from_secs(5));
-    let l1 = ChainCountingLevel::new();
+    // The lookup deadline is pinned to 100 ms (the cfg(test) override),
+    // so L0 gets a 50 ms share and its 5 s stall cannot fit inside it.
+    let l0 = SlowMissingLevel::new(Duration::from_secs(5));
+    let l1 = CountingLevel::new();
     l1.put_entry("hit_key");
 
     let build = |inner: Arc<dyn Storage>| -> Arc<dyn Storage> {
@@ -2175,7 +2105,7 @@ fn a_slow_first_level_exceeds_its_share_trips_its_gate_and_a_healthy_level_serve
             _ => panic!("the healthy level must serve the hit"),
         }
         assert_eq!(l0.reads(), 1, "L0 was probed once");
-        assert_eq!(l1.reads.load(Ordering::SeqCst), 1, "L1 served the hit");
+        assert_eq!(l1.reads(), 1, "L1 served the hit");
         assert!(
             start.elapsed() < Duration::from_secs(1),
             "the 50 ms cut must bound L0's wait: {:?}",
@@ -2189,7 +2119,7 @@ fn a_slow_first_level_exceeds_its_share_trips_its_gate_and_a_healthy_level_serve
             _ => panic!("the healthy level must keep serving"),
         }
         assert_eq!(l0.reads(), 1, "the tripped gate skipped L0");
-        assert_eq!(l1.reads.load(Ordering::SeqCst), 2);
+        assert_eq!(l1.reads(), 2);
 
         // A missing key reports the skip marker, never a clean miss.
         match storage.get("missing_key").await {
@@ -2221,21 +2151,18 @@ fn a_slow_first_level_exceeds_its_share_trips_its_gate_and_a_healthy_level_serve
 
 #[test]
 fn local_hits_keep_serving_while_the_remote_level_is_in_cooldown() {
-    // THE multilevel case from the proposal: L0 (local) holds the entry,
-    // L1 (remote) has tripped its gate. Lookups must still hit L0, the
-    // skipped remote must not be contacted, and a lookup that cannot check
-    // L1 reports as a timed-out lookup (the marker), never a clean miss.
-    // The gate state is seeded directly: the process-wide read deadline is
-    // 60 s by default, so no sleep-based stall inside a unit test can trip
-    // a gate through real timeouts.
+    // L0 (local) holds the entry, L1 (remote) has tripped its gate:
+    // lookups still hit L0, the skipped remote is not contacted, and a
+    // lookup that cannot check L1 reports the timeout marker, never a
+    // clean miss. The gate is seeded directly.
     let runtime = RuntimeBuilder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .unwrap();
 
-    let l0 = ChainCountingLevel::new();
-    let l1 = ChainCountingLevel::new();
+    let l0 = CountingLevel::new();
+    let l1 = CountingLevel::new();
     l0.put_entry("hit_key");
 
     let build_slow =
@@ -2259,7 +2186,7 @@ fn local_hits_keep_serving_while_the_remote_level_is_in_cooldown() {
     let storage = MultiLevelStorage::new(wrapped);
 
     runtime.block_on(async {
-        // Missing keys: L0 misses, L1 is skipped by its open gate — the
+        // Missing keys: L0 misses, L1 is skipped by its open gate - the
         // lookup reports as a timed-out lookup (marker), never a clean miss.
         for i in 0..3 {
             match storage.get(&format!("missing_{i}")).await {
@@ -2270,11 +2197,7 @@ fn local_hits_keep_serving_while_the_remote_level_is_in_cooldown() {
                 ),
             }
         }
-        assert_eq!(
-            l1.reads.load(Ordering::SeqCst),
-            0,
-            "the gated remote was never contacted"
-        );
+        assert_eq!(l1.reads(), 0, "the gated remote was never contacted");
 
         // A HIT key must be served from L0 instantly, with no probe
         // reaching L1 behind it.
@@ -2289,69 +2212,9 @@ fn local_hits_keep_serving_while_the_remote_level_is_in_cooldown() {
             start.elapsed()
         );
         assert_eq!(
-            l1.reads.load(Ordering::SeqCst),
+            l1.reads(),
             0,
             "the skipped remote level was not contacted again"
         );
     });
 }
-
-/// Counting level serving in-memory entries (the local tier in the test
-/// above).
-struct ChainCountingLevel {
-    data: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
-    reads: AtomicU32,
-}
-
-impl ChainCountingLevel {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            data: std::sync::Mutex::new(std::collections::HashMap::new()),
-            reads: AtomicU32::new(0),
-        })
-    }
-
-    fn put_entry(&self, key: &str) {
-        let entry = CacheWrite::default().finish().unwrap().clone();
-        self.data.lock().unwrap().insert(key.to_owned(), entry);
-    }
-}
-
-#[async_trait]
-impl CacheStorage for ChainCountingLevel {
-    async fn get(&self, key: &str) -> Result<Cache> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        let data = self.data.lock().unwrap();
-        match data.get(key) {
-            Some(bytes) => match CacheRead::from(std::io::Cursor::new(bytes.clone())) {
-                Ok(hit) => Ok(Cache::Hit(hit)),
-                Err(_) => Ok(Cache::Miss),
-            },
-            None => Ok(Cache::Miss),
-        }
-    }
-
-    async fn put(&self, key: &str, entry: CacheWrite) -> Result<Duration> {
-        let data = entry.finish()?;
-        self.data
-            .lock()
-            .unwrap()
-            .insert(key.to_owned(), data.clone());
-        Ok(Duration::ZERO)
-    }
-
-    fn location(&self) -> String {
-        "chain-counting".to_owned()
-    }
-
-    async fn current_size(&self) -> Result<Option<u64>> {
-        Ok(None)
-    }
-
-    async fn max_size(&self) -> Result<Option<u64>> {
-        Ok(None)
-    }
-}
-
-#[async_trait]
-impl PreprocessorCacheStorage for ChainCountingLevel {}
