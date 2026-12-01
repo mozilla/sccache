@@ -14,6 +14,8 @@
 
 #[cfg(feature = "azure")]
 use crate::cache::azure::AzureBlobCache;
+#[cfg(feature = "memcached")]
+use crate::cache::backend_backoff::BackoffStorage;
 #[cfg(feature = "cos")]
 use crate::cache::cos::COSCache;
 use crate::cache::disk::DiskCache;
@@ -21,8 +23,6 @@ use crate::cache::disk::DiskCache;
 use crate::cache::gcs::GCSCache;
 #[cfg(feature = "gha")]
 use crate::cache::gha::GHACache;
-#[cfg(feature = "memcached")]
-use crate::cache::backend_backoff::BackoffStorage;
 use crate::cache::memcached::MemcachedCache;
 use crate::cache::multilevel::MultiLevelStorage;
 #[cfg(feature = "oss")]
@@ -319,9 +319,9 @@ pub fn storage_from_config(
             gcs_fallback_storage(cache_type, &config.basedirs, config.skip_cache_check)?
         {
             debug!("Adding the gcs fallback as a second cache level");
-            return Ok(BackoffStorage::chain_level(Arc::new(MultiLevelStorage::new(vec![
-                storage, fallback,
-            ]))));
+            return Ok(BackoffStorage::chain_level(Arc::new(
+                MultiLevelStorage::new(vec![storage, fallback]),
+            )));
         }
         return Ok(BackoffStorage::standalone(storage));
     }
