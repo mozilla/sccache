@@ -122,7 +122,8 @@ fn test_log_millis_flag_with_various_values() {
 // `sccache rustc --version` is a compiler-wrapper invocation that needs no source file.
 fn wrapper_command(tempdir: &TempDir) -> Command {
     let mut cmd = Command::new(sccache_bin());
-    cmd.args(["rustc", "--version"])
+    server_addr::with_server_env(&mut cmd)
+        .args(["rustc", "--version"])
         .env("SCCACHE_LOG", "debug")
         .env("SCCACHE_DIR", tempdir.path())
         .env_remove("SCCACHE_LOG_MILLIS")
@@ -133,7 +134,8 @@ fn wrapper_command(tempdir: &TempDir) -> Command {
 // Start the server beforehand: a server the wrapper spawns inherits the wrapper's stderr
 // until it redirects itself, which would put its own first records there.
 fn start_server(tempdir: &TempDir) {
-    let output = Command::new(sccache_bin())
+    let mut cmd = Command::new(sccache_bin());
+    let output = server_addr::with_server_env(&mut cmd)
         .arg("--start-server")
         .env("SCCACHE_DIR", tempdir.path())
         .env("SCCACHE_LOG", "debug")
@@ -143,19 +145,11 @@ fn start_server(tempdir: &TempDir) {
     assert!(output.status.success(), "server did not start");
 }
 
-fn stop_server(tempdir: &TempDir) {
-    let _ = Command::new(sccache_bin())
-        .arg("--stop-server")
-        .env("SCCACHE_DIR", tempdir.path())
-        .output();
-}
-
 fn log_record_regex() -> Regex {
     Regex::new(r"\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\s+DEBUG\s").unwrap()
 }
 
 #[test]
-#[serial_test::serial]
 fn test_compile_wrapper_logs_to_error_log_instead_of_stderr() {
     let tempdir = TempDir::new().unwrap();
     let log_path = tempdir.path().join("client.log");
@@ -165,7 +159,6 @@ fn test_compile_wrapper_logs_to_error_log_instead_of_stderr() {
         .env("SCCACHE_ERROR_LOG", &log_path)
         .output()
         .unwrap();
-    stop_server(&tempdir);
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "wrapper failed:\n{}", stderr);
@@ -185,14 +178,12 @@ fn test_compile_wrapper_logs_to_error_log_instead_of_stderr() {
 }
 
 #[test]
-#[serial_test::serial]
 fn test_compile_wrapper_keeps_logging_to_stderr_without_error_log() {
     // A captured stderr, as under CI or make, must still get the logs the user asked for.
     let tempdir = TempDir::new().unwrap();
     start_server(&tempdir);
 
     let output = wrapper_command(&tempdir).output().unwrap();
-    stop_server(&tempdir);
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "wrapper failed:\n{}", stderr);
@@ -204,7 +195,6 @@ fn test_compile_wrapper_keeps_logging_to_stderr_without_error_log() {
 }
 
 #[test]
-#[serial_test::serial]
 fn test_compile_wrapper_fails_when_error_log_cannot_be_opened() {
     let tempdir = TempDir::new().unwrap();
     let log_path = tempdir.path().join("no").join("such").join("dir.log");
@@ -214,7 +204,6 @@ fn test_compile_wrapper_fails_when_error_log_cannot_be_opened() {
         .env("SCCACHE_ERROR_LOG", &log_path)
         .output()
         .unwrap();
-    stop_server(&tempdir);
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "wrapper ran:\n{}", stderr);
