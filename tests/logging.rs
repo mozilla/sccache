@@ -122,6 +122,7 @@ fn wrapper_command(tempdir: &TempDir) -> Command {
     cmd.args(["rustc", "--version"])
         .env("SCCACHE_LOG", "debug")
         .env("SCCACHE_DIR", tempdir.path())
+        .env_remove("SCCACHE_LOG_MILLIS")
         .env_remove("SCCACHE_ERROR_LOG");
     cmd
 }

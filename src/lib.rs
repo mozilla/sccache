@@ -103,8 +103,6 @@ pub fn main() {
         },
     };
 
-    // Initialized after parsing: the compile-wrapper case sends the client's log
-    // records to SCCACHE_ERROR_LOG instead of the wrapped compiler's stderr.
     if let Err(e) = init_logging(&command) {
         eprintln!("sccache: error: {}", e);
         exit(2);
@@ -142,10 +140,9 @@ fn init_logging(command: &cmdline::Command) -> anyhow::Result<()> {
             builder.target(env_logger::Target::Pipe(Box::new(file)));
         }
 
-        match builder.try_init() {
-            Ok(_) => (),
-            Err(e) => panic!("Failed to initialize logging: {:?}", e),
-        }
+        builder
+            .try_init()
+            .map_err(|e| anyhow::anyhow!("Failed to initialize logging: {e:?}"))?;
     }
     Ok(())
 }
