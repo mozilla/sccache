@@ -1173,7 +1173,7 @@ pub fn daemonize(_preserve_fds: &[std::os::windows::io::RawHandle]) -> Result<()
     Ok(())
 }
 
-#[cfg(all(feature = "vendored-cert-store", not(target_os = "android")))]
+#[cfg(vendored_cert_store)]
 fn mozilla_root_certificates() -> reqwest::Result<Vec<reqwest::Certificate>> {
     webpki_root_certs::TLS_SERVER_ROOT_CERTS
         .iter()
@@ -1188,12 +1188,10 @@ fn mozilla_root_certificates() -> reqwest::Result<Vec<reqwest::Certificate>> {
 pub(crate) fn new_reqwest_client_builder() -> reqwest::Result<reqwest::ClientBuilder> {
     let builder = reqwest::Client::builder();
 
-    // rustls-platform-verifier's Android backend intentionally has no
-    // `new_with_extra_roots`; adding roots there makes reqwest fail at build time.
-    #[cfg(not(all(feature = "vendored-cert-store", not(target_os = "android"))))]
+    #[cfg(not(vendored_cert_store))]
     return Ok(builder);
 
-    #[cfg(all(feature = "vendored-cert-store", not(target_os = "android")))]
+    #[cfg(vendored_cert_store)]
     Ok(builder.tls_certs_merge(mozilla_root_certificates()?))
 }
 
@@ -1204,11 +1202,10 @@ pub(crate) fn new_reqwest_client_builder() -> reqwest::Result<reqwest::ClientBui
 pub(crate) fn new_reqwest_blocking_builder() -> reqwest::Result<reqwest::blocking::ClientBuilder> {
     let builder = reqwest::blocking::Client::builder();
 
-    // See `new_reqwest_client_builder`: Android cannot merge extra verifier roots.
-    #[cfg(not(all(feature = "vendored-cert-store", not(target_os = "android"))))]
+    #[cfg(not(vendored_cert_store))]
     return Ok(builder);
 
-    #[cfg(all(feature = "vendored-cert-store", not(target_os = "android")))]
+    #[cfg(vendored_cert_store)]
     Ok(builder.tls_certs_merge(mozilla_root_certificates()?))
 }
 
@@ -1914,7 +1911,7 @@ mod tests {
         assert_eq!(exit_status_from_code(-2).code(), Some(-2));
     }
 
-    #[cfg(all(any_dist, feature = "vendored-cert-store", target_os = "linux"))]
+    #[cfg(all(any_dist, vendored_cert_store, target_os = "linux"))]
     #[test]
     #[serial_test::serial(reqwest_tls_env)]
     fn blocking_http_client_builds_with_invalid_native_ca_paths() -> reqwest::Result<()> {

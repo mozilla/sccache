@@ -29,5 +29,13 @@ fn main() {
                 feature = "dist-server"
             )
         }
+        vendored_cert_store: {
+            all(
+                feature = "vendored-cert-store",
+                // rustls-platform-verifier's Android backend intentionally has no
+                // `new_with_extra_roots`; adding roots there makes reqwest fail at build time.
+                not(target_os = "android"),
+            )
+        }
     }
 }
