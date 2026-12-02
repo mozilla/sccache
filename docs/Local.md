@@ -53,7 +53,7 @@ paths in them become part of the hash, so builds in different directories genera
 When [`basedirs`](Configuration.md) is set, headers under a base directory are cached under the path suffix excluding
 the base, so that multiple checkouts that differ only by the base share a cache entry. A single translation unit uses
 at most one base directory: the one containing the input file, or the working directory. Headers under other basedirs
-are not shared.
+are not shared, and compiler arguments naming them retain their absolute paths in the preprocessor cache key.
 
 Configuration options and their default values:
 

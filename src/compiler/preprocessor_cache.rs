@@ -47,7 +47,7 @@ use super::c::hash_arguments;
 
 /// The current format is 1 header byte for the version + bincode encoding
 /// of the [`PreprocessorCacheEntry`] struct.
-const FORMAT_VERSION: u8 = 2;
+const FORMAT_VERSION: u8 = 3;
 const MAX_PREPROCESSOR_CACHE_ENTRIES: usize = 100;
 const MAX_PREPROCESSOR_CACHE_FILE_INFO_ENTRIES: usize = 10000;
 
@@ -448,9 +448,10 @@ pub fn preprocessor_cache_entry_hash_key(
     plusplus: bool,
     multiarch: bool,
     config: PreprocessorCacheModeConfig,
-    basedirs: &[Vec<u8>],
+    tree_root: Option<&Path>,
 ) -> anyhow::Result<Option<String>> {
     // If you change any of the inputs to the hash, you should change `FORMAT_VERSION`.
+    let tree_basedir = tree_root.map(comparable_dir).transpose()?;
     let mut m = Digest::new();
     m.update(compiler_digest.as_bytes());
     // clang and clang++ have different behavior despite being byte-for-byte identical binaries, so
@@ -463,7 +464,8 @@ pub fn preprocessor_cache_entry_hash_key(
     if multiarch {
         m.update(b"multiarch-per-pass");
     }
-    hash_arguments(&mut m, arguments, basedirs);
+    // Stripping other basedirs would conflate distinct headers with the same suffix.
+    hash_arguments(&mut m, arguments, tree_basedir.as_slice());
     for hash in extra_hashes {
         m.update(hash.as_bytes());
     }
@@ -492,8 +494,7 @@ pub fn preprocessor_cache_entry_hash_key(
     let mut buf = vec![];
     encode_path(&mut buf, input_file)?;
 
-    // Strip basedirs from the input file path if configured
-    let buf_to_hash = strip_basedirs(&buf, basedirs);
+    let buf_to_hash = strip_basedirs(&buf, tree_basedir.as_slice());
     m.update(&buf_to_hash);
     let (digest, finder) = file_digest(input_file, None)
         .with_context(|| format!("while hashing the input file '{}'", input_file.display()))?;
@@ -1337,7 +1338,7 @@ mod test {
                 false,
                 false,
                 config,
-                &[],
+                None,
             )
             .unwrap()
             .unwrap()
@@ -1359,148 +1360,40 @@ mod test {
 
     #[test]
     fn test_preprocessor_cache_entry_hash_key_basedirs() {
-        #[cfg(target_os = "windows")]
-        use crate::util::normalize_win_path;
         use std::fs;
         use tempfile::TempDir;
 
-        // Create two different base directories
         let dir1 = TempDir::new().unwrap();
         let dir2 = TempDir::new().unwrap();
-        let dirs = [&dir1, &dir2]
-            .iter()
-            .map(|dir| {
-                let bytes = dir.path().to_string_lossy().into_owned().into_bytes();
-                #[cfg(target_os = "windows")]
-                return normalize_win_path(&bytes);
-                #[cfg(not(target_os = "windows"))]
-                bytes
-            })
-            .collect::<Vec<_>>();
+        let root1 = dir1.path();
+        let root2 = dir2.path();
+        let file1 = root1.join("test.c");
+        let file2 = root2.join("test.c");
+        for file in [&file1, &file2] {
+            fs::write(file, b"int main() { return 0; }").unwrap();
+        }
+        let key = |file: &Path, root: Option<&Path>, include_root: &Path| {
+            preprocessor_cache_entry_hash_key(
+                "test_digest",
+                Language::C,
+                &["-include".into(), include_root.join("inc/config.h").into()],
+                &[],
+                None,
+                &[],
+                file,
+                false,
+                false,
+                PreprocessorCacheModeConfig::activated(),
+                root,
+            )
+            .unwrap()
+            .unwrap()
+        };
 
-        // Create identical files with the same relative path in each directory
-        let file1_path = dir1.path().join("test.c");
-        let file2_path = dir2.path().join("test.c");
-
-        let content = b"int main() { return 0; }";
-        fs::write(&file1_path, content).unwrap();
-        fs::write(&file2_path, content).unwrap();
-
-        let config = PreprocessorCacheModeConfig::activated();
-
-        // Test 1: With basedirs, hashes should be the same
-        let hash1_with_basedirs = preprocessor_cache_entry_hash_key(
-            "test_digest",
-            Language::C,
-            &[],
-            &[],
-            None,
-            &[],
-            &file1_path,
-            false,
-            false,
-            config,
-            &dirs,
-        )
-        .unwrap()
-        .unwrap();
-
-        let hash2_with_basedirs = preprocessor_cache_entry_hash_key(
-            "test_digest",
-            Language::C,
-            &[],
-            &[],
-            None,
-            &[],
-            &file2_path,
-            false,
-            false,
-            config,
-            &dirs,
-        )
-        .unwrap()
-        .unwrap();
-
-        assert_eq!(
-            hash1_with_basedirs, hash2_with_basedirs,
-            "Hashes should be equal when using basedirs with identical files in different directories"
-        );
-
-        // Test 2: With basedir1 for first, and basedir2 for second, hashes should be the same
-        let hash1_with_basedirs = preprocessor_cache_entry_hash_key(
-            "test_digest",
-            Language::C,
-            &[],
-            &[],
-            None,
-            &[],
-            &file1_path,
-            false,
-            false,
-            config,
-            &dirs[..1],
-        )
-        .unwrap()
-        .unwrap();
-
-        let hash2_with_basedirs = preprocessor_cache_entry_hash_key(
-            "test_digest",
-            Language::C,
-            &[],
-            &[],
-            None,
-            &[],
-            &file2_path,
-            false,
-            false,
-            config,
-            &dirs[1..],
-        )
-        .unwrap()
-        .unwrap();
-
-        assert_eq!(
-            hash1_with_basedirs, hash2_with_basedirs,
-            "Hashes should be equal when using basedirs with identical files in different directories"
-        );
-
-        // Test 3: Without basedirs, hashes should be different
-        let hash1_no_basedirs = preprocessor_cache_entry_hash_key(
-            "test_digest",
-            Language::C,
-            &[],
-            &[],
-            None,
-            &[],
-            &file1_path,
-            false,
-            false,
-            config,
-            &[],
-        )
-        .unwrap()
-        .unwrap();
-
-        let hash2_no_basedirs = preprocessor_cache_entry_hash_key(
-            "test_digest",
-            Language::C,
-            &[],
-            &[],
-            None,
-            &[],
-            &file2_path,
-            false,
-            false,
-            config,
-            &[],
-        )
-        .unwrap()
-        .unwrap();
-
-        assert_ne!(
-            hash1_no_basedirs, hash2_no_basedirs,
-            "Hashes should be different without basedirs for files in different directories"
-        );
+        let shared = key(&file1, Some(root1), root1);
+        assert_eq!(shared, key(&file2, Some(root2), root2));
+        assert_ne!(shared, key(&file1, Some(root1), root2));
+        assert_ne!(key(&file1, None, root1), key(&file2, None, root1));
     }
 
     #[test]
@@ -1510,9 +1403,6 @@ mod test {
         let dir = TempDir::new().unwrap();
         let file = dir.path().join("test.c");
         std::fs::write(&file, b"int main() { return 0; }").unwrap();
-        let basedir = dir.path().to_string_lossy().into_owned().into_bytes();
-        #[cfg(target_os = "windows")]
-        let basedir = crate::util::normalize_win_path(&basedir);
         let key = |arguments: &[&str], multiarch: bool| {
             let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
             preprocessor_cache_entry_hash_key(
@@ -1526,7 +1416,7 @@ mod test {
                 false,
                 multiarch,
                 PreprocessorCacheModeConfig::activated(),
-                std::slice::from_ref(&basedir),
+                Some(dir.path()),
             )
             .unwrap()
             .unwrap()

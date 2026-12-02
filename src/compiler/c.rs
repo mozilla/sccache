@@ -491,6 +491,12 @@ where
             false
         };
 
+        // Use the same checkout for hashing arguments and re-rooting includes.
+        let tree_root = if use_preprocessor_cache_mode {
+            compilation_tree_root(&absolute_input_path, &cwd, &basedirs)?
+        } else {
+            None
+        };
         let mut preprocessor_key = if use_preprocessor_cache_mode {
             preprocessor_cache_entry_hash_key(
                 &self.executable_digest,
@@ -503,18 +509,8 @@ where
                 self.compiler.plusplus(),
                 self.parsed_args.is_multiarch(),
                 preprocessor_cache_mode_config,
-                &basedirs,
+                tree_root.as_deref(),
             )?
-        } else {
-            None
-        };
-
-        // The checkout this compilation belongs to. Basedirs make every checkout
-        // listed share one preprocessor cache entry, so the include files it
-        // records have to be checked against this tree's copies and not against
-        // the ones that happened to write the entry.
-        let tree_root = if preprocessor_key.is_some() {
-            compilation_tree_root(&absolute_input_path, &cwd, &basedirs)?
         } else {
             None
         };
