@@ -23,7 +23,7 @@ fn command_with_server_conn_failure() -> Result<(tempfile::TempDir, Command)> {
     let config = tempdir.path().join("config");
     std::fs::write(&config, "")?;
 
-    let mut command = Command::new(SCCACHE_BIN.as_os_str());
+    let mut command = Command::new(helpers::SCCACHE_BIN.as_os_str());
     command
         .args(["rustc", "--version"])
         .current_dir(tempdir.path())
@@ -38,7 +38,6 @@ fn command_with_server_conn_failure() -> Result<(tempfile::TempDir, Command)> {
 
 #[cfg(unix)]
 #[test]
-#[serial]
 fn test_server_conn_failure_falls_back() -> Result<()> {
     let (_tempdir, mut command) = command_with_server_conn_failure()?;
 
@@ -54,7 +53,6 @@ fn test_server_conn_failure_falls_back() -> Result<()> {
 
 #[cfg(unix)]
 #[test]
-#[serial]
 fn test_server_conn_failure_errors() -> Result<()> {
     let (_tempdir, mut command) = command_with_server_conn_failure()?;
 
