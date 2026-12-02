@@ -309,8 +309,7 @@ fn run(command: Command) -> Result<i32> {
                 server,
             )
             .context("Failed to create sccache HTTP server instance")?;
-            http_server.start()?;
-            unreachable!();
+            match http_server.start()? {}
         }
     }
 }
