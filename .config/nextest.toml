@@ -1,0 +1,5 @@
+# Each test runs in its own process, so `#[serial]` only matters for plain
+# `cargo test`. State shared across processes needs a test group.
+
+[profile.ci]
+fail-fast = false
