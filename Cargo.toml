@@ -202,7 +202,7 @@ cos = [
   "opendal-http-transport-reqwest",
   "reqwest",
 ]
-default = ["all"]
+default = ["all", "vendored-cert-store"]
 gcs = [
   "opendal/services-gcs",
   "opendal-layer-logging",
