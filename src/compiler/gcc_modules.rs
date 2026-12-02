@@ -293,8 +293,71 @@ fn joined_arg(prefix: &str, value: &OsStr) -> OsString {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::cache::{CacheMode, disk::DiskCache};
+    use crate::compiler::c::CCompiler;
+    use crate::compiler::gcc::Gcc;
+    use crate::compiler::{CacheControl, CompileResult, Compiler, CompilerArguments, DistType};
+    use crate::config::PreprocessorCacheModeConfig;
+    use crate::mock_command::{MockChild, MockCommandCreator, exit_status};
+    use crate::server::SccacheService;
+    use crate::test::utils::{new_creator, next_command_calls, single_threaded_runtime};
+    use crate::util::exit_status_from_code;
     use object::write::Object as WriteObject;
     use object::{Architecture, BinaryFormat, Endianness, SectionKind};
+    use std::sync::{Arc, Mutex};
+    use test_case::test_case;
+
+    fn queue_scan(creator: &Arc<Mutex<MockCommandCreator>>, report: Option<&'static str>) {
+        next_command_calls(creator, move |args| {
+            assert!(args.iter().any(|arg| arg == "-E"));
+            assert!(args.iter().any(|arg| arg == "-fdeps-format=p1689r5"));
+            let deps = args
+                .iter()
+                .find_map(|arg| arg.split_prefix("-fdeps-file="))
+                .unwrap();
+            if let Some(report) = report {
+                fs::write(deps, report)?;
+            }
+            Ok(MockChild::new(exit_status(0), "preprocessed source", ""))
+        });
+    }
+
+    async fn gcc(cwd: &Path, pool: &tokio::runtime::Handle) -> CCompiler<Gcc> {
+        let executable = cwd.join("mock-g++");
+        fs::write(&executable, b"mock compiler").unwrap();
+        CCompiler::new(
+            Gcc {
+                gplusplus: true,
+                version: None,
+                assembler_digest: None,
+            },
+            executable,
+            pool,
+        )
+        .await
+        .unwrap()
+    }
+
+    fn storage(cwd: &Path, pool: &tokio::runtime::Handle) -> Arc<DiskCache> {
+        Arc::new(DiskCache::new(
+            cwd.join("cache"),
+            u64::MAX,
+            pool,
+            PreprocessorCacheModeConfig {
+                use_preprocessor_cache_mode: true,
+                ..Default::default()
+            },
+            CacheMode::ReadWrite,
+            vec![],
+        ))
+    }
+
+    fn write_cmi(path: &Path, readme: &[u8]) {
+        let mut cmi = WriteObject::new(BinaryFormat::Elf, Architecture::I386, Endianness::Little);
+        let section = cmi.add_section(vec![], b".gnu.c++.README".to_vec(), SectionKind::Other);
+        cmi.set_section_data(section, readme, 1);
+        fs::write(path, cmi.write().unwrap()).unwrap();
+    }
 
     #[test]
     fn mapper_paths() {
@@ -307,19 +370,14 @@ mod test {
         let mapper = Mapper::from_file("$root cmis\nmod.name:part bmi\n").unwrap();
         assert_eq!(mapper.path("mod.name:part").unwrap(), Path::new("cmis/bmi"));
         assert!(Mapper::from_file("module bmi").is_err());
+        assert!(Mapper::from_file("module a\nmodule b\n").is_err());
     }
 
     #[test]
     fn transitive_cmi_contents_change_key() {
         let temp = tempfile::tempdir().unwrap();
         let mapper = Mapper::from_file("bridge bridge.gcm\n").unwrap();
-        let write = |name, readme: &[u8]| {
-            let mut cmi =
-                WriteObject::new(BinaryFormat::Elf, Architecture::I386, Endianness::Little);
-            let section = cmi.add_section(vec![], b".gnu.c++.README".to_vec(), SectionKind::Other);
-            cmi.set_section_data(section, readme, 1);
-            fs::write(temp.path().join(name), cmi.write().unwrap()).unwrap();
-        };
+        let write = |name, readme: &[u8]| write_cmi(&temp.path().join(name), readme);
         let hash = || {
             let mut digest = Digest::new();
             mapper.hash_imports(
@@ -340,5 +398,161 @@ mod test {
         let old = hash().unwrap();
         write("base.gcm", b"GNU C++ primary interface\0source: new.cpp\0");
         assert_ne!(hash().unwrap(), old);
+    }
+
+    #[test_case(false; "default_mapper")]
+    #[test_case(true; "file_mapper_module_only")]
+    fn scan_cache_hit_and_invalidation(file_mapper: bool) {
+        const REPORT: &str = r#"{"version":0,"rules":[{"provides":[{"logical-name":"m:part"}],"requires":[{"logical-name":"dep"}]}]}"#;
+        let runtime = single_threaded_runtime();
+        runtime.block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let cwd = temp.path();
+            let pool = runtime.handle();
+            let creator = new_creator();
+            let storage = storage(cwd, pool);
+            let service = SccacheService::mock_with_storage(storage.clone(), pool.clone());
+            let gcc = gcc(cwd, pool).await;
+            let mut args = ovec![
+                "-std=c++20",
+                "-fmodules-ts",
+                "-c",
+                "source.cppm",
+                "-o",
+                "source.o",
+                "-MD"
+            ];
+            let (dep, cmi) = if file_mapper {
+                fs::write(
+                    cwd.join("mapper"),
+                    "dep dep.gcm\nm:part output/interface.bmi\n",
+                )
+                .unwrap();
+                args.extend(ovec!["-fmodule-mapper=mapper", "-fmodule-only"]);
+                (cwd.join("dep.gcm"), cwd.join("output/interface.bmi"))
+            } else {
+                fs::create_dir(cwd.join("gcm.cache")).unwrap();
+                (
+                    cwd.join("gcm.cache/dep.gcm"),
+                    cwd.join("gcm.cache/m-part.gcm"),
+                )
+            };
+            let obj = cwd.join("source.o");
+            let depfile = cwd.join("source.d");
+
+            for (input, hit) in [(b"first", false), (b"first", true), (b"other", false)] {
+                write_cmi(
+                    &dep,
+                    &[b"GNU C++ primary interface\0source: ", input.as_slice()].concat(),
+                );
+                queue_scan(&creator, Some(REPORT));
+                if !hit {
+                    let (cmi, obj, depfile) = (cmi.clone(), obj.clone(), depfile.clone());
+                    next_command_calls(&creator, move |args| {
+                        assert!(args.iter().any(|arg| arg == "-c"));
+                        fs::write(&cmi, input)?;
+                        if !file_mapper {
+                            fs::write(&obj, b"object")?;
+                        }
+                        fs::write(&depfile, b"source.o: source.cppm dep.gcm\n")?;
+                        Ok(MockChild::new(exit_status(0), "", ""))
+                    });
+                }
+                let CompilerArguments::Ok(mut hasher) = gcc.parse_arguments(&args, cwd, &[]) else {
+                    panic!("expected cacheable module compilation");
+                };
+                let (result, output) = hasher
+                    .get_cached_or_compile(
+                        &service,
+                        None,
+                        creator.clone(),
+                        storage.clone(),
+                        args.clone(),
+                        cwd.to_owned(),
+                        vec![],
+                        CacheControl::Default,
+                        pool.clone(),
+                    )
+                    .await
+                    .unwrap();
+                match (hit, result) {
+                    (true, CompileResult::CacheHit(_)) => {}
+                    (false, CompileResult::CacheMiss(_, DistType::NoDist, _, write)) => {
+                        write.await.unwrap();
+                    }
+                    (_, result) => panic!("unexpected compilation result: {result:?}"),
+                }
+                assert!(output.status.success());
+                assert_eq!(fs::read(&cmi).unwrap(), input);
+                assert_eq!(
+                    fs::read(&depfile).unwrap(),
+                    b"source.o: source.cppm dep.gcm\n"
+                );
+                if !file_mapper {
+                    fs::remove_file(&obj).unwrap();
+                } else {
+                    assert!(!obj.exists());
+                }
+                fs::remove_file(&depfile).unwrap();
+                fs::remove_dir_all(cmi.parent().unwrap()).unwrap();
+                if !file_mapper {
+                    fs::create_dir(cwd.join("gcm.cache")).unwrap();
+                }
+            }
+        });
+    }
+
+    #[test_case(None, 0; "no_scan_output")]
+    #[test_case(Some(r#"{"version":0,"rules":[{"requires":[{"logical-name":"./header.hpp"}]}]}"#), 0; "header_unit")]
+    #[test_case(Some(r#"{"version":0,"rules":[{"requires":[{"logical-name":"missing"}]}]}"#), 1; "missing_import")]
+    #[test_case(Some(r#"{"version":1,"rules":[{}]}"#), 0; "unknown_scan_version")]
+    #[test_case(Some(r#"{"version":0,"rules":[]}"#), 0; "missing_scan_rule")]
+    #[test_case(Some(r#"{"version":0,"rules":[{"provides":[{"logical-name":"m"},{"logical-name":"n"}]}]}"#), 0; "multiple_outputs")]
+    fn unsupported_scan_runs_original_command(report: Option<&'static str>, status: i32) {
+        let runtime = single_threaded_runtime();
+        runtime.block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let cwd = temp.path();
+            let pool = runtime.handle();
+            let creator = new_creator();
+            let storage = storage(cwd, pool);
+            let service = SccacheService::mock_with_storage(storage.clone(), pool.clone());
+            let gcc = gcc(cwd, pool).await;
+            let args = ovec!["-std=c++20", "-fmodules-ts", "-c", "source.cppm"];
+            let CompilerArguments::Ok(mut hasher) = gcc.parse_arguments(&args, cwd, &[]) else {
+                panic!("expected a scan before falling back");
+            };
+            queue_scan(&creator, report);
+            let original = args.clone();
+            next_command_calls(&creator, move |args| {
+                assert_eq!(args, original);
+                Ok(MockChild::new(
+                    exit_status_from_code(status),
+                    "",
+                    "compiler diagnostic",
+                ))
+            });
+            let (result, output) = hasher
+                .get_cached_or_compile(
+                    &service,
+                    None,
+                    creator,
+                    storage,
+                    args,
+                    cwd.to_owned(),
+                    vec![],
+                    CacheControl::Default,
+                    pool.clone(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(output.status.code(), Some(status));
+            assert_eq!(output.stderr, b"compiler diagnostic");
+            assert!(match result {
+                CompileResult::NotCacheable(DistType::NoDist, _) => status == 0,
+                CompileResult::CompileFailed(DistType::NoDist, _) => status != 0,
+                _ => false,
+            });
+        });
     }
 }
