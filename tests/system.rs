@@ -703,6 +703,38 @@ fn test_split_dwarf_object_generate_output_dir_changes(compiler: Compiler, tempd
         assert_eq!(&1, info.stats.cache_hits.get("C/C++").unwrap());
         assert_eq!(&2, info.stats.cache_misses.get("C/C++").unwrap());
     });
+    let object = fs::read(tempdir.join("test2.o")).unwrap();
+    let dwo_path = tempdir.join("test2.dwo");
+    let dwo = if dwo_path.try_exists().unwrap() {
+        assert!(
+            object
+                .windows(b"test2.dwo".len())
+                .any(|s| s == b"test2.dwo")
+        );
+        let contents = fs::read(&dwo_path).unwrap();
+        fs::remove_file(&dwo_path).unwrap();
+        Some(contents)
+    } else {
+        assert_ne!(name, "gcc");
+        None
+    };
+    fs::remove_file(tempdir.join("test2.o")).unwrap();
+    sccache_command()
+        .args(&args2)
+        .current_dir(tempdir)
+        .envs(env_vars)
+        .assert()
+        .success();
+    assert_eq!(fs::read(tempdir.join("test2.o")).unwrap(), object);
+    if let Some(dwo) = dwo {
+        assert_eq!(fs::read(&dwo_path).unwrap(), dwo);
+    } else {
+        assert!(!dwo_path.try_exists().unwrap());
+    }
+    get_stats(|info| {
+        assert_eq!(2, info.stats.cache_hits.all());
+        assert_eq!(2, info.stats.cache_misses.all());
+    });
 }
 
 fn test_gcc_clang_no_warnings_from_macro_expansion(compiler: Compiler, tempdir: &Path) {
