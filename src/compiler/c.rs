@@ -47,6 +47,7 @@ use std::sync::{Arc, LazyLock};
 use crate::errors::*;
 
 use super::CacheControl;
+use super::args::ArgsIter;
 use super::preprocessor_cache::PreprocessorCacheEntry;
 
 /// A generic implementation of the `Compiler` trait for C/C++ compilers.
@@ -671,7 +672,7 @@ where
                 "[{}]: Leaving -D/-U out of the hash key",
                 self.parsed_args.output_pretty()
             );
-            without_define_args(&self.parsed_args.common_args)
+            without_define_args(&self.parsed_args)
         } else {
             self.parsed_args.common_args.clone()
         };
@@ -1607,24 +1608,35 @@ fn preprocessor_output_has_defines(
         && !uses_modules
 }
 
-/// `args` without the `-D`/`-U` arguments, in either their `-DFOO` or `-D FOO` form.
-fn without_define_args(args: &[OsString]) -> Vec<OsString> {
+fn without_define_args(parsed_args: &ParsedArguments) -> Vec<OsString> {
+    let args = &parsed_args.common_args;
     let mut result = Vec::with_capacity(args.len());
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_encoded_bytes() {
-            b"-D" | b"-U" => {
-                iter.next();
+    let mut offset = 0;
+    for arg in ArgsIter::new(
+        args.iter().cloned(),
+        (&super::gcc::ARGS[..], &super::clang::ARGS[..]),
+    ) {
+        let arg = match arg {
+            Ok(arg) => arg,
+            Err(err) => {
+                debug!("Cannot filter macro arguments from cache key: {err:?}");
+                return args.clone();
             }
-            bytes if bytes.starts_with(b"-D") || bytes.starts_with(b"-U") => {}
-            _ => result.push(arg.clone()),
+        };
+        let end = offset + arg.iter_os_strings().count();
+        // The last common argument is a synthetic define that records the
+        // split-DWARF output path, not a user-provided macro.
+        let split_dwarf_path = parsed_args.outputs.contains_key("dwo") && end == args.len();
+        if split_dwarf_path || !matches!(arg.flag_str(), Some("-D" | "-U")) {
+            result.extend_from_slice(&args[offset..end]);
         }
+        offset = end;
     }
     result
 }
 
 /// The cache is versioned by the inputs to `HashKeyParams::compute`.
-pub const CACHE_VERSION: &[u8] = b"14";
+pub const CACHE_VERSION: &[u8] = b"15";
 
 /// Environment variables that are factored into the cache key.
 static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
@@ -1833,10 +1845,38 @@ mod test {
 
     #[test]
     fn test_without_define_args() {
-        let args = ovec![
-            "-O2", "-DFOO", "-D", "BAR=1", "-fPIC", "-UNDEBUG", "-U", "BAZ", "-Wall"
-        ];
+        let args = parse_gcc_args(&[
+            "-c", "foo.c", "-o", "foo.o", "-O2", "-DFOO", "-D", "BAR=1", "-fPIC", "-UNDEBUG", "-U",
+            "BAZ", "-Wall",
+        ]);
         assert_eq!(without_define_args(&args), ovec!["-O2", "-fPIC", "-Wall"]);
+    }
+
+    #[test]
+    fn test_without_define_args_preserves_split_dwarf_and_option_values() {
+        let args = parse_gcc_args(&[
+            "-c",
+            "foo.c",
+            "-o",
+            "foo.o",
+            "-gsplit-dwarf",
+            "-DUSER",
+            "-Xassembler",
+            "-Dvalue",
+        ]);
+        assert_eq!(
+            without_define_args(&args),
+            ovec![
+                "-gsplit-dwarf",
+                "-Xassembler",
+                "-Dvalue",
+                "-D_gsplit_dwarf_path=foo.dwo"
+            ]
+        );
+
+        let mut args = parse_gcc_args(&["-c", "foo.c", "-o", "foo.o"]);
+        args.common_args = ovec!["-Xclang", "-Dvalue", "-DUSER"];
+        assert_eq!(without_define_args(&args), ovec!["-Xclang", "-Dvalue"]);
     }
 
     #[test]
@@ -1861,7 +1901,7 @@ mod test {
             HashKeyParams::new(
                 "abcd",
                 args.language,
-                &without_define_args(&args.common_args),
+                &without_define_args(args),
                 b"int f();",
             )
             .compute()

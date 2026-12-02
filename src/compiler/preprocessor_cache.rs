@@ -43,7 +43,7 @@ use crate::{
 };
 
 use super::Language;
-use super::c::hash_arguments;
+use super::c::{CACHE_VERSION, hash_arguments};
 
 /// The current format is 1 header byte for the version + bincode encoding
 /// of the [`PreprocessorCacheEntry`] struct.
@@ -457,6 +457,8 @@ pub fn preprocessor_cache_entry_hash_key(
     // we have to incorporate that into the hash as well.
     m.update(&[plusplus as u8]);
     m.update(&[FORMAT_VERSION]);
+    // Entries contain object-cache keys and must expire when their format changes.
+    m.update(CACHE_VERSION);
     m.update(language.as_str().as_bytes());
     // Multi-arch compilations used to be preprocessed in a single pass that
     // missed the code only one architecture sees: don't reuse those entries.

@@ -2959,6 +2959,29 @@ LLVM version: 6.0",
 
     #[test_case(true ; "with preprocessor cache")]
     #[test_case(false ; "without preprocessor cache")]
+    fn test_split_dwarf_output_affects_hash(preprocessor_cache_mode: bool) {
+        let results = common_args_hash_keys(
+            &[
+                ovec!["-c", "foo.c", "-o", "first.o", "-g", "-gsplit-dwarf"],
+                ovec!["-c", "foo.c", "-o", "second.o", "-g", "-gsplit-dwarf"],
+                ovec![
+                    "-c",
+                    "foo.c",
+                    "-o",
+                    "second.o",
+                    "-g",
+                    "-gsplit-dwarf",
+                    "-DUNUSED"
+                ],
+            ],
+            preprocessor_cache_mode,
+        );
+        assert_ne!(results[0].key, results[1].key);
+        assert_eq!(results[1].key, results[2].key);
+    }
+
+    #[test_case(true ; "with preprocessor cache")]
+    #[test_case(false ; "without preprocessor cache")]
     fn test_preprocessed_file_works_without_preprocessor_call(preprocessor_cache_mode: bool) {
         let f = TestFixture::new();
         let clang = f.mk_bin("clang").unwrap();
