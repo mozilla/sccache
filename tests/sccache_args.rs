@@ -11,6 +11,8 @@ use helpers::sccache_command;
 #[cfg(any(unix, feature = "gcs", feature = "s3"))]
 use helpers::stop_sccache;
 use predicates::prelude::*;
+#[cfg(unix)]
+use serial_test::serial;
 use std::path::Path;
 use std::process::Command;
 
