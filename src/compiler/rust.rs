@@ -2237,7 +2237,8 @@ where
         env_deps.sort();
         let verbatim = basedirs_verbatim_env_deps(&env_vars, &basedirs);
         let env_dep_basedirs: Cow<'_, [Vec<u8>]> = match &*basedirs {
-            [] => Cow::Borrowed(&*basedirs),
+            // No env-deps, nothing to strip: skip the stat calls.
+            all if all.is_empty() || env_deps.is_empty() => Cow::Borrowed(all),
             all => match cargo_build_root_basedir(&cwd.join(&self.parsed_args.output_dir)) {
                 Some(root) => Cow::Owned(all.iter().cloned().chain([root]).collect()),
                 None => Cow::Borrowed(all),
