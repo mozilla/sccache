@@ -2710,6 +2710,151 @@ fn test_basedirs_preprocessor_cache_checks_own_tree() {
     stop_local_daemon();
 }
 
+const DEPFILE_SOURCE: &str =
+    "#include \"cfg.h\"\nint size_of_s(void) { return sizeof(struct S); }\n";
+const DEPFILE_HEADER: &str = "struct S { int a; };\n";
+
+// Preprocessor cache mode refuses to record files modified during the
+// compilation, and would not store an entry at all otherwise.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn write_backdated(path: &Path, contents: &str) {
+    let backdated =
+        filetime::FileTime::from_system_time(SystemTime::now() - Duration::from_secs(10));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, contents).unwrap();
+    filetime::set_file_times(path, backdated, backdated).unwrap();
+}
+
+/// Compiles `dir/main.c` with `-MD` and returns the dependency file.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn compile_with_depfile(compiler: &Compiler, dir: &Path, include: &Path) -> String {
+    sccache_command()
+        .args(compile_cmdline(
+            compiler.name,
+            &compiler.exe,
+            "main.c",
+            "main.o",
+            vec![
+                OsString::from(format!("-I{}", include.display())),
+                "-MD".into(),
+                "-MF".into(),
+                "main.d".into(),
+            ],
+        ))
+        .current_dir(dir)
+        .envs(compiler.env_vars.clone())
+        .assert()
+        .success();
+    fs::read_to_string(dir.join("main.d")).unwrap()
+}
+
+/// A dependency file restored from an entry another checkout stored names this
+/// checkout's files, not the other one's. A checkout whose root make would have
+/// to escape compiles instead and gets the compiler's dependency file.
+#[test_case("treeb", "treeb", 1 ; "plain root")]
+#[test_case("tree b", "tree\\ b", 0 ; "root needing escaping")]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn test_basedirs_depfile_names_own_tree(name_b: &str, escaped_b: &str, hits: u64) {
+    let _ = env_logger::try_init();
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache_system_test")
+        .tempdir()
+        .unwrap();
+
+    let Some(compiler) = find_gcc_or_clang() else {
+        return;
+    };
+
+    let trees: Vec<PathBuf> = ["treea", name_b]
+        .iter()
+        .map(|name| tempdir.path().join(name))
+        .collect();
+    for tree in &trees {
+        write_backdated(&tree.join("inc").join("cfg.h"), DEPFILE_HEADER);
+        write_backdated(&tree.join("main.c"), DEPFILE_SOURCE);
+    }
+
+    let mut sccache_cfg = sccache_client_cfg(tempdir.path(), true);
+    sccache_cfg.basedirs = trees
+        .iter()
+        .map(|tree| tree.to_str().unwrap().to_string())
+        .collect();
+    restart_local_daemon_with(tempdir.path(), &sccache_cfg);
+    zero_stats();
+
+    let compile = |tree: &Path| compile_with_depfile(&compiler, tree, &tree.join("inc"));
+
+    let depfile_a = compile(&trees[0]);
+    let header_a = trees[0].join("inc").join("cfg.h");
+    assert!(
+        depfile_a.contains(header_a.to_str().unwrap()),
+        "{depfile_a}"
+    );
+
+    // With a plain root, a preprocessor cache hit, which restores the
+    // dependency file from the cache.
+    let depfile_b = compile(&trees[1]);
+    get_stats(move |info| {
+        assert_eq!(hits, info.stats.cache_hits.all());
+        assert_eq!(2 - hits, info.stats.cache_misses.all());
+    });
+    assert_eq!(depfile_b, depfile_a.replace("treea", escaped_b));
+
+    stop_local_daemon();
+}
+
+/// A compilation outside every basedir has no tree root to put back into a
+/// dependency file stored from a tree, so a hit on such an entry is compiled
+/// instead.
+#[test]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn test_basedirs_depfile_outside_basedirs() {
+    let _ = env_logger::try_init();
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache_system_test")
+        .tempdir()
+        .unwrap();
+
+    let Some(compiler) = find_gcc_or_clang() else {
+        return;
+    };
+
+    let tree = tempdir.path().join("tree");
+    let outside = tempdir.path().join("outside");
+    let include = tree.join("inc");
+    let header = include.join("cfg.h");
+    write_backdated(&header, DEPFILE_HEADER);
+    write_backdated(&tree.join("main.c"), DEPFILE_SOURCE);
+    write_backdated(&outside.join("main.c"), DEPFILE_SOURCE);
+
+    let mut sccache_cfg = sccache_client_cfg(tempdir.path(), true);
+    sccache_cfg.basedirs = vec![tree.to_str().unwrap().to_string()];
+    restart_local_daemon_with(tempdir.path(), &sccache_cfg);
+    zero_stats();
+
+    // Both include the tree's header, so they share an object.
+    let compile = |dir: &Path| compile_with_depfile(&compiler, dir, &include);
+
+    compile(&tree);
+    // Preprocessed locally: a hit, with the dependency file from the compiler.
+    compile(&outside);
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_hits.all());
+        assert_eq!(1, info.stats.cache_misses.all());
+    });
+    // A preprocessor cache hit, whose dependency file cannot be restored here.
+    fs::remove_file(outside.join("main.d")).unwrap();
+    let depfile = compile(&outside);
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_hits.all());
+        assert_eq!(2, info.stats.cache_misses.all());
+    });
+    assert!(depfile.contains(header.to_str().unwrap()), "{depfile:?}");
+    assert!(!depfile.contains('\0'), "{depfile:?}");
+
+    stop_local_daemon();
+}
+
 /// A header read from a basedir other than the source's, here an out-of-source
 /// build tree, must be checked where the compiler found it, even when the
 /// source's basedir holds a file of the same name at the same relative path.
