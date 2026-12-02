@@ -1320,12 +1320,21 @@ pub fn num_cpus() -> usize {
 /// Only paths that start with one of the basedirs are modified. The paths are expected to be
 /// in the format found in preprocessor output (e.g., `# 1 "/path/to/file"`).
 pub fn strip_basedirs<'a>(preprocessor_output: &'a [u8], basedirs: &[Vec<u8>]) -> Cow<'a, [u8]> {
+    replace_basedirs(preprocessor_output, basedirs, b"")
+}
+
+/// Like [`strip_basedirs`], but put `replacement` where each basedir was.
+pub fn replace_basedirs<'a>(
+    preprocessor_output: &'a [u8],
+    basedirs: &[Vec<u8>],
+    replacement: &[u8],
+) -> Cow<'a, [u8]> {
     if basedirs.is_empty() || preprocessor_output.is_empty() {
         return Cow::Borrowed(preprocessor_output);
     }
 
     trace!(
-        "Stripping basedirs from preprocessor output with length {}",
+        "Replacing basedirs in output with length {}",
         preprocessor_output.len(),
     );
 
@@ -1405,8 +1414,9 @@ pub fn strip_basedirs<'a>(preprocessor_output: &'a [u8], basedirs: &[Vec<u8>]) -
     for (match_pos, match_len) in filtered_matches {
         // Copy everything before the match
         result.extend_from_slice(&preprocessor_output[current_pos..match_pos]);
-        // Replace the basedir is removed completely, including trailing slash (it is expected, see
+        // The basedir is replaced including its trailing slash (it is expected, see
         // Config::basedir)
+        result.extend_from_slice(replacement);
         current_pos = match_pos + match_len;
     }
 
