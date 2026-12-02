@@ -6,7 +6,7 @@
 pub mod helpers;
 
 use anyhow::{Context, Result, bail};
-use helpers::{CARGO, SCCACHE_BIN, cargo_clean, copy_test_crate, sccache_command, stop_sccache};
+use helpers::{CARGO, cargo_clean, copy_test_crate, sccache_command, stop_sccache};
 
 use assert_cmd::prelude::*;
 use fs_err as fs;
@@ -45,9 +45,11 @@ fn test_rust_cargo_build_readonly() -> Result<()> {
 #[cfg(unix)]
 fn test_rust_cargo_build_after_starting_compile_tmpdir_deleted() -> Result<()> {
     let test_info = SccacheTest::new(None)?;
-    // A port of its own, so the first build below starts this server instead of
-    // reaching the one `SccacheTest` started (or one still shutting down).
-    let port = "4227";
+    // An address no server has used, so the first build below starts one; the
+    // server `SccacheTest` started may still be shutting down at its own address.
+    // Short, under /tmp: Unix socket paths are limited to about 100 bytes.
+    let sock_dir = tempfile::Builder::new().prefix("srv").tempdir_in("/tmp")?;
+    let sock = sock_dir.path().join("sock");
     let cache_dir = test_info.tempdir.path().join("cache");
     // Short, under /tmp: the starting client puts its startup socket in its
     // TMPDIR, and a nested path exceeds the Unix socket path limit on macOS.
@@ -58,24 +60,23 @@ fn test_rust_cargo_build_after_starting_compile_tmpdir_deleted() -> Result<()> {
             .arg("build")
             .envs(test_info.env.iter().cloned())
             .env("SCCACHE_DIR", &cache_dir)
-            .env("SCCACHE_SERVER_PORT", port)
+            .env("SCCACHE_SERVER_UDS", &sock)
             .env("TMPDIR", tmpdir)
             .current_dir(&test_info.crate_dir)
             .assert()
             .try_success()?;
         Ok(())
     };
-    // The first build finds no server and starts one. Errors are held until
-    // that server is stopped, so a failure here can't leave it running.
+    // Errors are held until the started server is stopped, so a failure here
+    // can't leave it running.
     let result = build(job_tmp.path()).and_then(|()| {
         fs::remove_dir_all(job_tmp.path())?;
         build(test_info.tempdir.path())
     });
-    Command::new(SCCACHE_BIN.as_os_str())
+    sccache_command()
         .arg("--stop-server")
-        .env("SCCACHE_SERVER_PORT", port)
+        .env("SCCACHE_SERVER_UDS", &sock)
         .status()?;
-    stop_sccache()?;
     result
 }
 
