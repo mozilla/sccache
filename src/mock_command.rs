@@ -52,7 +52,7 @@ use std::boxed::Box;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -153,6 +153,20 @@ pub trait CommandCreatorSync: Clone + Send + Sync + 'static {
     fn new(client: &Client) -> Self;
 
     fn new_command_sync<S: AsRef<OsStr>>(&mut self, program: S) -> Self::Cmd;
+
+    /// Create a command that sees exactly `env`, rather than `env` layered
+    /// over the server's own environment.
+    fn new_command_with_env<S, I, K, V>(&mut self, program: S, env: I) -> Self::Cmd
+    where
+        S: AsRef<OsStr>,
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<OsStr>,
+        V: AsRef<OsStr>,
+    {
+        let mut cmd = self.new_command_sync(program);
+        cmd.env_clear().envs(env);
+        cmd
+    }
 }
 
 pub struct Child {
@@ -178,17 +192,20 @@ impl CommandChild for Child {
     }
 
     async fn wait(self) -> io::Result<ExitStatus> {
-        let Child { mut inner, token } = self;
-        inner.wait().await.inspect(|_ret| {
-            drop(token);
-        })
+        let Child {
+            mut inner,
+            mut token,
+        } = self;
+        let ret = inner.wait().await;
+        token.record_exit(ret.as_ref().ok());
+        ret
     }
 
     async fn wait_with_output(self) -> io::Result<Output> {
-        let Child { inner, token } = self;
-        inner.wait_with_output().await.inspect(|_ret| {
-            drop(token);
-        })
+        let Child { inner, mut token } = self;
+        let ret = inner.wait_with_output().await;
+        token.record_exit(ret.as_ref().ok().map(|o| &o.status));
+        ret
     }
 }
 
@@ -297,10 +314,13 @@ impl RunCommand for AsyncCommand {
     }
     async fn spawn(&mut self) -> Result<Child> {
         let mut inner = self.inner.take().unwrap();
+        // The token rate-limits our children, independently of sharing the pool.
+        let mut token = self.jobserver.acquire().await?;
         // If the build that asked for this compile named its jobserver by
         // path, the child keeps it and opens it the way it would have without
         // sccache, so it stays within that build's (or a system-wide) limit
         // instead of getting our private pool.
+        let mut shared = false;
         if !(self.share_jobserver && names_fifo_jobserver(&inner)) {
             inner.env_remove("MAKEFLAGS");
             inner.env_remove("MFLAGS");
@@ -312,19 +332,19 @@ impl RunCommand for AsyncCommand {
             // probes and C/C++ compilers all ignore it -- so the default is
             // not to share, and the callers that spawn `rustc` ask for it.
             if self.share_jobserver {
-                self.jobserver.configure(&mut inner);
+                token.configure(&mut inner);
+                shared = true;
             }
         }
 
-        // The token is acquired either way: it rate-limits how many children
-        // *we* run, which is separate from whether the child can acquire
-        // tokens of its own.
-        let token = self.jobserver.acquire().await?;
         let mut inner = tokio::process::Command::from(inner);
         let child = inner
             .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("failed to spawn {:?}", inner))?;
+        if shared {
+            token.mark_shared();
+        }
 
         Ok(Child {
             inner: child,
@@ -475,7 +495,7 @@ pub enum ChildOrCall {
         dead_code,
         reason = "Read in the async_trait below, but rustc doesn't see it as used"
     )]
-    Call(Box<dyn Fn(&[OsString]) -> Result<MockChild> + Send>),
+    Call(Box<dyn Fn(&MockCommand) -> Result<MockChild> + Send>),
 }
 
 impl fmt::Debug for ChildOrCall {
@@ -489,10 +509,22 @@ impl fmt::Debug for ChildOrCall {
 
 /// A mocked command that simply returns its `child` from `spawn`.
 #[allow(dead_code)]
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct MockCommand {
     pub child: Option<ChildOrCall>,
     pub args: Vec<OsString>,
+    /// Whether the command was cut off from the inherited environment.
+    pub env_cleared: bool,
+    pub env: Vec<(OsString, OsString)>,
+    pub cwd: Option<PathBuf>,
+}
+
+impl MockCommand {
+    #[allow(dead_code)]
+    fn set_env(&mut self, key: &OsStr, val: &OsStr) {
+        self.env.retain(|(k, _)| k != key);
+        self.env.push((key.to_owned(), val.to_owned()));
+    }
 }
 
 #[async_trait]
@@ -507,26 +539,32 @@ impl RunCommand for MockCommand {
         self.args.extend(args.iter().map(|a| a.as_ref().to_owned()));
         self
     }
-    fn env<K, V>(&mut self, _key: K, _val: V) -> &mut MockCommand
+    fn env<K, V>(&mut self, key: K, val: V) -> &mut MockCommand
     where
         K: AsRef<OsStr>,
         V: AsRef<OsStr>,
     {
+        self.set_env(key.as_ref(), val.as_ref());
         self
     }
-    fn envs<I, K, V>(&mut self, _vars: I) -> &mut Self
+    fn envs<I, K, V>(&mut self, vars: I) -> &mut Self
     where
         I: IntoIterator<Item = (K, V)>,
         K: AsRef<OsStr>,
         V: AsRef<OsStr>,
     {
+        for (key, val) in vars {
+            self.set_env(key.as_ref(), val.as_ref());
+        }
         self
     }
     fn env_clear(&mut self) -> &mut MockCommand {
+        self.env_cleared = true;
+        self.env.clear();
         self
     }
-    fn current_dir<P: AsRef<Path>>(&mut self, _dir: P) -> &mut MockCommand {
-        //TODO: assert value of dir
+    fn current_dir<P: AsRef<Path>>(&mut self, dir: P) -> &mut MockCommand {
+        self.cwd = Some(dir.as_ref().to_owned());
         self
     }
     fn stdin(&mut self, _cfg: Stdio) -> &mut MockCommand {
@@ -541,7 +579,7 @@ impl RunCommand for MockCommand {
     async fn spawn(&mut self) -> Result<MockChild> {
         match self.child.take().unwrap() {
             ChildOrCall::Child(c) => c,
-            ChildOrCall::Call(f) => f(&self.args),
+            ChildOrCall::Call(f) => f(self),
         }
     }
 }
@@ -567,6 +605,16 @@ impl MockCommandCreator {
     where
         C: Fn(&[OsString]) -> Result<MockChild> + Send + 'static,
     {
+        self.next_command_inspects(move |cmd| call(&cmd.args));
+    }
+
+    /// Like `next_command_calls`, but `call` sees the whole command, including
+    /// its environment and working directory.
+    #[allow(dead_code)]
+    pub fn next_command_inspects<C>(&mut self, call: C)
+    where
+        C: Fn(&MockCommand) -> Result<MockChild> + Send + 'static,
+    {
         self.children.push(ChildOrCall::Call(Box::new(call)));
     }
 }
@@ -588,7 +636,7 @@ impl CommandCreator for MockCommandCreator {
         //TODO: assert value of program
         MockCommand {
             child: Some(self.children.remove(0)),
-            args: vec![],
+            ..Default::default()
         }
     }
 }
@@ -734,6 +782,29 @@ mod test {
         assert_eq!(exit_status(0), spawn_on_thread(creator, true));
     }
 
+    #[test]
+    fn test_new_command_with_env_mock() {
+        let client = Client::new_num(1);
+        let mut creator = Arc::new(Mutex::new(MockCommandCreator::new(&client)));
+        next_command(&creator, Ok(MockChild::new(exit_status(0), "", "")));
+        let env = vec![
+            (OsString::from("A"), OsString::from("1")),
+            (OsString::from("B"), OsString::from("2")),
+        ];
+        let mut cmd = creator.new_command_with_env("foo", env.iter().cloned());
+        assert!(cmd.env_cleared);
+        assert_eq!(cmd.env, env);
+
+        cmd.env("A", "3");
+        assert_eq!(
+            cmd.env,
+            vec![
+                (OsString::from("B"), OsString::from("2")),
+                (OsString::from("A"), OsString::from("3")),
+            ]
+        );
+    }
+
     /// The jobserver reaches a child through `CARGO_MAKEFLAGS`, so reading it
     /// back out of the child is what "did the child get the jobserver?" means.
     #[cfg(unix)]
@@ -853,5 +924,86 @@ mod test {
             ("CARGO_MAKEFLAGS", "--jobserver-auth=3,4"),
             ("MAKEFLAGS", "--jobserver-auth=fifo:/dev/x"),
         ]));
+    }
+
+    #[cfg(target_os = "linux")]
+    const LEAK_TOKEN_AND_SIGKILL: &str = r#"a=${CARGO_MAKEFLAGS##*--jobserver-auth=}; [ "$(head -c1 /proc/self/fd/${a%,*} | wc -c)" -eq 1 ] && kill -9 $$"#;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn killed_child_does_not_leak_jobserver_tokens() {
+        use std::os::unix::process::ExitStatusExt;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let client = Client::new_num(2);
+            let mut creator = <ProcessCommandCreator as CommandCreator>::new(&client);
+            let mut cmd = creator.new_command("/bin/sh");
+            cmd.args(&["-c", LEAK_TOKEN_AND_SIGKILL]);
+            cmd.share_jobserver();
+            let timeout = std::time::Duration::from_secs(10);
+            let child = async { cmd.spawn().await.unwrap().wait().await.unwrap() };
+            let status = tokio::time::timeout(timeout, child)
+                .await
+                .expect("the child never got a token");
+            assert_eq!(status.signal(), Some(9));
+            let both = async { (client.acquire().await, client.acquire().await) };
+            let (a, b) = tokio::time::timeout(timeout, both)
+                .await
+                .expect("the killed child's token was never replaced");
+            a.unwrap();
+            b.unwrap();
+        });
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn replaced_pool_keeps_the_child_limit() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let client = Client::new_num(3);
+            let mut creator = <ProcessCommandCreator as CommandCreator>::new(&client);
+            let mut hold = creator.new_command("/bin/sh");
+            hold.args(&["-c", "sleep 30"]);
+            let hold = hold.spawn().await.unwrap();
+            let mut victim = creator.new_command("/bin/sh");
+            victim.args(&["-c", LEAK_TOKEN_AND_SIGKILL]);
+            victim.share_jobserver();
+            let timeout = std::time::Duration::from_secs(10);
+            let victim = async { victim.spawn().await.unwrap().wait().await.unwrap() };
+            tokio::time::timeout(timeout, victim).await.unwrap();
+            let free = async { (client.acquire().await, client.acquire().await) };
+            let (a, b) = tokio::time::timeout(timeout, free).await.unwrap();
+            let _held = (a.unwrap(), b.unwrap());
+            let over =
+                tokio::time::timeout(std::time::Duration::from_millis(200), client.acquire());
+            assert!(
+                over.await.is_err(),
+                "a fresh pool ignored the running child"
+            );
+            drop(hold);
+            tokio::time::timeout(timeout, client.acquire())
+                .await
+                .unwrap()
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn failed_spawn_does_not_retire_jobserver_pool() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let client = Client::new_num(1);
+            let pool_replaced = client.watch_pool();
+            let mut creator = <ProcessCommandCreator as CommandCreator>::new(&client);
+            let tempdir = tempfile::tempdir().unwrap();
+            let mut cmd = creator.new_command(tempdir.path().join("no-such-binary"));
+            cmd.share_jobserver();
+            assert!(cmd.spawn().await.is_err());
+            assert!(
+                !pool_replaced(),
+                "a failed spawn should not retire the jobserver pool"
+            );
+            client.acquire().await.unwrap();
+        });
     }
 }

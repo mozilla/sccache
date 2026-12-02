@@ -21,6 +21,7 @@ use crate::compiler::{
 };
 #[cfg(feature = "dist-client")]
 use crate::compiler::{DistPackagers, NoopOutputsRewriter};
+use crate::config::compile_basedirs;
 #[cfg(feature = "dist-client")]
 use crate::dist::pkg;
 #[cfg(feature = "dist-client")]
@@ -455,11 +456,10 @@ where
     // The response file lives until rustc has run, see `arguments_for_spawn`.
     let (dep_info_arguments, _response_file) =
         arguments_for_spawn(executable, &dep_info_arguments, COMMAND_LINE_LIMIT)?;
-    let mut cmd = creator.clone().new_command_sync(executable);
-    cmd.args(&dep_info_arguments)
-        .env_clear()
-        .envs(env_vars.to_vec())
-        .current_dir(cwd);
+    let mut cmd = creator
+        .clone()
+        .new_command_with_env(executable, env_vars.iter().cloned());
+    cmd.args(&dep_info_arguments).current_dir(cwd);
     trace!("[{}]: get dep-info: {:?}", crate_name, cmd);
     // Output of command is in file under dep_file, so we ignore stdout&stderr
     let _dep_info = run_input_output(cmd, None).await?;
@@ -803,11 +803,10 @@ where
     // The response file lives until rustc has run, see `arguments_for_spawn`.
     let (arguments, _response_file) =
         arguments_for_spawn(executable, &arguments, COMMAND_LINE_LIMIT)?;
-    let mut cmd = creator.clone().new_command_sync(executable);
-    cmd.args(&arguments)
-        .env_clear()
-        .envs(env_vars.to_vec())
-        .current_dir(cwd);
+    let mut cmd = creator
+        .clone()
+        .new_command_with_env(executable, env_vars.iter().cloned());
+    cmd.args(&arguments).current_dir(cwd);
     trace!("get_compiler_outputs: {:?}", cmd);
     let outputs = run_input_output(cmd, None).await?;
 
@@ -845,13 +844,11 @@ impl Rust {
             .to_string();
 
         // it's fine to use the `executable` directly no matter if proxied or not
-        let mut cmd = creator.new_command_sync(&executable);
+        let mut cmd = creator.new_command_with_env(&executable, env_vars.iter().cloned());
         cmd.stdout(process::Stdio::piped())
             .stderr(process::Stdio::null())
             .arg("--print=sysroot")
-            .arg("--print=target-libdir")
-            .env_clear()
-            .envs(env_vars.to_vec());
+            .arg("--print=target-libdir");
         let hashed_archive = dist_archive.clone();
         let sysroot_and_libs = async move {
             let output = run_input_output(cmd, None).await?;
@@ -1004,12 +1001,8 @@ where
         cwd: PathBuf,
         env: &[(OsString, OsString)],
     ) -> Pin<Box<dyn Future<Output = Result<(PathBuf, FileTime)>> + Send>> {
-        let mut child = creator.new_command_sync(&self.proxy_executable);
-        child
-            .current_dir(&cwd)
-            .env_clear()
-            .envs(env.to_vec())
-            .args(&["which", "rustc"]);
+        let mut child = creator.new_command_with_env(&self.proxy_executable, env.iter().cloned());
+        child.current_dir(&cwd).args(&["which", "rustc"]);
 
         Box::pin(async move {
             let output = run_input_output(child, None)
@@ -1087,8 +1080,8 @@ impl RustupProxy {
         // `rustc +stable` returns retcode 1 (!=0) if it is installed via i.e. rpm packages
 
         // verify rustc is proxy
-        let mut child = creator.new_command_sync(compiler_executable);
-        child.env_clear().envs(env.to_vec()).args(&["+stable"]);
+        let mut child = creator.new_command_with_env(compiler_executable, env.iter().cloned());
+        child.args(&["+stable"]);
         let state = run_input_output(child, None).await.map(move |output| {
             if output.status.success() {
                 trace!("proxy: Found a compiler proxy managed by rustup");
@@ -1150,8 +1143,9 @@ impl RustupProxy {
             Ok(ProxyPath::None) => Ok(Ok(None)),
             Ok(ProxyPath::Candidate(proxy_executable)) => {
                 // verify the candidate is a rustup
-                let mut child = creator.new_command_sync(&proxy_executable);
-                child.env_clear().envs(env.to_vec()).args(&["--version"]);
+                let mut child =
+                    creator.new_command_with_env(&proxy_executable, env.iter().cloned());
+                child.args(&["--version"]);
                 let rustup_candidate_check = run_input_output(child, None).await?;
 
                 let stdout = String::from_utf8(rustup_candidate_check.stdout)
@@ -1994,7 +1988,7 @@ where
         _cache_control: CacheControl,
     ) -> Result<HashResult<T>> {
         trace!("[{}]: generate_hash_key", self.parsed_args.crate_name);
-        let basedirs = storage.basedirs();
+        let basedirs = compile_basedirs(&env_vars, storage.basedirs());
         // Keep the incremental directory out of the key, and out of the dep-info and
         // file-names runs so they don't touch it.
         let incremental = self.parsed_args.arguments.iter().any(is_incremental_arg);
@@ -2196,7 +2190,7 @@ where
                 .chain(sortables)
                 .flat_map(|(arg, val)| iter::once(arg).chain(val.as_ref()))
                 .fold(OsString::new(), |mut a, b| {
-                    a.push(strip_basedirs_os(b, basedirs));
+                    a.push(strip_basedirs_os(b, &basedirs));
                     a
                 })
         };
@@ -2223,7 +2217,7 @@ where
         //    A crate that bakes a listed env-dep such as `env!("CARGO_MANIFEST_DIR")` into its
         //    outputs must not hit across checkouts. Stripped values start with a NUL, unlike these.
         env_deps.sort();
-        let verbatim = basedirs_verbatim_env_deps(&env_vars, basedirs);
+        let verbatim = basedirs_verbatim_env_deps(&env_vars, &basedirs);
         for (var, val) in env_deps.iter() {
             var.hash(&mut HashToDigest { digest: &mut m });
             let Some(val) = val else {
@@ -2236,7 +2230,7 @@ where
             if verbatim(var) {
                 val.hash(&mut HashToDigest { digest: &mut m });
             } else {
-                strip_basedirs_os(val, basedirs).hash(&mut HashToDigest { digest: &mut m });
+                strip_basedirs_os(val, &basedirs).hash(&mut HashToDigest { digest: &mut m });
             }
         }
         let mut env_vars: Vec<_> = env_vars
@@ -2271,10 +2265,10 @@ where
 
             var.hash(&mut HashToDigest { digest: &mut m });
             m.update(b"=");
-            strip_basedirs_os(val, basedirs).hash(&mut HashToDigest { digest: &mut m });
+            strip_basedirs_os(val, &basedirs).hash(&mut HashToDigest { digest: &mut m });
         }
         // 9. The cwd of the compile. This will wind up in the rlib.
-        Path::new(&strip_basedirs_os(cwd.as_os_str(), basedirs))
+        Path::new(&strip_basedirs_os(cwd.as_os_str(), &basedirs))
             .hash(&mut HashToDigest { digest: &mut m });
         // 10. The version of the compiler.
         self.version.hash(&mut HashToDigest { digest: &mut m });
@@ -3781,7 +3775,7 @@ LLVM version: 15.0.2
     /// `-l` reaches rustc as it was given. In particular a library without a kind must not
     /// become `dylib`: rustc picks the kind per target (e.g. static with `crt-static`).
     #[test_case("bar" ; "without kind")]
-    #[test_case("static=bar" ; "static")]
+    #[test_case("static=bar" ; "static kind")]
     #[test_case("static:-bundle=bar" ; "static with modifiers")]
     #[test_case("dylib=bar" ; "dylib")]
     fn test_parse_arguments_link_library_is_passed_unchanged(lib: &str) {
@@ -5015,6 +5009,56 @@ foo.rs:
         // A basedir nothing lives under leaves the key as it was.
         let elsewhere = basedir(&std::env::temp_dir().join("sccache-elsewhere"));
         assert_eq!(key(&a, "x", vec![]), key(&a, "x", vec![elsewhere]));
+    }
+
+    /// `SCCACHE_BASEDIRS` in the compile environment replaces the configured basedirs.
+    #[test]
+    fn test_hash_basedirs_from_compile_env() {
+        fn key(f: &TestFixture, env_basedirs: Option<&OsStr>, configured: Vec<Vec<u8>>) -> String {
+            let root = f.tempdir.path();
+            let mut env_vars: Vec<(OsString, OsString)> =
+                vec![("CARGO_MANIFEST_DIR".into(), root.into())];
+            env_vars.extend(env_basedirs.map(|v| ("SCCACHE_BASEDIRS".into(), v.into())));
+            hash_key_with(
+                f,
+                &[
+                    "--emit",
+                    "link",
+                    "foo.rs",
+                    "--out-dir",
+                    "out",
+                    "--crate-name",
+                    "foo",
+                    "--crate-type",
+                    "lib",
+                ],
+                &env_vars,
+                &[],
+                nothing,
+                MockStorage::new(None, false).with_basedirs(configured),
+            )
+        }
+
+        let a = TestFixture::new();
+        let b = TestFixture::new();
+        let a_root = a.tempdir.path().as_os_str();
+        let b_root = b.tempdir.path().as_os_str();
+        let both = vec![basedir(a.tempdir.path()), basedir(b.tempdir.path())];
+        // Each checkout names only its own root and still shares the key.
+        assert_eq!(key(&a, Some(a_root), vec![]), key(&b, Some(b_root), vec![]));
+        assert_eq!(key(&a, Some(a_root), vec![]), key(&a, None, both.clone()));
+        // An empty value turns the configured basedirs off.
+        assert_ne!(
+            key(&a, Some(OsStr::new("")), both.clone()),
+            key(&b, Some(OsStr::new("")), both.clone())
+        );
+        assert_eq!(
+            key(&a, Some(OsStr::new("")), both.clone()),
+            key(&a, None, vec![])
+        );
+        // A relative path is ignored in favor of the configured basedirs.
+        let relative = Some(OsStr::new("relative"));
+        assert_eq!(key(&a, relative, both.clone()), key(&b, relative, both));
     }
 
     #[test]

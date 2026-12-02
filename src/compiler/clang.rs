@@ -222,6 +222,7 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-dsym-dir", OsString, CanBeSeparated, TooHard),
     take_arg!("-dumpdir", OsString, CanBeSeparated, TooHard),
     flag!("-emit-pch", PassThroughFlag),
+    take_arg!("-fauto-profile", PathBuf, Concatenated(b'='), ExtraHashFile),
     flag!("-fbuiltin-module-map", TooHardFlag),
     take_arg!("-fcodegen-data-generate", OsString, Concatenated(b'='), TooHard),
     flag!("-fcolor-diagnostics", DiagnosticsColorFlag),
@@ -244,11 +245,13 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-fmodules-user-build-path", OsString, Separated, TooHard),
     take_arg!("-fms-secure-hotpatch-functions-file", PathBuf, Concatenated(b'='), ExtraHashFile),
     flag!("-fno-color-diagnostics", NoDiagnosticsColorFlag),
+    flag!("-fno-cxx-modules", PassThroughFlag),
     flag!("-fno-integrated-as", NoIntegratedAs),
     flag!("-fno-pch-timestamp", PassThroughFlag),
     flag!("-fno-profile-instr-generate", TooHardFlag),
     flag!("-fno-profile-instr-use", TooHardFlag),
     take_arg!("-fobjc-dispatch-method", OsString, Concatenated(b'='), PassThrough),
+    flag!("-fopenmp", PassThroughFlag),
     take_arg!("-foptimization-record-file", OsString, Concatenated(b'='), TooHard),
     take_arg!("-foptimization-record-passes", OsString, Concatenated(b'='), PassThrough),
     take_arg!("-fpass-plugin", PathBuf, Concatenated(b'='), ExtraHashFile),
@@ -258,7 +261,9 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     flag!("-fprofile-instr-generate", ProfileGenerate),
     // Note: the PathBuf argument is optional
     take_arg!("-fprofile-instr-use", PathBuf, Concatenated(b'='), ClangProfileUse),
+    take_arg!("-fprofile-list", PathBuf, Concatenated(b'='), ExtraHashFile),
     take_arg!("-fprofile-remapping-file", PathBuf, Concatenated(b'='), ExtraHashFile),
+    take_arg!("-fprofile-sample-use", PathBuf, Concatenated(b'='), ExtraHashFile),
     // Note: this overrides the -fprofile-use option in gcc.rs.
     take_arg!("-fprofile-use", PathBuf, Concatenated(b'='), ClangProfileUse),
     take_arg!("-frandomize-layout-seed-file", PathBuf, Concatenated(b'='), ExtraHashFile),
@@ -1017,6 +1022,18 @@ mod test {
     }
 
     #[test]
+    fn test_parse_xclang_fopenmp() {
+        // Apple clang's driver rejects -fopenmp, so CMake's FindOpenMP passes it to the
+        // frontend as `-Xclang -fopenmp`. It changes the generated code, so it must stay in
+        // the hashed common args.
+        let a = parses!("-c", "foo.c", "-o", "foo.o", "-Xclang", "-fopenmp");
+        assert_eq!(ovec!["-Xclang", "-fopenmp"], a.common_args);
+
+        let b = parses!("-c", "foo.c", "-o", "foo.o", "-fopenmp");
+        assert_eq!(ovec!["-fopenmp"], b.common_args);
+    }
+
+    #[test]
     fn test_parse_xclang_plugin_arg_blink_gc_plugin() {
         let a = parses!(
             "-c",
@@ -1095,6 +1112,12 @@ mod test {
             "-no-opaque-pointers"
         );
         assert_eq!(ovec!["-Xclang", "-no-opaque-pointers"], a.preprocessor_args);
+    }
+
+    #[test]
+    fn test_parse_xclang_fno_cxx_modules() {
+        let a = parses!("-c", "foo.c", "-o", "foo.o", "-Xclang", "-fno-cxx-modules");
+        assert_eq!(ovec!["-Xclang", "-fno-cxx-modules"], a.common_args);
     }
 
     #[test]
@@ -1267,6 +1290,16 @@ mod test {
     }
 
     #[test]
+    fn test_parse_arguments_sample_profile_with_no_argument() {
+        for flag in ["-fauto-profile", "-fprofile-sample-use"] {
+            let a = parses!("-c", "foo.c", "-o", "foo.o", flag);
+
+            assert_eq!(ovec![flag], a.common_args);
+            assert!(a.extra_hash_files.is_empty());
+        }
+    }
+
+    #[test]
     fn test_parse_arguments_pgo_cancellation() {
         assert_eq!(
             CompilerArguments::CannotCache("-fno-profile-use", None),
@@ -1425,7 +1458,10 @@ mod test {
             "-fmodule-map-file=module.modulemap",
             "-fms-secure-hotpatch-functions-file=hotpatch.txt",
             "-fpass-plugin=plugin.so",
+            "-fauto-profile=auto.prof",
+            "-fprofile-list=funcs.txt",
             "-fprofile-remapping-file=remap.txt",
+            "-fprofile-sample-use=sample.prof",
             "-frandomize-layout-seed-file=seed.txt",
             "-fsanitize-system-ignorelist=list.txt",
             "-fxray-always-instrument=always.txt",
@@ -1440,7 +1476,10 @@ mod test {
                 "-fmodule-map-file=module.modulemap",
                 "-fms-secure-hotpatch-functions-file=hotpatch.txt",
                 "-fpass-plugin=plugin.so",
+                "-fauto-profile=auto.prof",
+                "-fprofile-list=funcs.txt",
                 "-fprofile-remapping-file=remap.txt",
+                "-fprofile-sample-use=sample.prof",
                 "-frandomize-layout-seed-file=seed.txt",
                 "-fsanitize-system-ignorelist=list.txt",
                 "-fxray-always-instrument=always.txt",
@@ -1457,7 +1496,10 @@ mod test {
                 cwd.join("module.modulemap"),
                 cwd.join("hotpatch.txt"),
                 cwd.join("plugin.so"),
+                cwd.join("auto.prof"),
+                cwd.join("funcs.txt"),
                 cwd.join("remap.txt"),
+                cwd.join("sample.prof"),
                 cwd.join("seed.txt"),
                 cwd.join("list.txt"),
                 cwd.join("always.txt"),

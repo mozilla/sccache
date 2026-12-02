@@ -47,7 +47,7 @@ use super::c::hash_arguments;
 
 /// The current format is 1 header byte for the version + bincode encoding
 /// of the [`PreprocessorCacheEntry`] struct.
-const FORMAT_VERSION: u8 = 2;
+const FORMAT_VERSION: u8 = 3;
 const MAX_PREPROCESSOR_CACHE_ENTRIES: usize = 100;
 const MAX_PREPROCESSOR_CACHE_FILE_INFO_ENTRIES: usize = 10000;
 
@@ -242,10 +242,9 @@ impl PreprocessorCacheEntry {
     /// Returns the digest of the first result whose expected included files
     /// are already on disk and have not changed.
     pub fn lookup_result_digest(
-        &mut self,
+        &self,
         config: PreprocessorCacheModeConfig,
         tree_root: Option<&Path>,
-        updated: &mut bool,
     ) -> Option<String> {
         let comparable_root = match tree_root.map(comparable_dir).transpose() {
             Ok(root) => root,
@@ -255,14 +254,12 @@ impl PreprocessorCacheEntry {
             }
         };
         // Check newest result first since it's more likely to match.
-        for (digest, result) in self.results.iter_mut().rev() {
+        for (digest, result) in self.results.iter().rev() {
             if !result.valid_for.admits(comparable_root.as_deref()) {
                 debug!("{digest} was recorded for another tree than this compilation's");
                 continue;
             }
-            let result_matches =
-                Self::result_matches(digest, &mut result.includes, config, tree_root, updated);
-            if result_matches {
+            if Self::result_matches(&result.includes, config, tree_root) {
                 return Some(digest.clone());
             }
         }
@@ -271,11 +268,9 @@ impl PreprocessorCacheEntry {
 
     /// A result matches if all of its include files exist on disk and have not changed.
     fn result_matches(
-        digest: &str,
-        includes: &mut [IncludeEntry],
+        includes: &[IncludeEntry],
         config: PreprocessorCacheModeConfig,
         tree_root: Option<&Path>,
-        updated: &mut bool,
     ) -> bool {
         for include in includes {
             let Some(path_buf) = include.path_in(tree_root) else {
@@ -345,9 +340,6 @@ impl PreprocessorCacheEntry {
                     return false;
                 }
             } else {
-                if !finder.found_time_macros() && include.digest != new_digest {
-                    return false;
-                }
                 if finder.found_time() {
                     // We don't know for sure that the program actually uses the __TIME__ macro,
                     // but we have to assume it anyway and hash the time stamp. However, that's
@@ -357,61 +349,11 @@ impl PreprocessorCacheEntry {
                     debug!("Found __TIME__ in {}", path.display());
                     return false;
                 }
-
-                // __DATE__ or __TIMESTAMP__ found. We now make sure that the digest changes
-                // if the (potential) expansion of those macros changes by computing a new
-                // digest comprising the file digest and time information that represents the
-                // macro expansions.
-                let mut new_digest = Digest::new();
-                new_digest.update(digest.as_bytes());
-
-                if finder.found_date() {
-                    debug!("found __DATE__ in {}", path.display());
-                    new_digest.delimiter(b"date");
-                    let date = chrono::Local::now().date_naive();
-                    new_digest.update(&date.year().to_le_bytes());
-                    new_digest.update(&date.month().to_le_bytes());
-                    new_digest.update(&date.day().to_le_bytes());
-
-                    // If the compiler has support for it, the expansion of __DATE__ will change
-                    // according to the value of SOURCE_DATE_EPOCH. Note: We have to hash both
-                    // SOURCE_DATE_EPOCH and the current date since we can't be sure that the
-                    // compiler honors SOURCE_DATE_EPOCH.
-                    if let Ok(source_date_epoch) = std::env::var("SOURCE_DATE_EPOCH") {
-                        new_digest.update(source_date_epoch.as_bytes());
-                    }
-                }
-
-                if finder.found_timestamp() {
-                    debug!("found __TIMESTAMP__ in {}", path.display());
-                    let meta = match std::fs::symlink_metadata(path) {
-                        Ok(meta) => meta,
-                        Err(e) => {
-                            debug!(
-                                "{} is in a preprocessor cache entry but can't be read ({})",
-                                path.display(),
-                                e
-                            );
-                            return false;
-                        }
-                    };
-                    let mtime = match meta.modified() {
-                        Ok(mtime) => mtime,
-                        Err(_) => {
-                            debug!(
-                                "Couldn't get mtime of {} which contains __TIMESTAMP__",
-                                path.display()
-                            );
-                            return false;
-                        }
-                    };
-                    let mtime: chrono::DateTime<chrono::Local> = chrono::DateTime::from(mtime);
-                    new_digest.delimiter(b"timestamp");
-                    new_digest.update(&mtime.naive_local().and_utc().timestamp().to_le_bytes());
-                    include.digest = new_digest.finish();
-                    // Signal that the preprocessor cache entry has been updated and needs to be
-                    // written to disk.
-                    *updated = true;
+                let mtime = timestamp_mtime(&finder, path);
+                if time_macro_adjusted_digest(new_digest, &finder, path, mtime).as_ref()
+                    != Some(&include.digest)
+                {
+                    return false;
                 }
             }
         }
@@ -438,6 +380,61 @@ static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
     .collect()
 });
 
+/// The digest to store and compare for the file at `path`: `content_digest`, with
+/// the current date hashed in if the file uses `__DATE__` and its mtime if it uses
+/// `__TIMESTAMP__`. `mtime` is the file's, as the caller read it; `None` if the
+/// file uses `__TIMESTAMP__` and there is none.
+pub fn time_macro_adjusted_digest(
+    content_digest: String,
+    finder: &TimeMacroFinder,
+    path: &Path,
+    mtime: Option<Timestamp>,
+) -> Option<String> {
+    if !finder.found_date() && !finder.found_timestamp() {
+        return Some(content_digest);
+    }
+    let mut m = Digest::new();
+    m.update(content_digest.as_bytes());
+    if finder.found_date() {
+        debug!("found __DATE__ in {}", path.display());
+        m.delimiter(b"date");
+        let date = chrono::Local::now().date_naive();
+        m.update(&date.year().to_le_bytes());
+        m.update(&date.month().to_le_bytes());
+        m.update(&date.day().to_le_bytes());
+        // Hash both SOURCE_DATE_EPOCH and the date: the compiler may not honor the former.
+        if let Ok(source_date_epoch) = std::env::var("SOURCE_DATE_EPOCH") {
+            m.update(source_date_epoch.as_bytes());
+        }
+    }
+    if finder.found_timestamp() {
+        debug!("found __TIMESTAMP__ in {}", path.display());
+        m.delimiter(b"timestamp");
+        let Some(mtime) =
+            mtime.and_then(|mtime| chrono::DateTime::from_timestamp(mtime.seconds(), 0))
+        else {
+            debug!(
+                "Couldn't get mtime of {} which contains __TIMESTAMP__",
+                path.display()
+            );
+            return None;
+        };
+        let mtime = mtime.with_timezone(&chrono::Local);
+        m.update(&mtime.naive_local().and_utc().timestamp().to_le_bytes());
+    }
+    Some(m.finish())
+}
+
+/// The mtime of the file at `path` if it uses `__TIMESTAMP__`, following symlinks
+/// as the compiler does.
+fn timestamp_mtime(finder: &TimeMacroFinder, path: &Path) -> Option<Timestamp> {
+    if !finder.found_timestamp() {
+        return None;
+    }
+    let mtime = std::fs::metadata(path).and_then(|meta| meta.modified());
+    mtime.ok().map(Into::into)
+}
+
 /// Compute the hash key of compiler preprocessing `input` with `args`.
 #[allow(clippy::too_many_arguments)]
 pub fn preprocessor_cache_entry_hash_key(
@@ -451,9 +448,10 @@ pub fn preprocessor_cache_entry_hash_key(
     plusplus: bool,
     multiarch: bool,
     config: PreprocessorCacheModeConfig,
-    basedirs: &[Vec<u8>],
+    tree_root: Option<&Path>,
 ) -> anyhow::Result<Option<String>> {
     // If you change any of the inputs to the hash, you should change `FORMAT_VERSION`.
+    let tree_basedir = tree_root.map(comparable_dir).transpose()?;
     let mut m = Digest::new();
     m.update(compiler_digest.as_bytes());
     // clang and clang++ have different behavior despite being byte-for-byte identical binaries, so
@@ -466,7 +464,8 @@ pub fn preprocessor_cache_entry_hash_key(
     if multiarch {
         m.update(b"multiarch-per-pass");
     }
-    hash_arguments(&mut m, arguments, basedirs);
+    // Stripping other basedirs would conflate distinct headers with the same suffix.
+    hash_arguments(&mut m, arguments, tree_basedir.as_slice());
     for hash in extra_hashes {
         m.update(hash.as_bytes());
     }
@@ -495,8 +494,7 @@ pub fn preprocessor_cache_entry_hash_key(
     let mut buf = vec![];
     encode_path(&mut buf, input_file)?;
 
-    // Strip basedirs from the input file path if configured
-    let buf_to_hash = strip_basedirs(&buf, basedirs);
+    let buf_to_hash = strip_basedirs(&buf, tree_basedir.as_slice());
     m.update(&buf_to_hash);
     let (digest, finder) = file_digest(input_file, None)
         .with_context(|| format!("while hashing the input file '{}'", input_file.display()))?;
@@ -505,6 +503,15 @@ pub fn preprocessor_cache_entry_hash_key(
         debug!("Found __TIME__ in {}", input_file.display());
         return Ok(None);
     }
+    let digest = if config.ignore_time_macros {
+        digest
+    } else {
+        let mtime = timestamp_mtime(&finder, input_file);
+        match time_macro_adjusted_digest(digest, &finder, input_file, mtime) {
+            Some(digest) => digest,
+            None => return Ok(None),
+        }
+    };
     m.update(digest.as_bytes());
     Ok(Some(m.finish()))
 }
@@ -657,7 +664,7 @@ pub struct IncludeEntry {
     /// of the compilation
     #[serde(deserialize_with = "deserialize_os_string")]
     path: OsString,
-    /// The hash of its contents
+    /// The hash of its contents, and of what `__DATE__` and `__TIMESTAMP__` expand to if it uses them
     digest: String,
     /// Its file size, in bytes
     file_size: u64,
@@ -1028,12 +1035,8 @@ mod test {
     }
 
     fn hits(entry: &PreprocessorCacheEntry, tree_root: Option<&Path>) -> bool {
-        let mut updated = false;
-        let digest = entry.clone().lookup_result_digest(
-            PreprocessorCacheModeConfig::activated(),
-            tree_root,
-            &mut updated,
-        );
+        let digest =
+            entry.lookup_result_digest(PreprocessorCacheModeConfig::activated(), tree_root);
         digest.as_deref() == Some("object_key")
     }
 
@@ -1213,7 +1216,7 @@ mod test {
         fs::write(&first_path, first_contents).unwrap();
         fs::write(&second_path, second_contents).unwrap();
 
-        let mut includes = vec![
+        let includes = vec![
             IncludeEntry {
                 path: first_path.into_os_string(),
                 digest: Digest::reader_sync(first_contents.as_slice()).unwrap(),
@@ -1236,161 +1239,161 @@ mod test {
             ignore_time_macros: true,
             ..PreprocessorCacheModeConfig::activated()
         };
-        let mut updated = false;
 
         assert!(!PreprocessorCacheEntry::result_matches(
-            "result-digest",
-            &mut includes,
-            config,
-            None,
-            &mut updated
+            &includes, config, None
         ));
+    }
+
+    fn remembered(path: &Path, contents: &[u8]) -> IncludeEntry {
+        let (content_digest, finder) = Digest::reader_sync_time_macros(contents).unwrap();
+        IncludeEntry {
+            path: path.to_owned().into_os_string(),
+            digest: time_macro_adjusted_digest(
+                content_digest,
+                &finder,
+                path,
+                timestamp_mtime(&finder, path),
+            )
+            .unwrap(),
+            file_size: contents.len() as u64,
+            mtime: None,
+            ctime: None,
+        }
+    }
+
+    #[test]
+    fn test_preprocessor_cache_result_detects_an_edit_to_a_date_header() {
+        use std::fs;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("date.h");
+        let before = b"#define VAL 1\nstatic const char *bd = __DATE__;\n";
+        let after = b"#define VAL 2\nstatic const char *bd = __DATE__;\n";
+        assert_eq!(before.len(), after.len());
+
+        fs::write(&path, before).unwrap();
+        let includes = vec![remembered(&path, before)];
+        let config = PreprocessorCacheModeConfig::activated();
+        assert!(
+            PreprocessorCacheEntry::result_matches(&includes, config, None),
+            "an unchanged header must still match"
+        );
+
+        fs::write(&path, after).unwrap();
+        assert!(
+            !PreprocessorCacheEntry::result_matches(&includes, config, None),
+            "a same-size edit to a header containing __DATE__ must not match"
+        );
+    }
+
+    #[test]
+    fn test_preprocessor_cache_result_detects_a_new_mtime_on_a_timestamp_header() {
+        use std::fs;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("stamp.h");
+        let contents = b"static const char *bt = __TIMESTAMP__;\n";
+        fs::write(&path, contents).unwrap();
+        let config = PreprocessorCacheModeConfig::activated();
+
+        let includes = vec![remembered(&path, contents)];
+        assert!(
+            PreprocessorCacheEntry::result_matches(&includes, config, None),
+            "a header whose mtime has not moved must still match"
+        );
+
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
+            .unwrap();
+        assert!(
+            !PreprocessorCacheEntry::result_matches(&includes, config, None),
+            "a header containing __TIMESTAMP__ must not match across an mtime change"
+        );
+    }
+
+    #[test]
+    fn test_preprocessor_cache_entry_hash_key_follows_the_input_files_timestamp() {
+        use std::fs;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("input.c");
+        fs::write(&path, b"const char *s(void) { return __TIMESTAMP__; }\n").unwrap();
+        let config = PreprocessorCacheModeConfig::activated();
+        let key = |path: &Path| {
+            preprocessor_cache_entry_hash_key(
+                "compiler-digest",
+                Language::C,
+                &[],
+                &[],
+                None,
+                &[],
+                path,
+                false,
+                false,
+                config,
+                None,
+            )
+            .unwrap()
+            .unwrap()
+        };
+
+        let before = key(&path);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
+            .unwrap();
+        assert_ne!(
+            before,
+            key(&path),
+            "the key must follow the input file's mtime when it contains __TIMESTAMP__"
+        );
     }
 
     #[test]
     fn test_preprocessor_cache_entry_hash_key_basedirs() {
-        #[cfg(target_os = "windows")]
-        use crate::util::normalize_win_path;
         use std::fs;
         use tempfile::TempDir;
 
-        // Create two different base directories
         let dir1 = TempDir::new().unwrap();
         let dir2 = TempDir::new().unwrap();
-        let dirs = [&dir1, &dir2]
-            .iter()
-            .map(|dir| {
-                let bytes = dir.path().to_string_lossy().into_owned().into_bytes();
-                #[cfg(target_os = "windows")]
-                return normalize_win_path(&bytes);
-                #[cfg(not(target_os = "windows"))]
-                bytes
-            })
-            .collect::<Vec<_>>();
+        let root1 = dir1.path();
+        let root2 = dir2.path();
+        let file1 = root1.join("test.c");
+        let file2 = root2.join("test.c");
+        for file in [&file1, &file2] {
+            fs::write(file, b"int main() { return 0; }").unwrap();
+        }
+        let key = |file: &Path, root: Option<&Path>, include_root: &Path| {
+            preprocessor_cache_entry_hash_key(
+                "test_digest",
+                Language::C,
+                &["-include".into(), include_root.join("inc/config.h").into()],
+                &[],
+                None,
+                &[],
+                file,
+                false,
+                false,
+                PreprocessorCacheModeConfig::activated(),
+                root,
+            )
+            .unwrap()
+            .unwrap()
+        };
 
-        // Create identical files with the same relative path in each directory
-        let file1_path = dir1.path().join("test.c");
-        let file2_path = dir2.path().join("test.c");
-
-        let content = b"int main() { return 0; }";
-        fs::write(&file1_path, content).unwrap();
-        fs::write(&file2_path, content).unwrap();
-
-        let config = PreprocessorCacheModeConfig::activated();
-
-        // Test 1: With basedirs, hashes should be the same
-        let hash1_with_basedirs = preprocessor_cache_entry_hash_key(
-            "test_digest",
-            Language::C,
-            &[],
-            &[],
-            None,
-            &[],
-            &file1_path,
-            false,
-            false,
-            config,
-            &dirs,
-        )
-        .unwrap()
-        .unwrap();
-
-        let hash2_with_basedirs = preprocessor_cache_entry_hash_key(
-            "test_digest",
-            Language::C,
-            &[],
-            &[],
-            None,
-            &[],
-            &file2_path,
-            false,
-            false,
-            config,
-            &dirs,
-        )
-        .unwrap()
-        .unwrap();
-
-        assert_eq!(
-            hash1_with_basedirs, hash2_with_basedirs,
-            "Hashes should be equal when using basedirs with identical files in different directories"
-        );
-
-        // Test 2: With basedir1 for first, and basedir2 for second, hashes should be the same
-        let hash1_with_basedirs = preprocessor_cache_entry_hash_key(
-            "test_digest",
-            Language::C,
-            &[],
-            &[],
-            None,
-            &[],
-            &file1_path,
-            false,
-            false,
-            config,
-            &dirs[..1],
-        )
-        .unwrap()
-        .unwrap();
-
-        let hash2_with_basedirs = preprocessor_cache_entry_hash_key(
-            "test_digest",
-            Language::C,
-            &[],
-            &[],
-            None,
-            &[],
-            &file2_path,
-            false,
-            false,
-            config,
-            &dirs[1..],
-        )
-        .unwrap()
-        .unwrap();
-
-        assert_eq!(
-            hash1_with_basedirs, hash2_with_basedirs,
-            "Hashes should be equal when using basedirs with identical files in different directories"
-        );
-
-        // Test 3: Without basedirs, hashes should be different
-        let hash1_no_basedirs = preprocessor_cache_entry_hash_key(
-            "test_digest",
-            Language::C,
-            &[],
-            &[],
-            None,
-            &[],
-            &file1_path,
-            false,
-            false,
-            config,
-            &[],
-        )
-        .unwrap()
-        .unwrap();
-
-        let hash2_no_basedirs = preprocessor_cache_entry_hash_key(
-            "test_digest",
-            Language::C,
-            &[],
-            &[],
-            None,
-            &[],
-            &file2_path,
-            false,
-            false,
-            config,
-            &[],
-        )
-        .unwrap()
-        .unwrap();
-
-        assert_ne!(
-            hash1_no_basedirs, hash2_no_basedirs,
-            "Hashes should be different without basedirs for files in different directories"
-        );
+        let shared = key(&file1, Some(root1), root1);
+        assert_eq!(shared, key(&file2, Some(root2), root2));
+        assert_ne!(shared, key(&file1, Some(root1), root2));
+        assert_ne!(key(&file1, None, root1), key(&file2, None, root1));
     }
 
     #[test]
@@ -1400,9 +1403,6 @@ mod test {
         let dir = TempDir::new().unwrap();
         let file = dir.path().join("test.c");
         std::fs::write(&file, b"int main() { return 0; }").unwrap();
-        let basedir = dir.path().to_string_lossy().into_owned().into_bytes();
-        #[cfg(target_os = "windows")]
-        let basedir = crate::util::normalize_win_path(&basedir);
         let key = |arguments: &[&str], multiarch: bool| {
             let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
             preprocessor_cache_entry_hash_key(
@@ -1416,7 +1416,7 @@ mod test {
                 false,
                 multiarch,
                 PreprocessorCacheModeConfig::activated(),
-                std::slice::from_ref(&basedir),
+                Some(dir.path()),
             )
             .unwrap()
             .unwrap()

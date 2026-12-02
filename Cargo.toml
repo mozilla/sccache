@@ -3,7 +3,7 @@
 edition = "2024"
 name = "sccache"
 rust-version = "1.91.0"
-version = "0.20.0"
+version = "0.20.1"
 
 categories = ["command-line-utilities", "development-tools::build-utils"]
 description = "Sccache is a ccache-like tool. It is used as a compiler wrapper and avoids compilation when possible. Sccache has the capability to utilize caching in remote storage environments, including various cloud storage options, or alternatively, in local storage."
@@ -82,7 +82,6 @@ object = "0.40"
 opendal = { version = "0.58.1", optional = true, default-features = false }
 opendal-http-transport-reqwest = { version = "0.58.1", optional = true }
 opendal-layer-logging = { version = "0.58.1", optional = true }
-opendal-layer-retry = { version = "0.58.1", optional = true }
 opendal-layer-timeout = { version = "0.58.1", optional = true }
 openssl = { version = "0.10.75", optional = true }
 rand = "0.8.4"
@@ -109,6 +108,7 @@ tokio = { version = "1", features = [
   "net",
   "process",
   "macros",
+  "sync",
 ] }
 tokio-serde = "0.9"
 tokio-util = { version = "0.7.18", features = ["codec", "io", "rt"] }
@@ -120,8 +120,7 @@ url = { version = "2", optional = true }
 uuid = { version = "1.9", features = ["v4"] }
 walkdir = "2"
 webpki-root-certs = { version = "1.0.11", optional = true }
-# by default which pulls in an outdated failure version
-which = { version = "6", default-features = false }
+which = "8"
 zip = { version = "9", default-features = false }
 zstd = "0.13"
 
@@ -143,7 +142,7 @@ version-compare = { version = "0.1.1", optional = true }
 cfg_aliases = "0.2.2"
 
 [dev-dependencies]
-assert_cmd = "2.0.13"
+assert_cmd = "2.1.0"
 cc = "1.9"
 chrono = "0.4.42"
 divan = { package = "codspeed-divan-compat", version = "4" }
@@ -215,7 +214,6 @@ gcs = [
 gha = [
   "opendal/services-ghac",
   "opendal-layer-logging",
-  "opendal-layer-retry",
   "opendal-http-transport-reqwest",
   "reqwest",
 ]

@@ -14,7 +14,7 @@
 
 use crate::cache::{FileObjectSource, Storage};
 use crate::compiler::preprocessor_cache::{
-    compilation_tree_root, preprocessor_cache_entry_hash_key,
+    compilation_tree_root, preprocessor_cache_entry_hash_key, time_macro_adjusted_digest,
 };
 use crate::compiler::{
     Cacheable, ColorMode, Compilation, CompileCommand, Compiler, CompilerArguments, CompilerHasher,
@@ -22,7 +22,7 @@ use crate::compiler::{
 };
 #[cfg(feature = "dist-client")]
 use crate::compiler::{DistPackagers, NoopOutputsRewriter};
-use crate::config::PreprocessorCacheModeConfig;
+use crate::config::{PreprocessorCacheModeConfig, compile_basedirs};
 use crate::dist;
 #[cfg(feature = "dist-client")]
 use crate::dist::pkg;
@@ -442,6 +442,7 @@ where
         // Try to look for a cached preprocessing step for this compilation
         // request.
         let preprocessor_cache_mode_config = storage.preprocessor_cache_mode_config();
+        let basedirs = compile_basedirs(&env_vars, storage.basedirs());
         let too_hard_for_preprocessor_cache_mode = self
             .parsed_args
             .too_hard_for_preprocessor_cache_mode
@@ -490,6 +491,12 @@ where
             false
         };
 
+        // Use the same checkout for hashing arguments and re-rooting includes.
+        let tree_root = if use_preprocessor_cache_mode {
+            compilation_tree_root(&absolute_input_path, &cwd, &basedirs)?
+        } else {
+            None
+        };
         let mut preprocessor_key = if use_preprocessor_cache_mode {
             preprocessor_cache_entry_hash_key(
                 &self.executable_digest,
@@ -502,18 +509,8 @@ where
                 self.compiler.plusplus(),
                 self.parsed_args.is_multiarch(),
                 preprocessor_cache_mode_config,
-                storage.basedirs(),
+                tree_root.as_deref(),
             )?
-        } else {
-            None
-        };
-
-        // The checkout this compilation belongs to. Basedirs make every checkout
-        // listed share one preprocessor cache entry, so the include files it
-        // records have to be checked against this tree's copies and not against
-        // the ones that happened to write the entry.
-        let tree_root = if preprocessor_key.is_some() {
-            compilation_tree_root(&absolute_input_path, &cwd, storage.basedirs())?
         } else {
             None
         };
@@ -524,62 +521,41 @@ where
                 && let Some(mut seekable) = storage
                     .get_preprocessor_cache_entry(preprocessor_key)
                     .await?
-                && let Some(mut preprocessor_cache_entry) =
+                && let Some(preprocessor_cache_entry) =
                     read_preprocessor_cache_entry(&mut seekable, preprocessor_key)
             {
-                let mut updated = false;
-                let hit = preprocessor_cache_entry.lookup_result_digest(
-                    preprocessor_cache_mode_config,
-                    tree_root.as_deref(),
-                    &mut updated,
-                );
+                let hit = preprocessor_cache_entry
+                    .lookup_result_digest(preprocessor_cache_mode_config, tree_root.as_deref());
 
-                let mut update_failed = false;
-                if updated {
-                    // Time macros have been found, we need to update
-                    // the preprocessor cache entry. See [`PreprocessorCacheEntry::result_matches`].
-                    debug!("Preprocessor cache updated because of time macros: {preprocessor_key}");
-
-                    if let Err(e) = storage
-                        .put_preprocessor_cache_entry(preprocessor_key, preprocessor_cache_entry)
-                        .await
-                    {
-                        debug!("Failed to update preprocessor cache: {}", e);
-                        update_failed = true;
-                    }
-                }
-
-                if !update_failed {
-                    if let Some(key) = hit {
-                        debug!("Preprocessor cache hit: {preprocessor_key}");
-                        // A compiler binary may be a symlink to another and
-                        // so has the same digest, but that means
-                        // the toolchain will not contain the correct path
-                        // to invoke the compiler! Add the compiler
-                        // executable path to try and prevent this
-                        let weak_toolchain_key = format!(
-                            "{}-{}",
-                            self.executable.to_string_lossy(),
-                            self.executable_digest
-                        );
-                        return Ok(HashResult {
-                            key,
-                            compilation: Box::new(CCompilation {
-                                parsed_args: self.parsed_args.clone(),
-                                is_locally_preprocessed: false,
-                                preprocessor_stderr: Vec::new(),
-                                #[cfg(feature = "dist-client")]
-                                preprocessed_input: PREPROCESSING_SKIPPED_COMPILE_POISON.to_vec(),
-                                executable: self.executable.clone(),
-                                compiler: self.compiler.to_owned(),
-                                cwd: cwd.clone(),
-                                env_vars: env_vars.clone(),
-                            }),
-                            weak_toolchain_key,
-                        });
-                    } else {
-                        debug!("Preprocessor cache miss: {preprocessor_key}");
-                    }
+                if let Some(key) = hit {
+                    debug!("Preprocessor cache hit: {preprocessor_key}");
+                    // A compiler binary may be a symlink to another and
+                    // so has the same digest, but that means
+                    // the toolchain will not contain the correct path
+                    // to invoke the compiler! Add the compiler
+                    // executable path to try and prevent this
+                    let weak_toolchain_key = format!(
+                        "{}-{}",
+                        self.executable.to_string_lossy(),
+                        self.executable_digest
+                    );
+                    return Ok(HashResult {
+                        key,
+                        compilation: Box::new(CCompilation {
+                            parsed_args: self.parsed_args.clone(),
+                            is_locally_preprocessed: false,
+                            preprocessor_stderr: Vec::new(),
+                            #[cfg(feature = "dist-client")]
+                            preprocessed_input: PREPROCESSING_SKIPPED_COMPILE_POISON.to_vec(),
+                            executable: self.executable.clone(),
+                            compiler: self.compiler.to_owned(),
+                            cwd: cwd.clone(),
+                            env_vars: env_vars.clone(),
+                        }),
+                        weak_toolchain_key,
+                    });
+                } else {
+                    debug!("Preprocessor cache miss: {preprocessor_key}");
                 }
             }
 
@@ -693,7 +669,7 @@ where
         .with_extra_hashes(&extra_hashes)
         .with_env_vars(&env_vars)
         .with_plusplus(self.compiler.plusplus())
-        .with_basedirs(storage.basedirs())
+        .with_basedirs(&basedirs)
         .with_assembler_digest(assembler_digest.as_deref())
         .with_input_file_name(hashed_input_file_name(
             self.parsed_args.language,
@@ -715,7 +691,7 @@ where
                 start_of_compilation,
                 &key,
                 files,
-                storage.basedirs(),
+                &basedirs,
                 tree_root.as_deref(),
             );
 
@@ -1235,6 +1211,11 @@ fn remember_include_file(
         return Ok(false);
     }
 
+    let Some(file_digest) = time_macro_adjusted_digest(file_digest, &finder, &path, meta.modified)
+    else {
+        return Ok(false);
+    };
+
     included_files.insert(path, file_digest);
 
     Ok(true)
@@ -1576,6 +1557,11 @@ static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
         // One can set it to different values for different invocations
         // to prevent cache reuse between them.
         "SCCACHE_C_CUSTOM_CACHE_BUSTER",
+        "CPATH",
+        "C_INCLUDE_PATH",
+        "CPLUS_INCLUDE_PATH",
+        "OBJC_INCLUDE_PATH",
+        "OBJCPLUS_INCLUDE_PATH",
         "MACOSX_DEPLOYMENT_TARGET",
         "IPHONEOS_DEPLOYMENT_TARGET",
         "TVOS_DEPLOYMENT_TARGET",
@@ -2091,6 +2077,80 @@ mod test {
         t("Hpp");
         t("Mm");
         t("Cu");
+    }
+
+    #[test]
+    fn test_remembered_time_macro_header_matches_on_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = dir.path().join("date.h");
+        std::fs::write(&header, b"static const char *d = __DATE__ __TIMESTAMP__;\n").unwrap();
+        let config = PreprocessorCacheModeConfig::activated();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        let mut included_files = HashMap::new();
+        assert!(
+            remember_include_file(
+                header.to_str().unwrap().as_bytes(),
+                Path::new("input.c"),
+                dir.path(),
+                &mut included_files,
+                &mut Digest::new(),
+                false,
+                config,
+                later,
+                &StandardFsAbstraction,
+            )
+            .unwrap()
+        );
+        let mut entry = PreprocessorCacheEntry::new();
+        let files = included_files
+            .into_iter()
+            .map(|(path, digest)| (digest, path));
+        entry.add_result(later, "result", files, &[], None);
+        assert_eq!(
+            entry.lookup_result_digest(config, None).as_deref(),
+            Some("result")
+        );
+    }
+
+    #[test]
+    fn test_timestamp_header_whose_mtime_cannot_be_read_is_not_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = dir.path().join("timestamp.h");
+        std::fs::write(&header, b"static const char *t = __TIMESTAMP__;\n").unwrap();
+        let meta = PreprocessorFileMetadata {
+            is_dir: false,
+            is_file: true,
+            modified: None,
+            ctime_or_creation: None,
+        };
+        let fs_impl = TestFs {
+            metadata_results: Mutex::new([(header.clone(), meta)].into_iter().collect()),
+            open_results: Mutex::new(
+                [(
+                    header.clone(),
+                    Box::new(&b"static const char *t = __TIMESTAMP__;\n"[..])
+                        as Box<dyn std::io::Read>,
+                )]
+                .into_iter()
+                .collect(),
+            ),
+        };
+        let mut included_files = HashMap::new();
+        assert!(
+            !remember_include_file(
+                header.to_str().unwrap().as_bytes(),
+                Path::new("input.c"),
+                dir.path(),
+                &mut included_files,
+                &mut Digest::new(),
+                false,
+                PreprocessorCacheModeConfig::activated(),
+                std::time::SystemTime::now(),
+                &fs_impl,
+            )
+            .unwrap()
+        );
+        assert!(included_files.is_empty());
     }
 
     #[test]

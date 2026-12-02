@@ -125,7 +125,9 @@ fn get_clap_command() -> ClapCommand {
                                 .required(true),
                             flag_infer_long("secret-key")
                                 .help("Use specified key to create the token")
-                                .value_name("KEY"),
+                                .value_name("KEY")
+                                // a key from `generate-jwt-hs256-key` can start with `-`
+                                .allow_hyphen_values(true),
                             config_with_help_message(
                                 "Use the key from the scheduler config file at PATH",
                             ),
@@ -347,6 +349,41 @@ mod tests {
                 secret_key: "very secret".to_owned(),
             },
         );
+    }
+
+    // `generate-jwt-hs256-key` prints URL-safe base64, so about one key in 64 starts with `-`
+    #[test]
+    fn auth_generate_jwt_hs256_server_token_secret_key_starting_with_hyphen() {
+        let key = "-9LcjCfJykRqRV6hR4sb37JFaVEmSiXVPKr-GJGBtkU";
+        let server_socket: SocketAddr = "127.0.0.1:4321".parse().unwrap();
+        let server_id = ServerId::new(server_socket);
+
+        let key_first = auth_generate_jwt_hs256_server_token(&[
+            "--secret-key",
+            key,
+            "--server",
+            "127.0.0.1:4321",
+        ]);
+        let server_first = auth_generate_jwt_hs256_server_token(&[
+            "--server",
+            "127.0.0.1:4321",
+            "--secret-key",
+            key,
+        ]);
+        for args in [key_first, server_first] {
+            assert_args_parse_to_auth(
+                args,
+                AuthSubcommand::JwtHS256ServerToken {
+                    server_id,
+                    secret_key: key.to_owned(),
+                },
+            );
+        }
+
+        // a forgotten key is still an error, not a key named after the next flag
+        let missing_key =
+            auth_generate_jwt_hs256_server_token(&["--secret-key", "--server", "127.0.0.1:4321"]);
+        assert!(try_parse_from(missing_key).is_err());
     }
 
     #[test]

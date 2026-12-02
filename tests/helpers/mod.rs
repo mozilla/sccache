@@ -73,6 +73,9 @@ impl SccacheTest<'_> {
 
         let mut env = vec![
             ("CARGO_TARGET_DIR", cargo_dir.as_os_str().to_owned()),
+            // Keep intermediates in the per-test target dir even when the outer
+            // `cargo test` sets a build-dir or cargo's default moves it (rust-lang/cargo#16147).
+            ("CARGO_BUILD_BUILD_DIR", cargo_dir.as_os_str().to_owned()),
             ("RUSTC_WRAPPER", SCCACHE_BIN.as_os_str().to_owned()),
             // Explicitly disable incremental compilation, which sccache doesn't cache by default.
             ("CARGO_INCREMENTAL", OsString::from("0")),
