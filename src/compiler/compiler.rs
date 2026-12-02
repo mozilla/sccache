@@ -2857,24 +2857,20 @@ LLVM version: 6.0",
         );
     }
 
-    #[test_case(true ; "with preprocessor cache")]
-    #[test_case(false ; "without preprocessor cache")]
-    fn test_common_args_affects_hash(preprocessor_cache_mode: bool) {
+    fn common_args_hash_keys(
+        arguments: &[Vec<OsString>],
+        preprocessor_cache_mode: bool,
+    ) -> Vec<HashResult<Arc<std::sync::Mutex<MockCommandCreator>>>> {
         let f = TestFixture::new();
         let creator = new_creator();
         let runtime = single_threaded_runtime();
         let pool = runtime.handle();
         let output = "compiler_id=clang\ncompiler_version=\"16.0.0\"";
-        let arguments = [
-            ovec!["-c", "foo.c", "-o", "foo.o", "-DHELLO"],
-            ovec!["-c", "foo.c", "-o", "foo.o", "-DHI"],
-            ovec!["-c", "foo.c", "-o", "foo.o"],
-        ];
         let cwd = f.tempdir.path();
         // Write a dummy input file so the preprocessor cache mode can work
         std::fs::write(f.tempdir.path().join("foo.c"), "whatever").unwrap();
 
-        let results: Vec<_> = arguments
+        arguments
             .iter()
             .map(|argument| {
                 next_command(
@@ -2921,12 +2917,44 @@ LLVM version: 6.0",
                     .wait()
                     .unwrap()
             })
-            .collect();
+            .collect()
+    }
+
+    #[test_case(true ; "with preprocessor cache")]
+    #[test_case(false ; "without preprocessor cache")]
+    fn test_common_args_affects_hash(preprocessor_cache_mode: bool) {
+        let results = common_args_hash_keys(
+            &[
+                ovec!["-c", "foo.c", "-o", "foo.o", "-O1"],
+                ovec!["-c", "foo.c", "-o", "foo.o", "-O2"],
+                ovec!["-c", "foo.c", "-o", "foo.o"],
+            ],
+            preprocessor_cache_mode,
+        );
 
         assert_eq!(results.len(), 3);
         assert_ne!(results[0].key, results[1].key);
         assert_ne!(results[1].key, results[2].key);
         assert_ne!(results[0].key, results[2].key);
+    }
+
+    #[test_case(true ; "with preprocessor cache")]
+    #[test_case(false ; "without preprocessor cache")]
+    fn test_define_args_do_not_affect_hash_when_preprocessed(preprocessor_cache_mode: bool) {
+        // The preprocessor output already reflects -D/-U, so identical output
+        // means the macros made no difference.
+        let results = common_args_hash_keys(
+            &[
+                ovec!["-c", "foo.c", "-o", "foo.o", "-DHELLO"],
+                ovec!["-c", "foo.c", "-o", "foo.o", "-DHI"],
+                ovec!["-c", "foo.c", "-o", "foo.o", "-UHI"],
+                ovec!["-c", "foo.c", "-o", "foo.o"],
+            ],
+            preprocessor_cache_mode,
+        );
+
+        assert_eq!(results.len(), 4);
+        assert!(results.iter().all(|r| r.key == results[0].key));
     }
 
     #[test_case(true ; "with preprocessor cache")]

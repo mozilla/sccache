@@ -661,7 +661,20 @@ where
 
         // Create an argument vector containing both common and arch args, to
         // use in creating a hash key
-        let mut common_and_arch_args = self.parsed_args.common_args.clone();
+        let mut common_and_arch_args = if preprocessor_output_has_defines(
+            self.compiler.kind(),
+            &self.parsed_args,
+            rewrite_includes_only,
+            &preprocessor_stderr,
+        ) {
+            trace!(
+                "[{}]: Leaving -D/-U out of the hash key",
+                self.parsed_args.output_pretty()
+            );
+            without_define_args(&self.parsed_args.common_args)
+        } else {
+            self.parsed_args.common_args.clone()
+        };
         common_and_arch_args.extend(self.parsed_args.arch_args.clone());
 
         let key = HashKeyParams::new(
@@ -1550,6 +1563,66 @@ fn hashed_input_file_name(language: Language, input: &Path) -> Option<&OsStr> {
     }
 }
 
+/// Whether the effect of the `-D`/`-U` arguments is fully captured by the
+/// preprocessor output, so they can be left out of the hash key.
+///
+/// Macros only exist in the preprocessor, so once the output is fully
+/// expanded, a define either changed it or had no effect at all (e.g. the
+/// `-D<target>_EXPORTS` CMake adds for every shared library). This lets
+/// compilations differing only by unused defines share cache entries, like
+/// `-I` arguments already do.
+///
+/// This doesn't hold when:
+/// - the output is only include-rewritten for distributed compilation, which
+///   leaves the macros to the compiler,
+/// - the preprocessor printed diagnostics, e.g. a macro redefinition warning
+///   caused by a define, since these are not part of the cached output,
+/// - Clang modules are used, as defines are checked against the module
+///   configuration when compiling,
+/// - the language has separate host and device compilations.
+fn preprocessor_output_has_defines(
+    kind: CCompilerKind,
+    parsed_args: &ParsedArguments,
+    rewrite_includes_only: bool,
+    preprocessor_stderr: &[u8],
+) -> bool {
+    let fully_expanded = !rewrite_includes_only || parsed_args.suppress_rewrite_includes_only;
+    let uses_modules = parsed_args
+        .common_args
+        .iter()
+        .any(|arg| arg.as_encoded_bytes().starts_with(b"-fmodule"));
+    matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang)
+        && parsed_args.language.needs_c_preprocessing()
+        && !matches!(
+            parsed_args.language,
+            Language::Cuda
+                | Language::CudaFE
+                | Language::Ptx
+                | Language::Cubin
+                | Language::Hip
+                | Language::CxxModule
+        )
+        && fully_expanded
+        && preprocessor_stderr.is_empty()
+        && !uses_modules
+}
+
+/// `args` without the `-D`/`-U` arguments, in either their `-DFOO` or `-D FOO` form.
+fn without_define_args(args: &[OsString]) -> Vec<OsString> {
+    let mut result = Vec::with_capacity(args.len());
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_encoded_bytes() {
+            b"-D" | b"-U" => {
+                iter.next();
+            }
+            bytes if bytes.starts_with(b"-D") || bytes.starts_with(b"-U") => {}
+            _ => result.push(arg.clone()),
+        }
+    }
+    result
+}
+
 /// The cache is versioned by the inputs to `HashKeyParams::compute`.
 pub const CACHE_VERSION: &[u8] = b"14";
 
@@ -1743,6 +1816,126 @@ mod test {
     use std::{collections::VecDeque, sync::Mutex};
 
     use super::*;
+
+    fn parse_gcc_args(args: &[&str]) -> ParsedArguments {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        match super::super::gcc::parse_arguments(
+            &args,
+            ".".as_ref(),
+            &super::super::gcc::ARGS[..],
+            false,
+            CCompilerKind::Gcc,
+        ) {
+            CompilerArguments::Ok(parsed) => parsed,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        }
+    }
+
+    #[test]
+    fn test_without_define_args() {
+        let args = ovec![
+            "-O2", "-DFOO", "-D", "BAR=1", "-fPIC", "-UNDEBUG", "-U", "BAZ", "-Wall"
+        ];
+        assert_eq!(without_define_args(&args), ovec!["-O2", "-fPIC", "-Wall"]);
+    }
+
+    #[test]
+    fn test_unused_define_does_not_change_hash_key() {
+        let static_args = parse_gcc_args(&["-c", "foo.cpp", "-o", "foo.o", "-O2", "-fPIC"]);
+        let shared_args = parse_gcc_args(&[
+            "-c",
+            "foo.cpp",
+            "-o",
+            "foo.o",
+            "-O2",
+            "-Dfoo_EXPORTS",
+            "-fPIC",
+        ]);
+        let hash = |args: &ParsedArguments| {
+            assert!(preprocessor_output_has_defines(
+                CCompilerKind::Gcc,
+                args,
+                false,
+                b""
+            ));
+            HashKeyParams::new(
+                "abcd",
+                args.language,
+                &without_define_args(&args.common_args),
+                b"int f();",
+            )
+            .compute()
+        };
+        assert_eq!(hash(&static_args), hash(&shared_args));
+    }
+
+    #[test]
+    fn test_preprocessor_output_has_defines() {
+        let args = parse_gcc_args(&["-c", "foo.cpp", "-o", "foo.o", "-DFOO"]);
+        assert!(preprocessor_output_has_defines(
+            CCompilerKind::Gcc,
+            &args,
+            false,
+            b""
+        ));
+        assert!(preprocessor_output_has_defines(
+            CCompilerKind::Clang,
+            &args,
+            false,
+            b""
+        ));
+        // Distributed compilation leaves the macros unexpanded.
+        assert!(!preprocessor_output_has_defines(
+            CCompilerKind::Gcc,
+            &args,
+            true,
+            b""
+        ));
+        // Preprocessor diagnostics, e.g. a macro redefinition, are not cached.
+        assert!(!preprocessor_output_has_defines(
+            CCompilerKind::Gcc,
+            &args,
+            false,
+            b"warning: \"FOO\" redefined"
+        ));
+        assert!(!preprocessor_output_has_defines(
+            CCompilerKind::Msvc,
+            &args,
+            false,
+            b""
+        ));
+
+        let preprocessed = parse_gcc_args(&["-c", "foo.ii", "-o", "foo.o", "-DFOO"]);
+        assert!(!preprocessor_output_has_defines(
+            CCompilerKind::Gcc,
+            &preprocessed,
+            false,
+            b""
+        ));
+
+        let cuda = parse_gcc_args(&["-c", "foo.cu", "-o", "foo.o", "-DFOO"]);
+        assert!(!preprocessor_output_has_defines(
+            CCompilerKind::Clang,
+            &cuda,
+            false,
+            b""
+        ));
+
+        let modules = parse_gcc_args(&[
+            "-c",
+            "foo.cpp",
+            "-o",
+            "foo.o",
+            "-DFOO",
+            "-fmodule-file=foo.pcm",
+        ]);
+        assert!(!preprocessor_output_has_defines(
+            CCompilerKind::Clang,
+            &modules,
+            false,
+            b""
+        ));
+    }
 
     #[test]
     fn test_same_content() {
