@@ -684,7 +684,7 @@ where
         .compute();
 
         // Cache the preprocessing step
-        if let Some(ref preprocessor_key) = preprocessor_key
+        if let Some(preprocessor_key) = preprocessor_key
             && !include_files.is_empty()
         {
             let mut preprocessor_cache_entry = PreprocessorCacheEntry::new();
@@ -702,7 +702,7 @@ where
             );
 
             if let Err(e) = storage
-                .put_preprocessor_cache_entry(preprocessor_key, preprocessor_cache_entry)
+                .put_preprocessor_cache_entry(&preprocessor_key, preprocessor_cache_entry)
                 .await
             {
                 debug!("Failed to update preprocessor cache: {}", e);
@@ -717,7 +717,6 @@ where
             self.executable.to_string_lossy(),
             self.executable_digest
         );
-
         Ok(HashResult {
             key,
             compilation: Box::new(CCompilation {
