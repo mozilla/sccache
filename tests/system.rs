@@ -2926,44 +2926,65 @@ fn test_direct_mode_stats(compiler: Compiler, tempdir: &Path) {
     zero_stats();
 
     let out_file = tempdir.join(OUTPUT);
+    let cache_dir = tempdir.join("client-cache");
+    let object_entries = || -> Vec<PathBuf> {
+        walkdir::WalkDir::new(&cache_dir)
+            .into_iter()
+            .filter_entry(|e| e.file_name() != "preprocessor")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file() && e.file_name() != CACHEDIR_TAG_FILE_NAME)
+            .map(|e| e.into_path())
+            .collect()
+    };
+    let compile = || {
+        sccache_command()
+            .args(compile_cmdline(
+                name,
+                &exe,
+                INPUT_FOR_DIRECT_MODE_STATS,
+                OUTPUT,
+                Vec::new(),
+            ))
+            .current_dir(tempdir)
+            .envs(env_vars.clone())
+            .assert()
+            .success();
+    };
+
+    let entries_before = object_entries();
 
     // first build
-    sccache_command()
-        .args(compile_cmdline(
-            name,
-            &exe,
-            INPUT_FOR_DIRECT_MODE_STATS,
-            OUTPUT,
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
+    compile();
     get_stats(|info| {
         assert_eq!(1, info.stats.cache_misses.all());
         assert_eq!(&1, info.stats.direct_cache_misses.get("C/C++").unwrap());
         assert_eq!(0, info.stats.direct_cache_hits.all());
     });
 
+    let new_entries: Vec<_> = object_entries()
+        .into_iter()
+        .filter(|p| !entries_before.contains(p))
+        .collect();
+    assert_eq!(1, new_entries.len());
+
     fs::remove_file(&out_file).unwrap();
 
     // rebuild
-    sccache_command()
-        .args(compile_cmdline(
-            name,
-            &exe,
-            INPUT_FOR_DIRECT_MODE_STATS,
-            OUTPUT,
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars)
-        .assert()
-        .success();
+    compile();
     get_stats(|info| {
         assert_eq!(1, info.stats.cache_hits.all());
         assert_eq!(&1, info.stats.direct_cache_hits.get("C/C++").unwrap());
         assert_eq!(1, info.stats.direct_cache_misses.all());
+    });
+
+    // The preprocessor cache entry still points at the object, but the object
+    // is gone, so this has to be counted as a direct miss.
+    fs::remove_file(&new_entries[0]).unwrap();
+    fs::remove_file(&out_file).unwrap();
+    compile();
+    get_stats(|info| {
+        assert_eq!(2, info.stats.cache_misses.all());
+        assert_eq!(1, info.stats.direct_cache_hits.all());
+        assert_eq!(&2, info.stats.direct_cache_misses.get("C/C++").unwrap());
     });
 }

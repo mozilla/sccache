@@ -1701,7 +1701,9 @@ where
                             }
                             stats.compilations += 1;
                             stats.cache_misses.increment(&kind, &lang);
-                            if direct_cache_type == DirectCacheType::Miss {
+                            // A direct hit whose object could not be read (e.g. it was
+                            // evicted) still ends in a compilation, so it is a direct miss.
+                            if direct_cache_type != DirectCacheType::NotAttempted {
                                 stats.direct_cache_misses.increment(&kind, &lang);
                             }
                             stats.compiler_write_duration += duration;
