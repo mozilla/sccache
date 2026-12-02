@@ -548,6 +548,17 @@ impl<T: CommandCreatorSync> Clone for Box<dyn CompilerProxy<T>> {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct UncacheableCompile(pub PathBuf);
+
+impl fmt::Display for UncacheableCompile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("compilation dependencies could not be determined")
+    }
+}
+
+impl std::error::Error for UncacheableCompile {}
+
 /// An interface to a compiler for hash key generation, the result of
 /// argument parsing.
 #[async_trait]
@@ -616,6 +627,22 @@ where
         );
         let (key, compilation, weak_toolchain_key, direct_cache_type) = match result {
             Err(e) => {
+                if let Some(UncacheableCompile(executable)) = e.downcast_ref::<UncacheableCompile>()
+                {
+                    let start = Instant::now();
+                    let mut cmd = creator.clone().new_command_with_env(executable, env_vars);
+                    cmd.args(&arguments).current_dir(&cwd);
+                    let output = match run_input_output(cmd, None).await {
+                        Ok(output) => output,
+                        Err(e) => e.downcast::<ProcessError>()?.0,
+                    };
+                    let result = if output.status.success() {
+                        CompileResult::NotCacheable(DistType::NoDist, start.elapsed())
+                    } else {
+                        CompileResult::CompileFailed(DistType::NoDist, start.elapsed())
+                    };
+                    return Ok((result, output));
+                }
                 return match e.downcast::<ProcessError>() {
                     Ok(ProcessError(output)) => {
                         debug!("[{}]: process error: {:?}", out_pretty, output);

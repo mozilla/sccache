@@ -45,8 +45,10 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::{Arc, LazyLock};
 
-use super::CacheControl;
+use crate::errors::*;
+
 use super::preprocessor_cache::PreprocessorCacheEntry;
+use super::{CacheControl, compiler::UncacheableCompile, gcc_modules};
 
 /// A generic implementation of the `Compiler` trait for C/C++ compilers.
 #[derive(Clone)]
@@ -417,7 +419,7 @@ where
     ) -> Result<HashResult<T>> {
         let start_of_compilation = std::time::SystemTime::now();
 
-        let extra_hashes = hash_all(&self.parsed_args.extra_hash_files, &pool.clone()).await?;
+        let mut extra_hashes = hash_all(&self.parsed_args.extra_hash_files, &pool.clone()).await?;
         // The assembler that turns the compiler's output into the object file is
         // as much a part of the result as the compiler itself.
         let assembler_digest = if self.parsed_args.uses_external_assembler {
@@ -520,7 +522,27 @@ where
             None
         };
 
-        let (preprocessor_output, preprocessor_stderr, include_files) = if needs_preprocessing {
+        let mut compilation_args = Cow::Borrowed(&self.parsed_args);
+        let (preprocessor_output, preprocessor_stderr, include_files) = if self.compiler.kind()
+            == CCompilerKind::Gcc
+            && gcc_modules::enabled(&self.parsed_args)
+        {
+            let (output, digest) = gcc_modules::scan(
+                creator,
+                &self.executable,
+                compilation_args.to_mut(),
+                &cwd,
+                &env_vars,
+                pool,
+            )
+            .await
+            .map_err(|e| {
+                debug!("Cannot scan GCC modules: {e:#}");
+                UncacheableCompile(self.executable.clone())
+            })?;
+            extra_hashes.push(digest);
+            (output.stdout, output.stderr, HashMap::new())
+        } else if needs_preprocessing {
             if let Some(preprocessor_key) = &preprocessor_key
                 && cache_control == CacheControl::Default
                 && let Some(mut seekable) = storage
@@ -720,7 +742,7 @@ where
         Ok(HashResult {
             key,
             compilation: Box::new(CCompilation {
-                parsed_args: self.parsed_args.clone(),
+                parsed_args: compilation_args.into_owned(),
                 is_locally_preprocessed: true,
                 preprocessor_stderr,
                 #[cfg(feature = "dist-client")]
@@ -1339,10 +1361,14 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
     }
 
     fn outputs<'a>(&'a self) -> Box<dyn Iterator<Item = FileObjectSource> + 'a> {
+        let module_only = self.compiler.kind() == CCompilerKind::Gcc
+            && gcc_modules::enabled(&self.parsed_args)
+            && gcc_modules::module_only(&self.parsed_args);
         Box::new(
             self.parsed_args
                 .outputs
                 .iter()
+                .filter(move |(k, _)| !module_only || **k != "obj")
                 .map(|(k, output)| FileObjectSource {
                     key: k.to_string(),
                     path: output.path.clone(),

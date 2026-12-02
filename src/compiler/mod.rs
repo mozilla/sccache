@@ -23,6 +23,7 @@ mod compiler;
 mod cudafe;
 mod diab;
 mod gcc;
+mod gcc_modules;
 mod msvc;
 mod nvcc;
 mod nvhpc;
