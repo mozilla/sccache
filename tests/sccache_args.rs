@@ -7,9 +7,10 @@ pub mod helpers;
 use anyhow::Result;
 use assert_cmd::prelude::*;
 use fs_err as fs;
-use helpers::{SCCACHE_BIN, stop_sccache};
+use helpers::sccache_command;
+#[cfg(any(feature = "gcs", feature = "s3"))]
+use helpers::stop_sccache;
 use predicates::prelude::*;
-use serial_test::serial;
 use std::path::Path;
 use std::process::Command;
 
@@ -66,13 +67,12 @@ fn test_server_conn_failure_errors() -> Result<()> {
 }
 
 #[test]
-#[serial]
 #[cfg(feature = "gcs")]
 fn test_gcp_arg_check() -> Result<()> {
     trace!("sccache with log");
     stop_sccache()?;
 
-    let mut cmd = Command::new(SCCACHE_BIN.as_os_str());
+    let mut cmd = sccache_command();
     cmd.arg("--start-server")
         .env("SCCACHE_LOG", "debug")
         .env("SCCACHE_GCS_KEY_PATH", "foo.json");
@@ -83,7 +83,7 @@ fn test_gcp_arg_check() -> Result<()> {
 
     stop_sccache()?;
 
-    let mut cmd = Command::new(SCCACHE_BIN.as_os_str());
+    let mut cmd = sccache_command();
     cmd.arg("--start-server")
         .env("SCCACHE_LOG", "debug")
         .env("SCCACHE_GCS_OAUTH_URL", "http://127.0.0.1");
@@ -93,7 +93,7 @@ fn test_gcp_arg_check() -> Result<()> {
     ));
 
     stop_sccache()?;
-    let mut cmd = Command::new(SCCACHE_BIN.as_os_str());
+    let mut cmd = sccache_command();
     cmd.arg("--start-server")
         .env("SCCACHE_LOG", "debug")
         .env("SCCACHE_GCS_BUCKET", "b")
@@ -109,12 +109,11 @@ fn test_gcp_arg_check() -> Result<()> {
 }
 
 #[test]
-#[serial]
 #[cfg(feature = "s3")]
 fn test_s3_invalid_args() -> Result<()> {
     stop_sccache()?;
 
-    let mut cmd = Command::new(SCCACHE_BIN.as_os_str());
+    let mut cmd = sccache_command();
     cmd.arg("--start-server")
         .env("SCCACHE_LOG", "debug")
         .env("SCCACHE_BUCKET", "test")
@@ -140,7 +139,7 @@ fn write_empty_preprocessor_entry(cache_dir: &Path) -> Result<String> {
 }
 
 fn debug_preprocessor_cache_cmd(tempdir: &Path) -> Command {
-    let mut cmd = Command::new(SCCACHE_BIN.as_os_str());
+    let mut cmd = sccache_command();
     // Keep any user config out, and on Linux point the default cache dir
     // somewhere empty.
     cmd.arg("--debug-preprocessor-cache")
@@ -151,7 +150,6 @@ fn debug_preprocessor_cache_cmd(tempdir: &Path) -> Command {
 }
 
 #[test]
-#[serial]
 fn test_debug_preprocessor_cache_uses_sccache_dir() -> Result<()> {
     let tempdir = tempfile::tempdir()?;
     let cache_dir = tempdir.path().join("cache");
@@ -167,7 +165,6 @@ fn test_debug_preprocessor_cache_uses_sccache_dir() -> Result<()> {
 }
 
 #[test]
-#[serial]
 fn test_debug_preprocessor_cache_uses_config_disk_dir() -> Result<()> {
     let tempdir = tempfile::tempdir()?;
     let cache_dir = tempdir.path().join("cache");
@@ -190,20 +187,20 @@ fn test_debug_preprocessor_cache_uses_config_disk_dir() -> Result<()> {
 
 #[test]
 fn test_clap_output_and_exit_codes() {
-    Command::new(SCCACHE_BIN.as_os_str())
+    sccache_command()
         .arg("--version")
         .assert()
         .success()
         .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")))
         .stderr("");
 
-    Command::new(SCCACHE_BIN.as_os_str())
+    sccache_command()
         .arg("--help")
         .assert()
         .success()
         .stdout(predicate::str::contains("Usage:"));
 
-    Command::new(SCCACHE_BIN.as_os_str())
+    sccache_command()
         .arg("--no-such-option")
         .assert()
         .code(2)

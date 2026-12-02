@@ -71,7 +71,7 @@ jobs:
             # Oldest supported version, keep in sync with README.md
             rustc: "1.91.0"
             extra_desc: dist-tests
-            extra_args: --no-default-features --features=dist-tests test_dist_ -- --test-threads 1
+            extra_args: --no-default-features --features=dist-tests test_dist_
           - os: ubuntu-22.04
             rustc: stable
             extra_desc: dist-server
@@ -104,7 +104,6 @@ jobs:
             cuda: "12.8"
             # Oldest supported version, keep in sync with README.md
             rustc: "1.91.0"
-            extra_args: --no-fail-fast
             notest_cuda_compilers: clang++
             extra_desc: cuda12.8
           - os: windows-2022
@@ -165,6 +164,36 @@ jobs:
         with:
           cuda-version: ${{ matrix.cuda }}
 
+      - name: Install cargo-nextest
+        shell: bash
+        run: |
+          NEXTEST_VERSION="0.9.152"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            TARGET="x86_64-pc-windows-msvc"
+            SHA256="0384fc89a5a547d4fd5e183fcc101d31dba2837feafd8e64d5ea003a0ddb1941"
+          elif [[ "$RUNNER_OS" == "macOS" ]]; then
+            TARGET="universal-apple-darwin"
+            SHA256="2fadf57df4243e691f088ee3bff4f4ab9af16da0c95a1db84b5cb1685e098a76"
+          elif [[ "$RUNNER_ARCH" == "ARM64" ]]; then
+            TARGET="aarch64-unknown-linux-gnu"
+            SHA256="ca1f81a5b86533eb45ab97e0064aa88e925e53aab9a698ca6331a7cad1f85f07"
+          else
+            TARGET="x86_64-unknown-linux-gnu"
+            SHA256="d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a"
+          fi
+          ARCHIVE="cargo-nextest-${NEXTEST_VERSION}-${TARGET}.tar.gz"
+          mkdir -p "$RUNNER_TEMP/nextest"
+          cd "$RUNNER_TEMP/nextest"
+          curl -LsSf --retry 3 -o "$ARCHIVE" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/${ARCHIVE}"
+          if command -v sha256sum >/dev/null; then
+            echo "${SHA256}  ${ARCHIVE}" | sha256sum -c -
+          else
+            echo "${SHA256}  ${ARCHIVE}" | shasum -a 256 -c -
+          fi
+          tar xzf "$ARCHIVE"
+          echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"
+          ./cargo-nextest nextest --version
+
       - name: "`grcov` ~ install"
         if: ${{ ! matrix.no_coverage }}
         shell: bash
@@ -201,7 +230,7 @@ jobs:
         run: |
           mkdir -p .cargo
           echo '[env]
-          LLVM_PROFILE_FILE = { value = "target/debug/coverage/default-%p-%8m.profraw", relative = true }' >> .cargo/config.toml
+          LLVM_PROFILE_FILE = { value = "target/debug/coverage/default-%8m.profraw", relative = true }' >> .cargo/config.toml
 
       - if: ${{ matrix.cuda != '' && runner.os == 'Linux' }}
         name: Free disk space for CUDA tests
@@ -210,7 +239,7 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /usr/share/swift /var/lib/apt/lists/*
 
       - name: Execute tests
-        run: cargo test --locked --lib --bins --tests ${{ matrix.extra_args }}
+        run: cargo nextest run --locked --profile ci --lib --bins --tests ${{ matrix.extra_args }}
         env:
           CARGO_INCREMENTAL: "0"
           RUSTC_WRAPPER: ""
@@ -220,7 +249,7 @@ jobs:
       # A separate target dir keeps this uninstrumented build from replacing the coverage binaries.
       - if: ${{ matrix.build_dir_check }}
         name: Execute tests with an external build-dir
-        run: cargo test --locked --test sccache_rustc --test sccache_cargo --test cache_hit_rate
+        run: cargo nextest run --locked --profile ci --test sccache_rustc --test sccache_cargo --test cache_hit_rate
         env:
           CARGO_BUILD_BUILD_DIR: "{cargo-cache-home}/build/{workspace-path-hash}"
           CARGO_TARGET_DIR: target/build-dir-check
