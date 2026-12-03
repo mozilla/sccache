@@ -334,8 +334,7 @@ ArgData! {
     ClangModuleFile(OsString),
     ClangModuleOutput(OsString),
     ClangLanguage(OsString),
-    ClangProfileGenerate,
-    ClangProfileGenerateWithPath(OsString),
+    ClangProfileGenerate(OsString),
     ClangProfileUse(PathBuf),
 }
 
@@ -549,8 +548,7 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     msvc_flag!("forceInterlockedFunctions-", PassThrough),
     msvc_take_arg!("fp:", OsString, Concatenated, PassThroughWithSuffix),
     msvc_take_arg!("fpcvt:", OsString, Concatenated, PassThroughWithSuffix),
-    msvc_flag!("fprofile-instr-generate", ClangProfileGenerate),
-    msvc_take_arg!("fprofile-instr-generate=", OsString, Concatenated, ClangProfileGenerateWithPath),
+    msvc_take_arg!("fprofile-instr-generate", OsString, Concatenated(b'='), ClangProfileGenerate),
     msvc_take_arg!("fprofile-instr-use", PathBuf, Concatenated(b'='), ClangProfileUse),
     msvc_take_arg!("fprofile-use", PathBuf, Concatenated(b'='), ClangProfileUse),
     msvc_flag!("fsanitize-address-asan-compat-lib", PassThrough),
@@ -759,14 +757,11 @@ pub fn parse_arguments(
             }
             Some(ClangModuleOutput(p)) if !p.is_empty() => module_output = Some(PathBuf::from(p)),
             Some(ClangLanguage(lang)) if is_clang && lang == "c++-module" => cxx_module = true,
-            Some(ClangProfileGenerate | ClangProfileGenerateWithPath(_)) if is_clang => {
-                profile_generate = true;
-            }
+            Some(ClangProfileGenerate(_)) if is_clang => profile_generate = true,
             Some(ClangProfileUse(path)) if is_clang => {
                 extra_hash_files.push(clang::resolve_profile_use_path(path, cwd));
             }
-            Some(ClangProfileGenerate)
-            | Some(ClangProfileGenerateWithPath(_))
+            Some(ClangProfileGenerate(_))
             | Some(ClangProfileUse(_))
             | Some(ClangModuleFile(_))
             | Some(ClangModuleOutput(_))
@@ -800,8 +795,7 @@ pub fn parse_arguments(
                         .iter_os_strings(),
                 ),
             Some(ProgramDatabase(_))
-            | Some(ClangProfileGenerate)
-            | Some(ClangProfileGenerateWithPath(_))
+            | Some(ClangProfileGenerate(_))
             | Some(ClangProfileUse(_))
             | Some(ClangModuleFile(_))
             | Some(ClangModuleOutput(_))
