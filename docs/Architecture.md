@@ -58,7 +58,8 @@ sccache is split in two:
   backend and the accumulated statistics.
 
 The two communicate over a local IPC connection. There are two ways to divide
-the work between them.
+the work between them. [ProcessArchitecture.md](ProcessArchitecture.md) details
+which code runs in which process, and the protocol between them.
 
 ### Server-side mode (default)
 
