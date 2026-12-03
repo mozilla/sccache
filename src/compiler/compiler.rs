@@ -548,17 +548,6 @@ impl<T: CommandCreatorSync> Clone for Box<dyn CompilerProxy<T>> {
     }
 }
 
-#[derive(Debug)]
-pub(super) struct UncacheableCompile(pub PathBuf);
-
-impl fmt::Display for UncacheableCompile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("compilation dependencies could not be determined")
-    }
-}
-
-impl std::error::Error for UncacheableCompile {}
-
 /// An interface to a compiler for hash key generation, the result of
 /// argument parsing.
 #[async_trait]
@@ -627,7 +616,8 @@ where
         );
         let (key, compilation, weak_toolchain_key, direct_cache_type) = match result {
             Err(e) => {
-                if let Some(UncacheableCompile(executable)) = e.downcast_ref::<UncacheableCompile>()
+                if let Some(super::gcc_modules::GccModuleScanFailed(executable)) =
+                    e.downcast_ref::<super::gcc_modules::GccModuleScanFailed>()
                 {
                     let start = Instant::now();
                     let mut cmd = creator.clone().new_command_with_env(executable, env_vars);

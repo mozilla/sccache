@@ -2578,7 +2578,12 @@ fn test_gcc_named_modules(file_mapper: bool) {
         "bridge.map",
         "$root custom\nbase base.gcm\nbridge bridge.gcm\n",
     );
-    write_source(dir, "use.map", "$root custom\nbridge bridge.gcm\n");
+
+    write_source(
+        dir,
+        "use.map",
+        "$root custom\nbridge bridge.gcm\nbase nonexistent.gcm\n",
+    );
 
     let flags = ["-std=c++20", "-fmodules-ts", "-x", "c++"];
     let scan = Command::new(&gxx)
