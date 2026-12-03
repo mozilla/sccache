@@ -662,12 +662,13 @@ where
 
         // Create an argument vector containing both common and arch args, to
         // use in creating a hash key
-        let mut common_and_arch_args = if preprocessor_output_has_defines(
+        let omit_defines = preprocessor_output_has_defines(
             self.compiler.kind(),
             &self.parsed_args,
             rewrite_includes_only,
             &preprocessor_stderr,
-        ) {
+        ) && !object_records_defines(self.compiler.kind(), &self.parsed_args);
+        let mut common_and_arch_args = if omit_defines {
             trace!(
                 "[{}]: Leaving -D/-U out of the hash key",
                 self.parsed_args.output_pretty()
@@ -1564,23 +1565,10 @@ fn hashed_input_file_name(language: Language, input: &Path) -> Option<&OsStr> {
     }
 }
 
-/// Whether the effect of the `-D`/`-U` arguments is fully captured by the
-/// preprocessor output, so they can be left out of the hash key.
-///
-/// Macros only exist in the preprocessor, so once the output is fully
-/// expanded, a define either changed it or had no effect at all (e.g. the
-/// `-D<target>_EXPORTS` CMake adds for every shared library). This lets
-/// compilations differing only by unused defines share cache entries, like
-/// `-I` arguments already do.
-///
-/// This doesn't hold when:
-/// - the output is only include-rewritten for distributed compilation, which
-///   leaves the macros to the compiler,
-/// - the preprocessor printed diagnostics, e.g. a macro redefinition warning
-///   caused by a define, since these are not part of the cached output,
-/// - Clang modules are used, as defines are checked against the module
-///   configuration when compiling,
-/// - the language has separate host and device compilations.
+/// Whether the fully expanded preprocessor output already reflects `-D`/`-U`,
+/// so they can be left out of the hash key like `-I`. Not the case for
+/// include-rewritten (dist) output, preprocessor warnings, modules, or
+/// separate host/device compilations.
 fn preprocessor_output_has_defines(
     kind: CCompilerKind,
     parsed_args: &ParsedArguments,
@@ -1608,6 +1596,115 @@ fn preprocessor_output_has_defines(
         && !uses_modules
 }
 
+/// Whether the output itself records the macros, so that even unused defines
+/// change it: precompiled headers, macro debug info (`-g3` for GCC,
+/// `-fdebug-macro` for Clang) or a recorded command line. Erring on the side
+/// of `true` only costs hits.
+fn object_records_defines(kind: CCompilerKind, parsed_args: &ParsedArguments) -> bool {
+    let args = &parsed_args.common_args;
+    parsed_args.language.is_c_like_header()
+        || args.iter().any(|arg| {
+            let arg = arg.as_encoded_bytes();
+            MACRO_DEBUG_INFO_FLAGS.contains(&arg)
+                || RECORD_COMMAND_LINE_FLAGS.contains(&arg)
+                // -Xclang -emit-pch
+                || arg == b"-emit-pch"
+                // GCC leaves -D/-U out of the DWARF producer string, apart from
+                // _FORTIFY_SOURCE (see without_define_args).
+                || (arg == b"-grecord-gcc-switches" && kind == CCompilerKind::Clang)
+        })
+        || (kind == CCompilerKind::Clang && clang_records_codeview_command_line(args))
+}
+
+/// GCC's debug level 3, the only one with macros (the stabs, xcoff and coff
+/// forms predate GCC 12), and Clang's macro debug info.
+const MACRO_DEBUG_INFO_FLAGS: &[&[u8]] = &[
+    b"-g3",
+    b"-ggdb3",
+    b"-gvms3",
+    b"-gstabs3",
+    b"-gstabs+3",
+    b"-gxcoff3",
+    b"-gxcoff+3",
+    b"-gcoff3",
+    b"-fdebug-macro",
+];
+
+/// Arguments that record the command line in the object. GCC keeps -D/-U in
+/// -frecord-gcc-switches up to version 10, Clang in all of them;
+/// -fembed-bitcode embeds the -cc1 command line.
+const RECORD_COMMAND_LINE_FLAGS: &[&[u8]] = &[
+    b"-frecord-gcc-switches",
+    b"-frecord-command-line",
+    b"-grecord-command-line",
+    b"-fembed-bitcode",
+    b"-fembed-bitcode=all",
+    b"-fembed-bitcode=marker",
+];
+
+/// Clang arguments that turn on debug info.
+const CLANG_DEBUG_INFO_FLAGS: &[&[u8]] = &[
+    b"-g",
+    b"--debug",
+    b"-g1",
+    b"-g2",
+    b"-g3",
+    b"-gmlt",
+    b"-gline-tables-only",
+    b"-gline-directives-only",
+    b"-gmodules",
+    b"-gfull",
+    b"-gused",
+    b"-ggdb",
+    b"-ggdb1",
+    b"-ggdb2",
+    b"-ggdb3",
+    b"-glldb",
+    b"-gsce",
+    b"-gdbx",
+    b"-gdwarf",
+    b"-gdwarf-2",
+    b"-gdwarf-3",
+    b"-gdwarf-4",
+    b"-gdwarf-5",
+    b"-gdwarf-6",
+];
+
+/// Whether Clang writes the -cc1 command line into CodeView debug info, as it
+/// does by default for Windows targets. Its default target isn't known, so a
+/// Windows host counts as one unless `--target` says otherwise.
+fn clang_records_codeview_command_line(args: &[OsString]) -> bool {
+    let (mut debug_info, mut codeview, mut command_line) = (false, false, true);
+    let mut target = None;
+    let mut args = args.iter().map(|arg| arg.as_encoded_bytes());
+    while let Some(arg) = args.next() {
+        match arg {
+            b"--target" | b"-target" => target = args.next(),
+            b"-gcodeview" => codeview = true,
+            b"-gcodeview-command-line" => command_line = true,
+            b"-gno-codeview-command-line" => command_line = false,
+            _ if CLANG_DEBUG_INFO_FLAGS.contains(&arg)
+                || arg.starts_with(b"--debug=")
+                // -Xclang -debug-info-kind=...
+                || arg.starts_with(b"-debug-info-kind=") =>
+            {
+                debug_info = true;
+            }
+            _ => {
+                if let Some(value) = arg.strip_prefix(b"--target=") {
+                    target = Some(value);
+                }
+            }
+        }
+    }
+    let windows_target = match target.map(String::from_utf8_lossy) {
+        // MinGW targets default to DWARF.
+        Some(t) => (t.contains("-windows") || t.contains("-win32")) && !t.contains("-gnu"),
+        None => cfg!(windows),
+    };
+    command_line && (codeview || (debug_info && windows_target))
+}
+
 fn without_define_args(parsed_args: &ParsedArguments) -> Vec<OsString> {
     let args = &parsed_args.common_args;
     let mut result = Vec::with_capacity(args.len());
@@ -1624,11 +1721,23 @@ fn without_define_args(parsed_args: &ParsedArguments) -> Vec<OsString> {
             }
         };
         let end = offset + arg.iter_os_strings().count();
-        // The last common argument is a synthetic define that records the
-        // split-DWARF output path, not a user-provided macro.
-        let split_dwarf_path = parsed_args.outputs.contains_key("dwo") && end == args.len();
-        if split_dwarf_path || !matches!(arg.flag_str(), Some("-D" | "-U")) {
-            result.extend_from_slice(&args[offset..end]);
+        let arg_strings = &args[offset..end];
+        // Keep the split-DWARF define, even if a dangling -D/-U took it as its value.
+        let split_dwarf_path = arg_strings.iter().any(|s| {
+            s.as_encoded_bytes()
+                .starts_with(super::gcc::SPLIT_DWARF_PATH_DEFINE.as_bytes())
+        });
+        // GCC 15 records _FORTIFY_SOURCE in the DWARF producer string, which
+        // -g turns on by default, and in -frecord-gcc-switches.
+        let fortify_source = match arg.get_data() {
+            Some(super::gcc::ArgData::PassThrough(name)) => {
+                let name = name.as_encoded_bytes();
+                name == b"_FORTIFY_SOURCE" || name.starts_with(b"_FORTIFY_SOURCE=")
+            }
+            _ => false,
+        };
+        if split_dwarf_path || fortify_source || !matches!(arg.flag_str(), Some("-D" | "-U")) {
+            result.extend_from_slice(arg_strings);
         }
         offset = end;
     }
@@ -1843,6 +1952,20 @@ mod test {
         }
     }
 
+    fn parse_clang_args(args: &[&str]) -> ParsedArguments {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        match super::super::gcc::parse_arguments(
+            &args,
+            ".".as_ref(),
+            (&super::super::gcc::ARGS[..], &super::super::clang::ARGS[..]),
+            false,
+            CCompilerKind::Clang,
+        ) {
+            CompilerArguments::Ok(parsed) => parsed,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        }
+    }
+
     #[test]
     fn test_without_define_args() {
         let args = parse_gcc_args(&[
@@ -1850,6 +1973,31 @@ mod test {
             "BAZ", "-Wall",
         ]);
         assert_eq!(without_define_args(&args), ovec!["-O2", "-fPIC", "-Wall"]);
+    }
+
+    #[test]
+    fn test_without_define_args_keeps_fortify_source() {
+        let args = parse_gcc_args(&[
+            "-c",
+            "foo.c",
+            "-o",
+            "foo.o",
+            "-D_FORTIFY_SOURCE=2",
+            "-U_FORTIFY_SOURCE",
+            "-D",
+            "_FORTIFY_SOURCE",
+            "-D_FORTIFY_SOURCE_X",
+            "-DX_FORTIFY_SOURCE",
+            "-DFOO",
+        ]);
+        assert_eq!(
+            without_define_args(&args),
+            ovec![
+                "-D_FORTIFY_SOURCE=2",
+                "-U_FORTIFY_SOURCE",
+                "-D_FORTIFY_SOURCE"
+            ]
+        );
     }
 
     #[test]
@@ -1872,6 +2020,20 @@ mod test {
                 "-Dvalue",
                 "-D_gsplit_dwarf_path=foo.dwo"
             ]
+        );
+
+        // The split-DWARF define is recognized even when it isn't last.
+        let mut args = parse_gcc_args(&["-c", "foo.c", "-o", "foo.o", "-gsplit-dwarf"]);
+        args.common_args.push("-DUSER".into());
+        assert_eq!(
+            without_define_args(&args),
+            ovec!["-gsplit-dwarf", "-D_gsplit_dwarf_path=foo.dwo"]
+        );
+        // A trailing -D without a value takes the split-DWARF define as its value.
+        let args = parse_gcc_args(&["-c", "foo.c", "-o", "foo.o", "-gsplit-dwarf", "-D"]);
+        assert_eq!(
+            without_define_args(&args),
+            ovec!["-gsplit-dwarf", "-D", "-D_gsplit_dwarf_path=foo.dwo"]
         );
 
         let mut args = parse_gcc_args(&["-c", "foo.c", "-o", "foo.o"]);
@@ -1975,6 +2137,75 @@ mod test {
             false,
             b""
         ));
+    }
+
+    #[test]
+    fn test_object_records_defines() {
+        fn gcc(flags: &[&str]) -> bool {
+            let args = [&["-c", "foo.c", "-o", "foo.o", "-DFOO"][..], flags].concat();
+            object_records_defines(CCompilerKind::Gcc, &parse_gcc_args(&args))
+        }
+        fn clang(flags: &[&str]) -> bool {
+            let args = [&["-c", "foo.c", "-o", "foo.o", "-DFOO"][..], flags].concat();
+            object_records_defines(CCompilerKind::Clang, &parse_clang_args(&args))
+        }
+        assert!(!gcc(&[]));
+        assert!(!gcc(&["-g", "-O3"]));
+        assert!(!gcc(&["-g2"]));
+        assert!(!gcc(&["-g", "-gdwarf-3"]));
+        assert!(gcc(&["-g3"]));
+        assert!(gcc(&["-ggdb3"]));
+        assert!(gcc(&["-gvms3"]));
+        assert!(gcc(&["-gstabs+3"]));
+        assert!(gcc(&["-gdwarf-4", "-g3"]));
+        assert!(!gcc(&["-gdwarf-3"]));
+        assert!(!gcc(&["-g", "-gz=zlib", "-gbtf", "-gctf"]));
+        let linux = "--target=x86_64-unknown-linux-gnu";
+        assert!(!clang(&["-g", linux]));
+        assert!(clang(&["-g", linux, "-fdebug-macro"]));
+        assert!(clang(&[linux, "-fembed-bitcode"]));
+        assert!(clang(&[linux, "-fembed-bitcode=all"]));
+        assert!(clang(&[linux, "-fembed-bitcode=marker"]));
+        assert!(!clang(&[linux, "-fembed-bitcode=bitcode"]));
+
+        // Recorded command lines. GCC dropped -D from -frecord-gcc-switches in 11.
+        assert!(gcc(&["-frecord-gcc-switches"]));
+        assert!(!gcc(&["-g", "-grecord-gcc-switches"]));
+        assert!(clang(&["-g", linux, "-grecord-gcc-switches"]));
+        assert!(clang(&["-g", linux, "-grecord-command-line"]));
+        assert!(clang(&["-frecord-command-line"]));
+
+        // CodeView records the command line by default.
+        let msvc = "--target=x86_64-pc-windows-msvc";
+        assert!(clang(&["-g", msvc]));
+        assert!(clang(&["-g", "-target", "i686-pc-win32"]));
+        assert!(clang(&["-gmlt", "--target", "aarch64-pc-windows-msvc"]));
+        assert!(clang(&["-Xclang", "-debug-info-kind=constructor", msvc]));
+        assert!(clang(&["-g", linux, "-gcodeview"]));
+        assert!(!clang(&[msvc]));
+        assert!(!clang(&["-g", msvc, "-gno-codeview-command-line"]));
+        assert!(clang(&[
+            "-g",
+            msvc,
+            "-gno-codeview-command-line",
+            "-gcodeview-command-line"
+        ]));
+        assert!(!clang(&["-g", "--target=x86_64-w64-windows-gnu"]));
+        assert!(!clang(&["-g", "--target=arm64-apple-darwin"]));
+        assert!(!gcc(&["-g", msvc]));
+        // The default target is only known to be Windows on a Windows host.
+        assert_eq!(clang(&["-g"]), cfg!(windows));
+        assert!(!clang(&[]));
+
+        // Precompiled headers keep every macro definition.
+        fn pch(args: &[&str]) -> bool {
+            let args = [args, &["-o", "foo.gch", "-DFOO"][..]].concat();
+            object_records_defines(CCompilerKind::Gcc, &parse_gcc_args(&args))
+        }
+        assert!(pch(&["-c", "foo.h"]));
+        assert!(pch(&["-c", "foo.hpp"]));
+        assert!(pch(&["-x", "c++-header", "-c", "foo.c"]));
+        assert!(clang(&[linux, "-Xclang", "-emit-pch"]));
     }
 
     #[test]

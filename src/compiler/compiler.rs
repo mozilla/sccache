@@ -2959,7 +2959,73 @@ LLVM version: 6.0",
 
     #[test_case(true ; "with preprocessor cache")]
     #[test_case(false ; "without preprocessor cache")]
+    fn test_define_args_affect_hash_with_macro_debug_info(preprocessor_cache_mode: bool) {
+        // Macro debug info records unused defines too.
+        let results = common_args_hash_keys(
+            &[
+                ovec!["-c", "foo.c", "-o", "foo.o", "-g3"],
+                ovec!["-c", "foo.c", "-o", "foo.o", "-g3", "-DUNUSED"],
+                ovec!["-c", "foo.c", "-o", "foo.o", "-g", "-fdebug-macro"],
+                ovec![
+                    "-c",
+                    "foo.c",
+                    "-o",
+                    "foo.o",
+                    "-g",
+                    "-fdebug-macro",
+                    "-DUNUSED"
+                ],
+            ],
+            preprocessor_cache_mode,
+        );
+
+        assert_eq!(results.len(), 4);
+        assert_ne!(results[0].key, results[1].key);
+        assert_ne!(results[2].key, results[3].key);
+    }
+
+    #[test_case(true ; "with preprocessor cache")]
+    #[test_case(false ; "without preprocessor cache")]
+    fn test_define_args_affect_hash_for_pch(preprocessor_cache_mode: bool) {
+        // A precompiled header keeps every macro definition.
+        let results = common_args_hash_keys(
+            &[
+                ovec!["-x", "c-header", "-c", "foo.c", "-o", "foo.pch"],
+                ovec!["-x", "c-header", "-c", "foo.c", "-o", "foo.pch", "-DUNUSED"],
+            ],
+            preprocessor_cache_mode,
+        );
+
+        assert_eq!(results.len(), 2);
+        assert_ne!(results[0].key, results[1].key);
+    }
+
+    #[test_case(true ; "with preprocessor cache")]
+    #[test_case(false ; "without preprocessor cache")]
+    fn test_fortify_source_affects_hash(preprocessor_cache_mode: bool) {
+        // GCC 15 records it in the DWARF producer string.
+        let results = common_args_hash_keys(
+            &[
+                ovec!["-c", "foo.c", "-o", "foo.o", "-g"],
+                ovec!["-c", "foo.c", "-o", "foo.o", "-g", "-D_FORTIFY_SOURCE=2"],
+                ovec!["-c", "foo.c", "-o", "foo.o", "-g", "-U_FORTIFY_SOURCE"],
+            ]
+            .map(|mut args| {
+                args.push("--target=x86_64-unknown-linux-gnu".into());
+                args
+            }),
+            preprocessor_cache_mode,
+        );
+
+        assert_eq!(results.len(), 3);
+        assert_ne!(results[0].key, results[1].key);
+        assert_ne!(results[0].key, results[2].key);
+    }
+
+    #[test_case(true ; "with preprocessor cache")]
+    #[test_case(false ; "without preprocessor cache")]
     fn test_split_dwarf_output_affects_hash(preprocessor_cache_mode: bool) {
+        // Not a Windows target, whose CodeView debug info records the defines.
         let results = common_args_hash_keys(
             &[
                 ovec!["-c", "foo.c", "-o", "first.o", "-g", "-gsplit-dwarf"],
@@ -2973,11 +3039,40 @@ LLVM version: 6.0",
                     "-gsplit-dwarf",
                     "-DUNUSED"
                 ],
-            ],
+            ]
+            .map(|mut args| {
+                args.push("--target=x86_64-unknown-linux-gnu".into());
+                args
+            }),
             preprocessor_cache_mode,
         );
         assert_ne!(results[0].key, results[1].key);
         assert_eq!(results[1].key, results[2].key);
+    }
+
+    #[test_case(true ; "with preprocessor cache")]
+    #[test_case(false ; "without preprocessor cache")]
+    fn test_define_args_affect_hash_with_codeview(preprocessor_cache_mode: bool) {
+        // CodeView records the -cc1 command line, defines included.
+        fn args(extra: &[&str]) -> Vec<OsString> {
+            let mut args = ovec!["-c", "foo.c", "-o", "foo.o", "-g"];
+            args.push("--target=x86_64-pc-windows-msvc".into());
+            args.extend(extra.iter().map(OsString::from));
+            args
+        }
+        let results = common_args_hash_keys(
+            &[
+                args(&[]),
+                args(&["-DUNUSED"]),
+                args(&["-gno-codeview-command-line"]),
+                args(&["-gno-codeview-command-line", "-DUNUSED"]),
+            ],
+            preprocessor_cache_mode,
+        );
+
+        assert_eq!(results.len(), 4);
+        assert_ne!(results[0].key, results[1].key);
+        assert_eq!(results[2].key, results[3].key);
     }
 
     #[test_case(true ; "with preprocessor cache")]

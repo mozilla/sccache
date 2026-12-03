@@ -789,6 +789,52 @@ fn test_compile_with_define(compiler: Compiler, tempdir: &Path) {
         .stderr(predicates::str::contains("warning:").from_utf8().not());
 }
 
+fn test_gcc_clang_recorded_defines_stay_in_key(compiler: Compiler, tempdir: &Path) {
+    let Compiler {
+        name,
+        exe,
+        env_vars,
+    } = compiler;
+    println!("test_gcc_clang_recorded_defines_stay_in_key: {}", name);
+    write_source(tempdir, "recorded_defines.c", "int f(void) { return 1; }");
+    write_source(tempdir, "recorded_defines.h", "int f(void);");
+    let compile = |input: &str, output: &str, extra: &[&str]| {
+        let mut args = compile_cmdline(name, exe.clone(), input, output, Vec::new());
+        args.extend(extra.iter().map(OsString::from));
+        sccache_command()
+            .args(&args)
+            .current_dir(tempdir)
+            .envs(env_vars.clone())
+            .assert()
+            .success();
+    };
+    let compile_with_and_without_define = |input: &str, output: &str, extra: &[&str], hits| {
+        zero_stats();
+        compile(input, output, &[extra, &["-DSCCACHE_UNUSED"]].concat());
+        compile(input, output, extra);
+        get_stats(move |info| {
+            assert_eq!(hits, info.stats.cache_hits.all());
+            assert_eq!(2 - hits, info.stats.cache_misses.all());
+        });
+    };
+
+    // An unused define doesn't change a plain object, so the second compile hits.
+    compile_with_and_without_define("recorded_defines.c", "recorded_defines.o", &[], 1);
+    // Precompiled headers and macro debug info record it.
+    compile_with_and_without_define("recorded_defines.h", "recorded_defines.h.gch", &[], 0);
+    let macro_debug_info: &[&str] = if name == "gcc" {
+        &["-g3"]
+    } else {
+        &["-g", "-fdebug-macro"]
+    };
+    compile_with_and_without_define(
+        "recorded_defines.c",
+        "recorded_defines.o",
+        macro_debug_info,
+        0,
+    );
+}
+
 fn test_gcc_clang_depfile(compiler: Compiler, tempdir: &Path) {
     let Compiler {
         name,
@@ -858,6 +904,7 @@ fn run_sccache_command_tests(compiler: Compiler, tempdir: &Path, preprocessor_ca
     if compiler.name == "clang" || compiler.name == "gcc" {
         test_gcc_clang_no_warnings_from_macro_expansion(compiler.clone(), tempdir);
         test_split_dwarf_object_generate_output_dir_changes(compiler.clone(), tempdir);
+        test_gcc_clang_recorded_defines_stay_in_key(compiler.clone(), tempdir);
         test_gcc_clang_depfile(compiler.clone(), tempdir);
     }
     if compiler.name == "clang++" {
