@@ -613,8 +613,8 @@ mod test {
                     .await
                     .unwrap();
                 match (hit, result) {
-                    (true, CompileResult::CacheHit(_)) => {}
-                    (false, CompileResult::CacheMiss(_, DistType::NoDist, _, write)) => {
+                    (true, CompileResult::CacheHit(..)) => {}
+                    (false, CompileResult::CacheMiss(_, DistType::NoDist, _, _, write)) => {
                         write.await.unwrap();
                     }
                     (_, result) => panic!("unexpected compilation result: {result:?}"),
