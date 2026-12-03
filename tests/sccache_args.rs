@@ -23,7 +23,7 @@ fn command_with_server_conn_failure() -> Result<(tempfile::TempDir, Command)> {
     let config = tempdir.path().join("config");
     std::fs::write(&config, "")?;
 
-    let mut command = Command::new(helpers::SCCACHE_BIN.as_os_str());
+    let mut command = sccache_command();
     command
         .args(["rustc", "--version"])
         .current_dir(tempdir.path())
