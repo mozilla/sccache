@@ -1039,58 +1039,6 @@ mod test {
         );
     }
 
-    /// A level whose RAW reads stall for a fixed delay and return None
-    /// (the client-side fault shape), counting how many raw reads reached it.
-    struct SlowRawLevel {
-        delay: Duration,
-        reads: AtomicU32,
-    }
-
-    impl SlowRawLevel {
-        fn new(delay: Duration) -> Arc<Self> {
-            Arc::new(Self {
-                delay,
-                reads: AtomicU32::new(0),
-            })
-        }
-
-        fn reads(&self) -> u32 {
-            self.reads.load(Ordering::SeqCst)
-        }
-    }
-
-    #[async_trait]
-    impl CacheStorage for SlowRawLevel {
-        async fn get(&self, _key: &str) -> Result<Cache> {
-            Ok(Cache::Miss)
-        }
-
-        async fn get_raw(&self, _key: &str) -> Result<Option<Bytes>> {
-            self.reads.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(self.delay).await;
-            Ok(None)
-        }
-
-        async fn put(&self, _key: &str, _entry: CacheWrite) -> Result<Duration> {
-            Ok(Duration::ZERO)
-        }
-
-        fn location(&self) -> String {
-            "slow-raw".to_owned()
-        }
-
-        async fn current_size(&self) -> Result<Option<u64>> {
-            Ok(None)
-        }
-
-        async fn max_size(&self) -> Result<Option<u64>> {
-            Ok(None)
-        }
-    }
-
-    #[async_trait]
-    impl PreprocessorCacheStorage for SlowRawLevel {}
-
     #[test]
     fn raw_reads_carry_the_same_gate_contract_as_cache_reads() {
         // The raw path must bound the read, move the gate on a timeout,
@@ -1100,7 +1048,7 @@ mod test {
             .enable_all()
             .build()
             .unwrap();
-        let stalled = SlowRawLevel::new(Duration::from_millis(500));
+        let stalled = SlowMissingLevel::new(Duration::from_millis(500));
         let storage = BackoffStorage::with_full_policy_and_timeout(
             stalled.clone() as Arc<dyn Storage>,
             2,
