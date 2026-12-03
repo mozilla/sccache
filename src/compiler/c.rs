@@ -46,8 +46,6 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::{Arc, LazyLock};
 
-use crate::errors::*;
-
 use super::preprocessor_cache::PreprocessorCacheEntry;
 use super::{CacheControl, gcc_modules};
 
