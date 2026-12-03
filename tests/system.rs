@@ -825,7 +825,9 @@ fn test_gcc_clang_recorded_defines_stay_in_key(compiler: Compiler, tempdir: &Pat
     let macro_debug_info: &[&str] = if name == "gcc" {
         &["-g3"]
     } else {
-        &["-g", "-fdebug-macro"]
+        // Clang crashes emitting DWARF 5 macro info for Mach-O, the default
+        // on macOS 15 (llvm/llvm-project#212345).
+        &["-g", "-gdwarf-4", "-fdebug-macro"]
     };
     compile_with_and_without_define(
         "recorded_defines.c",
