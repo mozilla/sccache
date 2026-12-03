@@ -62,8 +62,8 @@ which serves many connections at once:
 - **Framing**: 4-byte big-endian length prefix followed by a bincode-serialized payload.
 - **CLI side**: synchronous `ServerConnection`; calls `request()` which writes a
   `Request`, then reads a `Response`.
-- **Daemon side**: async `LengthDelimitedCodec` + `tokio_serde::Framed<BincodeCodec>`
- , driven by a Tower service.
+- **Daemon side**: async `LengthDelimitedCodec` + `tokio_serde::Framed<BincodeCodec>`,
+  driven by a Tower service.
 
 ---
 
@@ -146,31 +146,13 @@ allows unit tests to inject a mock command runner. In production the daemon uses
 
 `CCompilerHasher::generate_hash_key` drives the C/C++ cache key:
 
-1. Run the preprocessor (`CCompilerImpl::preprocess`, e.g. `gcc.rs`) to expand all
-   `#include`s and `#define`s.
-2. Hash the preprocessed output together with compiler path, version, and relevant flags.
-3. **Optional direct mode** (`preprocessor_cache_mode_config`): before preprocessing, consult
-   the *preprocessor cache*, a second store (disk only) keyed by the compiler digest,
-   arguments, environment and the input file (`preprocessor_cache_entry_hash_key`). An entry
-   records the digests of the included files, which are checked against the files on disk;
-   when they all match, the entry gives the object cache key and the preprocessor is not run.
-   See [Architecture.md](Architecture.md).
-
----
-
-## Storage backends
-
-`trait Storage` (`src/cache/storage.rs`) abstracts over all backends. Key methods:
-
-- `get(key) -> Cache` — returns `Hit(CacheRead)`, `Miss`, `Recache`, or `None`.
-- `put(key, CacheWrite) -> Duration` — stores a compiled result.
-- `get_preprocessor_cache_entry` / `put_preprocessor_cache_entry` — direct-mode side table.
-
-Backends (under `src/cache/`): local disk (`disk.rs`), S3, GCS, Redis, Memcached, Azure,
-GitHub Actions cache, WebDAV, Alibaba OSS, Tencent COS, and a read-only wrapper.
-`MultiLevelStorage` chains a fast local cache in front of a remote backend.
-`storage_from_config` selects the backend at daemon startup.
-
-Cache entries are zip archives (declared `Stored`, actually zstd-compressed blobs inside) built
-by `CacheWrite` / read back by `CacheRead` (`cache/cache_io.rs`).
-
+1. With direct mode enabled, look up the preprocessor cache first: on a hit, it
+   gives the object cache key and the preprocessor does not run. See
+   [Architecture.md](Architecture.md#direct-mode-preprocessor-cache).
+2. Otherwise, run the preprocessor (`CCompilerImpl::preprocess`, e.g. `gcc.rs`) to
+   expand all `#include`s and `#define`s.
+3. Hash the preprocessed output with the digest of the compiler executable, the
+   language, the arguments, the environment variables that affect the result, the
+   digests of extra input files such as profiles, the input file name and, when the
+   compiler uses an external assembler, the assembler's digest (`HashKeyParams` in
+   `c.rs`).
