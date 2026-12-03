@@ -51,6 +51,4 @@ pub use crate::cache::cache_io::*;
 pub use crate::cache::ipc_storage::IpcStorage;
 pub use crate::cache::lazy_disk_cache::*;
 pub use crate::cache::multilevel::MultiLevelStorage;
-#[allow(unused_imports)]
-pub use crate::cache::preprocessor_cache::*;
 pub use crate::cache::storage::*;
