@@ -84,9 +84,7 @@ fn read_only_fixture(stored: Stored) -> ReadOnlyFixture {
         }
         Stored::PreprocessorEntry => {
             runtime
-                .block_on(
-                    writer.put_preprocessor_cache_entry(KEY, PreprocessorCacheEntry::new()),
-                )
+                .block_on(writer.put_preprocessor_cache_entry(KEY, PreprocessorCacheEntry::new()))
                 .unwrap();
             dir.path()
                 .join("preprocessor")
