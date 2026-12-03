@@ -42,7 +42,7 @@ use std::process::{Command, Output, Stdio};
 use std::str;
 use std::time::{Duration, SystemTime};
 use test_case::test_case;
-use which::{which, which_in};
+use which::{which, which_in, which_in_all};
 
 mod harness;
 
@@ -1917,19 +1917,32 @@ fn test_clang_cache_whitespace_normalization(
     }
 }
 
+/// Find `name` in PATH, skipping wrappers like ccache's symlinks: run as the
+/// compiler, they run the next one in PATH, which can be an sccache symlink a
+/// test put there, and the two run each other forever.
+fn find_compiler_in_path(name: &str, cwd: &Path) -> Option<PathBuf> {
+    which_in_all(name, env::var_os("PATH"), cwd)
+        .ok()?
+        .find(|path| {
+            let real = path.canonicalize().unwrap_or_else(|_| path.clone());
+            !matches!(
+                real.file_stem().and_then(OsStr::to_str),
+                Some("ccache" | "sccache")
+            )
+        })
+}
+
 #[cfg(unix)]
 fn find_compilers() -> Vec<Compiler> {
     let cwd = env::current_dir().unwrap();
     COMPILERS
         .iter()
         .filter_map(|c| {
-            which_in(c, env::var_os("PATH"), &cwd)
-                .ok()
-                .map(|full_path| Compiler {
-                    name: c,
-                    exe: full_path.into(),
-                    env_vars: vec![],
-                })
+            find_compiler_in_path(c, &cwd).map(|full_path| Compiler {
+                name: c,
+                exe: full_path.into(),
+                env_vars: vec![],
+            })
         })
         .collect::<Vec<_>>()
 }
@@ -1974,13 +1987,11 @@ fn find_cuda_compilers() -> Vec<Compiler> {
         Ok(_) => candidates
             .iter()
             .filter_map(|c| {
-                which_in(c, env::var_os("PATH"), &cwd)
-                    .ok()
-                    .map(|full_path| Compiler {
-                        name: c,
-                        exe: full_path.into(),
-                        env_vars: vec![],
-                    })
+                find_compiler_in_path(c, &cwd).map(|full_path| Compiler {
+                    name: c,
+                    exe: full_path.into(),
+                    env_vars: vec![],
+                })
             })
             .collect::<Vec<_>>(),
         Err(_) => {
