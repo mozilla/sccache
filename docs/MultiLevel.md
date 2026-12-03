@@ -171,6 +171,12 @@ export SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY="all"
 ```
 Compilation succeeds only if all read-write levels succeed. Any write failure fails the compilation. **Best for critical environments** where cache consistency is mandatory.
 
+#### A second GCS bucket
+
+A GCS cache with `SCCACHE_GCS_FALLBACK_BUCKET` set gets the fallback bucket as
+a read-only level right after it, without listing it in the chain; see
+[Gcs.md](Gcs.md#fallback-bucket).
+
 #### Read-Only Levels
 
 Any level configured as read-only (e.g., `SCCACHE_LOCAL_RW_MODE=READ_ONLY`) is automatically skipped during writes, regardless of write policy:

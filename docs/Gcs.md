@@ -11,6 +11,27 @@ created and read within the GCS bucket, effectively creating a scope. To do that
 use the `SCCACHE_GCS_KEY_PREFIX` environment variable. This can be useful when
 sharing a bucket with another application.
 
+## Fallback bucket
+
+`SCCACHE_GCS_FALLBACK_BUCKET` names a second bucket to look up when an entry
+is not in `SCCACHE_GCS_BUCKET`, typically the bucket of another region when
+each region has its own. The fallback is always read-only: a hit there is
+copied into `SCCACHE_GCS_BUCKET`, and new entries are only written to
+`SCCACHE_GCS_BUCKET`. It has its own `SCCACHE_GCS_FALLBACK_KEY_PREFIX`,
+`SCCACHE_GCS_FALLBACK_CREDENTIALS_URL`, `SCCACHE_GCS_FALLBACK_KEY_PATH` and
+`SCCACHE_GCS_FALLBACK_SERVICE_ACCOUNT`, since another bucket may need other
+credentials.
+
+The two buckets form a [multi-level cache](MultiLevel.md), so
+`sccache --show-stats` reports each one separately. Both show as `(gcs)`: their
+location, which names the bucket, tells them apart. In an explicit
+`SCCACHE_MULTILEVEL_CHAIN`, the fallback comes right after `gcs`.
+
+In the configuration file, the fallback is a `[cache.gcs.fallback]` table with
+`bucket`, and optionally `key_prefix`, `cred_path`, `service_account` and
+`credential_url`. It has no `rw_mode`, since it is always read-only, and no
+fallback of its own.
+
 ## Credentials
 
 Sccache is able to load credentials from various sources. Including:
