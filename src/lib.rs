@@ -84,8 +84,6 @@ fn exit(code: i32) -> ! {
 }
 
 pub fn main() {
-    init_logging();
-
     let command = match cmdline::try_parse() {
         Ok(cmd) => cmd,
         Err(e) => match e.downcast::<clap::error::Error>() {
@@ -105,6 +103,11 @@ pub fn main() {
         },
     };
 
+    if let Err(e) = init_logging(&command) {
+        eprintln!("sccache: error: {}", e);
+        exit(2);
+    }
+
     exit(match commands::run_command(command) {
         Ok(s) => s,
         Err(e) => {
@@ -117,7 +120,7 @@ pub fn main() {
     });
 }
 
-fn init_logging() {
+fn init_logging(command: &cmdline::Command) -> anyhow::Result<()> {
     if env::var(LOGGING_ENV).is_ok() {
         let mut builder = env_logger::Builder::from_env(LOGGING_ENV);
 
@@ -126,9 +129,20 @@ fn init_logging() {
             builder.format_timestamp_millis();
         }
 
-        match builder.try_init() {
-            Ok(_) => (),
-            Err(e) => panic!("Failed to initialize logging: {:?}", e),
+        // A compiler wrapper (`sccache <compiler> ...`) shares stderr with the
+        // wrapped compiler, and build tools such as libtool treat anything on
+        // stderr from a feature probe as a failure. SCCACHE_ERROR_LOG moves the
+        // client's records to that file, as it already does for the server.
+        if matches!(command, cmdline::Command::Compile { .. })
+            && env::var("SCCACHE_ERROR_LOG").is_ok_and(|path| !path.is_empty())
+        {
+            let file = commands::create_error_log()?;
+            builder.target(env_logger::Target::Pipe(Box::new(file)));
         }
+
+        builder
+            .try_init()
+            .map_err(|e| anyhow::anyhow!("Failed to initialize logging: {e:?}"))?;
     }
+    Ok(())
 }

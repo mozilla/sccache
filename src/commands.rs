@@ -157,7 +157,7 @@ fn redirect_stderr(f: File) {
 }
 
 /// Create the log file and return an error if cannot be created
-fn create_error_log() -> Result<File> {
+pub(crate) fn create_error_log() -> Result<File> {
     trace!("Create the log file");
     let name = match env::var("SCCACHE_ERROR_LOG") {
         Ok(filename) if !filename.is_empty() => filename,
