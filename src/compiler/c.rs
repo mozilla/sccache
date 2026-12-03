@@ -48,7 +48,7 @@ use std::sync::{Arc, LazyLock};
 use crate::errors::*;
 
 use super::preprocessor_cache::PreprocessorCacheEntry;
-use super::{CacheControl, compiler::UncacheableCompile, gcc_modules};
+use super::{CacheControl, gcc_modules};
 
 /// A generic implementation of the `Compiler` trait for C/C++ compilers.
 #[derive(Clone)]
@@ -534,11 +534,12 @@ where
                 &cwd,
                 &env_vars,
                 pool,
+                &basedirs,
             )
             .await
             .map_err(|e| {
                 debug!("Cannot scan GCC modules: {e:#}");
-                UncacheableCompile(self.executable.clone())
+                gcc_modules::GccModuleScanFailed(self.executable.clone())
             })?;
             extra_hashes.push(digest);
             (output.stdout, output.stderr, HashMap::new())

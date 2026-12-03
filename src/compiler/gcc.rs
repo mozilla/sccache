@@ -398,7 +398,8 @@ where
             }
             Some(ModuleOnlyFlag) => module_only_flag = true,
             Some(GccModuleFlag) | Some(GccModuleMapper(_)) => {
-                let flag = arg.flag_str().unwrap();
+                let flag = arg.flag_str().expect("Can't be Argument::Raw/UnknownFlag");
+
                 if kind != CCompilerKind::Gcc {
                     cannot_cache!(flag);
                 }
@@ -2845,6 +2846,14 @@ mod test {
                 parse_arguments_(stringvec!["-c", "foo.cpp", "-fmodules-ts", flag], true)
             );
         }
+    }
+
+    #[test]
+    fn test_gcc_does_not_accept_clang_module_language() {
+        assert_eq!(
+            CompilerArguments::CannotCache("-x", None),
+            parse_arguments_(stringvec!["-c", "-x", "c++-module", "foo.cppm"], true)
+        );
     }
 
     #[test]

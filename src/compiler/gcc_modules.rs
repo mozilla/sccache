@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::c::{ArtifactDescriptor, CCompilerKind, ParsedArguments};
+use super::c::{ArtifactDescriptor, CCompilerKind, ParsedArguments, hash_arguments};
 use super::gcc::{language_to_gcc_arg, preprocess_cmd};
 use crate::errors::*;
 use crate::mock_command::CommandCreatorSync;
@@ -11,9 +11,21 @@ use object::{Object as _, ObjectSection as _};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::process;
+
+#[derive(Debug)]
+pub(super) struct GccModuleScanFailed(pub PathBuf);
+
+impl fmt::Display for GccModuleScanFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GCC module dependencies could not be determined")
+    }
+}
+
+impl std::error::Error for GccModuleScanFailed {}
 
 pub(super) fn enabled(args: &ParsedArguments) -> bool {
     matches!(
@@ -33,6 +45,8 @@ pub(super) fn module_only(args: &ParsedArguments) -> bool {
 }
 
 pub(super) fn is_file_mapper(value: &OsStr) -> bool {
+    // colon indicates a (possible) remote mapper
+    // this does reject Windows drive letters, but most cases (e.g. CMake) are unaffected
     value.to_str().is_some_and(|s| {
         !s.is_empty() && !s.starts_with(['|', '<', '=', ':']) && !s.contains(['?', ':'])
     })
@@ -134,6 +148,7 @@ impl Mapper {
         &self,
         cwd: &Path,
         mut paths: Vec<PathBuf>,
+        direct: &HashMap<String, PathBuf>,
         digest: &mut HashToDigest<'_>,
     ) -> Result<()> {
         let mut seen = HashSet::new();
@@ -163,10 +178,13 @@ impl Mapper {
                         is_named_module(name) && !stored.is_empty(),
                         "unsupported GCC CMI import"
                     );
-                    paths.push(self.root.join(stored));
-                    if let Some(mapped) = self.paths.as_ref().and_then(|paths| paths.get(name)) {
-                        paths.push(self.root.join(mapped));
-                    }
+
+                    paths.push(
+                        direct
+                            .get(name)
+                            .cloned()
+                            .unwrap_or_else(|| self.root.join(stored)),
+                    );
                 }
             }
         }
@@ -181,17 +199,23 @@ pub(super) async fn scan<T: CommandCreatorSync>(
     cwd: &Path,
     env_vars: &[(OsString, OsString)],
     pool: &tokio::runtime::Handle,
+    basedirs: &[Vec<u8>],
 ) -> Result<(process::Output, String)> {
     let temp = tempfile::tempdir()?;
     let deps = temp.path().join("modules.json");
     let make_deps = temp.path().join("source.d");
     let obj = args.outputs["obj"].path.clone();
     let mut digest = Digest::new();
-    let mut hash = HashToDigest {
-        digest: &mut digest,
-    };
-
-    (cwd, &args.input, &obj, &args.dependency_args).hash(&mut hash);
+    hash_arguments(
+        &mut digest,
+        &[
+            cwd.into(),
+            args.input.as_os_str().into(),
+            obj.as_os_str().into(),
+        ],
+        basedirs,
+    );
+    hash_arguments(&mut digest, &args.dependency_args, basedirs);
     let mapper = if let Some(file) = args
         .common_args
         .iter()
@@ -201,7 +225,10 @@ pub(super) async fn scan<T: CommandCreatorSync>(
         let path = cwd.join(file);
         ensure!(fs::metadata(&path)?.is_file(), "not a GCC mapper file");
         let contents = fs::read_to_string(path)?;
-        contents.hash(&mut hash);
+        // Mapped filenames can be embedded into a CMI and used by later imports.
+        contents.hash(&mut HashToDigest {
+            digest: &mut digest,
+        });
         Mapper::from_file(&contents)?
     } else {
         Mapper {
@@ -211,7 +238,11 @@ pub(super) async fn scan<T: CommandCreatorSync>(
     };
     let mut scan_args = args.clone();
 
-    scan_args.dependency_args = vec!["-MD".into(), "-MF".into(), make_deps.into_os_string()];
+    scan_args.dependency_args = vec![
+        "-MD".into(),
+        "-MF".into(),
+        make_deps.clone().into_os_string(),
+    ];
     scan_args.common_args.extend([
         "-fdeps-format=p1689r5".into(),
         joined_arg("-fdeps-file=", deps.as_os_str()),
@@ -232,6 +263,20 @@ pub(super) async fn scan<T: CommandCreatorSync>(
         language_to_gcc_arg,
     );
     let output = run_input_output(cmd, None).await?;
+    if !basedirs.is_empty() && args.outputs.contains_key("gcc-depfile") {
+        // The cached depfile is replayed verbatim. Keep its target and prerequisite
+        // spellings in the key so it cannot refer to a different checkout.
+        let mut hash = HashToDigest {
+            digest: &mut digest,
+        };
+        fs::read(make_deps)?.hash(&mut hash);
+        obj.hash(&mut hash);
+        for pair in args.dependency_args.windows(2) {
+            if pair[0] == "-MT" || pair[0] == "-MQ" {
+                pair[1].hash(&mut hash);
+            }
+        }
+    }
     let rules: Scan = serde_json::from_slice(&fs::read(deps)?)?;
     ensure!(rules.version == 0, "unknown GCC module scan version");
     let [rule] = rules.rules.as_slice() else {
@@ -242,11 +287,14 @@ pub(super) async fn scan<T: CommandCreatorSync>(
         [module] => Some(mapper.path(module.name()?)?),
         _ => bail!("unexpected GCC module outputs"),
     };
-    let imports: Vec<_> = rule
-        .requires
-        .iter()
-        .map(|m| mapper.path(m.name()?))
-        .collect::<Result<_>>()?;
+    let mut imports = Vec::with_capacity(rule.requires.len());
+    let mut direct = HashMap::with_capacity(rule.requires.len());
+    for require in &rule.requires {
+        let name = require.name()?;
+        let path = mapper.path(name)?;
+        imports.push(path.clone());
+        direct.insert(name.to_owned(), path);
+    }
     if let Some(path) = &module {
         ensure!(
             !imports.contains(path) && !args.outputs.values().any(|o| o.path == *path),
@@ -262,6 +310,7 @@ pub(super) async fn scan<T: CommandCreatorSync>(
             mapper.hash_imports(
                 &cwd,
                 imports,
+                &direct,
                 &mut HashToDigest {
                     digest: &mut digest,
                 },
@@ -376,13 +425,16 @@ mod test {
     #[test]
     fn transitive_cmi_contents_change_key() {
         let temp = tempfile::tempdir().unwrap();
-        let mapper = Mapper::from_file("bridge bridge.gcm\n").unwrap();
+        let mapper = Mapper::from_file("bridge bridge.gcm\nbase mapped.gcm\n").unwrap();
         let write = |name, readme: &[u8]| write_cmi(&temp.path().join(name), readme);
-        let hash = || {
+        let hash = |direct: HashMap<String, PathBuf>| {
             let mut digest = Digest::new();
+            let mut imports = vec![mapper.path("bridge").unwrap()];
+            imports.extend(direct.values().cloned());
             mapper.hash_imports(
                 temp.path(),
-                vec![mapper.path("bridge").unwrap()],
+                imports,
+                &direct,
                 &mut HashToDigest {
                     digest: &mut digest,
                 },
@@ -393,11 +445,96 @@ mod test {
             "bridge.gcm",
             b"GNU C++ primary interface\0export: base base.gcm\0",
         );
-        assert!(hash().is_err());
+        assert!(hash(HashMap::new()).is_err());
         write("base.gcm", b"GNU C++ primary interface\0source: old.cpp\0");
-        let old = hash().unwrap();
+        let old = hash(HashMap::new()).unwrap();
         write("base.gcm", b"GNU C++ primary interface\0source: new.cpp\0");
-        assert_ne!(hash().unwrap(), old);
+        assert_ne!(hash(HashMap::new()).unwrap(), old);
+        let direct = HashMap::from([("base".into(), mapper.path("base").unwrap())]);
+        assert!(hash(direct.clone()).is_err());
+        write(
+            "mapped.gcm",
+            b"GNU C++ primary interface\0source: mapped.cpp\0",
+        );
+        let mapped = hash(direct.clone()).unwrap();
+        fs::remove_file(temp.path().join("base.gcm")).unwrap();
+        assert_eq!(hash(direct).unwrap(), mapped);
+    }
+
+    #[test]
+    fn basedirs_share_module_keys_but_not_checkout_specific_depfiles() {
+        const REPORT: &str = r#"{"version":0,"rules":[{"provides":[{"logical-name":"m"}]}]}"#;
+        let runtime = single_threaded_runtime();
+        runtime.block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let pool = runtime.handle();
+            let gcc = gcc(temp.path(), pool).await;
+            let storage = storage(temp.path(), pool);
+            for (with_basedirs, depfile, expected_match) in [
+                (false, false, false),
+                (true, false, true),
+                (true, true, false),
+            ] {
+                let mut keys = Vec::new();
+                for tree in ["first", "second"] {
+                    let cwd = temp.path().join(tree);
+                    fs::create_dir_all(&cwd).unwrap();
+                    let source = cwd.join("source.cppm");
+                    let creator = new_creator();
+                    let mut args = ovec!["-std=c++20", "-fmodules-ts", "-c"];
+                    args.extend([
+                        source.clone().into_os_string(),
+                        "-o".into(),
+                        cwd.join("source.o").into_os_string(),
+                    ]);
+                    if depfile {
+                        args.push("-MD".into());
+                    }
+                    let env = if with_basedirs {
+                        vec![("SCCACHE_BASEDIRS".into(), cwd.clone().into_os_string())]
+                    } else {
+                        vec![]
+                    };
+                    let CompilerArguments::Ok(mut hasher) = gcc.parse_arguments(&args, &cwd, &env)
+                    else {
+                        panic!("expected cacheable module compilation");
+                    };
+                    next_command_calls(&creator, move |args| {
+                        let json = args
+                            .iter()
+                            .find_map(|arg| arg.split_prefix("-fdeps-file="))
+                            .unwrap();
+                        fs::write(json, REPORT)?;
+                        let make = args.windows(2).find(|args| args[0] == "-MF").unwrap();
+                        fs::write(&make[1], format!("source.o: {}\n", source.display()))?;
+                        Ok(MockChild::new(
+                            exit_status(0),
+                            format!("# 1 \"{}\"\nexport module m;\n", source.display()),
+                            "",
+                        ))
+                    });
+                    let result = hasher
+                        .generate_hash_key(
+                            &creator,
+                            cwd,
+                            env,
+                            false,
+                            pool,
+                            false,
+                            storage.clone(),
+                            CacheControl::Default,
+                        )
+                        .await
+                        .unwrap();
+                    keys.push(result.key);
+                }
+                assert_eq!(
+                    keys[0] == keys[1],
+                    expected_match,
+                    "basedirs: {with_basedirs}, depfile: {depfile}"
+                );
+            }
+        });
     }
 
     #[test_case(false; "default_mapper")]
