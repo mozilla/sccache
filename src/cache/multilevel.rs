@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cache::disk::DiskCache;
 use crate::cache::{Cache, CacheMode, CacheStorage, CacheWrite, Storage};
-use crate::cache::{PreprocessorCacheStorage, build_single_cache};
+use crate::cache::{PreprocessorCacheStorage, build_single_cache, gcs_fallback_storage};
 use crate::compiler::PreprocessorCacheEntry;
 use crate::config::{Config, PreprocessorCacheModeConfig, WriteErrorPolicy};
 use crate::errors::*;
@@ -436,6 +436,12 @@ impl MultiLevelStorage {
                         })?;
                 storages.push(storage);
                 trace!("Added cache level: {}", level_name);
+                if let Some(fallback) =
+                    gcs_fallback_storage(&cache_type, &config.basedirs, config.skip_cache_check)?
+                {
+                    storages.push(fallback);
+                    trace!("Added the fallback level of: {}", level_name);
+                }
             }
         }
 
