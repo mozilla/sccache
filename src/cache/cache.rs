@@ -14,8 +14,6 @@
 
 #[cfg(feature = "azure")]
 use crate::cache::azure::AzureBlobCache;
-#[cfg(feature = "memcached")]
-use crate::cache::backend_backoff::BackoffStorage;
 #[cfg(feature = "cos")]
 use crate::cache::cos::COSCache;
 use crate::cache::disk::DiskCache;
@@ -23,6 +21,7 @@ use crate::cache::disk::DiskCache;
 use crate::cache::gcs::GCSCache;
 #[cfg(feature = "gha")]
 use crate::cache::gha::GHACache;
+#[cfg(feature = "memcached")]
 use crate::cache::memcached::MemcachedCache;
 use crate::cache::multilevel::MultiLevelStorage;
 #[cfg(feature = "oss")]
@@ -319,11 +318,15 @@ pub fn storage_from_config(
             gcs_fallback_storage(cache_type, &config.basedirs, config.skip_cache_check)?
         {
             debug!("Adding the gcs fallback as a second cache level");
-            return Ok(BackoffStorage::chain_level(Arc::new(
-                MultiLevelStorage::new(vec![storage, fallback]),
-            )));
+            return Ok(crate::cache::backend_backoff::BackoffStorage::chain_level(
+                Arc::new(MultiLevelStorage::new(vec![storage, fallback])),
+            ));
         }
-        return Ok(BackoffStorage::standalone(storage));
+        // A standalone backend bounds its own reads and carries the per-level
+        // backoff gate (the degenerate one-level chain).
+        return Ok(crate::cache::backend_backoff::BackoffStorage::standalone(
+            storage,
+        ));
     }
 
     // No remote cache configured - use disk cache only
