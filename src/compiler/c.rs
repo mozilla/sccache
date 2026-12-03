@@ -1579,6 +1579,7 @@ static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
         "WATCHOS_DEPLOYMENT_TARGET",
         "SDKROOT",
         "CCC_OVERRIDE_OPTIONS",
+        crate::dtlto::INPUTS_DIGEST_VAR,
     ]
     .iter()
     .map(OsStr::new)
