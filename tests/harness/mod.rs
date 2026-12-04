@@ -541,13 +541,14 @@ impl DistSystem {
         wait_for(
             || {
                 let status = self.get_scheduler_status();
-                if let SchedulerStatusResult {
-                    num_servers: 1,
-                    num_cpus: _,
-                    in_progress: 0,
-                    servers: _,
-                } = &status
-                {
+                if matches!(
+                    status,
+                    SchedulerStatusResult {
+                        num_servers: 1,
+                        in_progress: 0,
+                        ..
+                    }
+                ) {
                     Ok(())
                 } else {
                     Err(format!("{:?}", status))
