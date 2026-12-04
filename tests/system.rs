@@ -2249,7 +2249,6 @@ fn probe_dtlto_toolchain(clang: PathBuf) -> Option<(PathBuf, PathBuf)> {
 /// though `b.o` is the same; and the per-link names lld gives the index files
 /// must not get in the way of hits.
 #[test]
-#[serial]
 #[cfg(unix)]
 fn test_thinlto_backend_compiles() {
     let _ = env_logger::try_init();

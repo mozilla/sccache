@@ -8,7 +8,7 @@ use anyhow::Result;
 use assert_cmd::prelude::*;
 use fs_err as fs;
 use helpers::sccache_command;
-#[cfg(any(feature = "gcs", feature = "s3"))]
+#[cfg(any(unix, feature = "gcs", feature = "s3"))]
 use helpers::stop_sccache;
 use predicates::prelude::*;
 use std::path::Path;
@@ -131,7 +131,7 @@ fn test_s3_invalid_args() -> Result<()> {
 fn dtlto_cmd(tempdir: &Path, jobs: &str) -> Result<Command> {
     let jobs_file = tempdir.join("jobs.json");
     fs::write(&jobs_file, jobs)?;
-    let mut cmd = Command::new(SCCACHE_BIN.as_os_str());
+    let mut cmd = sccache_command();
     cmd.arg("--dtlto")
         .arg(jobs_file)
         .env("SCCACHE_CONF", tempdir.join("missing-config"))
@@ -141,14 +141,13 @@ fn dtlto_cmd(tempdir: &Path, jobs: &str) -> Result<Command> {
 }
 
 #[test]
-#[serial]
 fn test_dtlto_bad_jobs() -> Result<()> {
     let tempdir = tempfile::tempdir()?;
     dtlto_cmd(tempdir.path(), "not json")?
         .assert()
         .failure()
         .stderr(predicate::str::contains("failed to read DTLTO jobs"));
-    Command::new(SCCACHE_BIN.as_os_str())
+    sccache_command()
         .arg("--dtlto")
         .arg(tempdir.path().join("missing.json"))
         .assert()
@@ -195,7 +194,7 @@ fn failing_cc(dir: &Path) -> Result<Option<std::path::PathBuf>> {
 /// The `(hits, misses)` of C/C++ compilations since the stats were zeroed.
 #[cfg(unix)]
 fn c_cache_stats() -> Result<(u64, u64)> {
-    let output = Command::new(SCCACHE_BIN.as_os_str())
+    let output = sccache_command()
         .args(["--show-stats", "--stats-format=json"])
         .output()?;
     let stats: serde_json::Value = serde_json::from_slice(&output.stdout)?;
@@ -210,7 +209,6 @@ fn c_cache_stats() -> Result<(u64, u64)> {
 /// A failing job fails the command with its exit code, and no job after it
 /// starts.
 #[test]
-#[serial]
 #[cfg(unix)]
 fn test_dtlto_failing_job_stops_the_queue() -> Result<()> {
     let tempdir = tempfile::tempdir()?;
@@ -254,7 +252,6 @@ fn test_dtlto_failing_job_stops_the_queue() -> Result<()> {
 /// The files a job lists in `inputs` after its module and index (the modules
 /// it imports from), and the common inputs, are part of the cache key.
 #[test]
-#[serial]
 #[cfg(unix)]
 fn test_dtlto_inputs_are_hashed() -> Result<()> {
     let tempdir = tempfile::tempdir()?;
@@ -274,10 +271,7 @@ fn test_dtlto_inputs_are_hashed() -> Result<()> {
     })
     .to_string();
     let run = |expected: (u64, u64)| -> Result<()> {
-        Command::new(SCCACHE_BIN.as_os_str())
-            .arg("--zero-stats")
-            .assert()
-            .success();
+        sccache_command().arg("--zero-stats").assert().success();
         dtlto_cmd(dir, &jobs)?.assert().success();
         assert_eq!(expected, c_cache_stats()?);
         Ok(())
