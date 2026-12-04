@@ -364,7 +364,7 @@ impl DistSystem {
         wait_for_http(scheduler_url, Duration::from_millis(100), MAX_STARTUP_WAIT);
         wait_for(
             || {
-                let status = self.get_scheduler_status();
+                let status = self.scheduler_status();
                 if matches!(
                     status,
                     SchedulerStatusResult {
@@ -540,7 +540,7 @@ impl DistSystem {
         wait_for_http(url, Duration::from_millis(100), MAX_STARTUP_WAIT);
         wait_for(
             || {
-                let status = self.get_scheduler_status();
+                let status = self.scheduler_status();
                 if matches!(
                     status,
                     SchedulerStatusResult {
@@ -564,7 +564,7 @@ impl DistSystem {
         HTTPUrl::from_url(reqwest::Url::parse(&url).unwrap())
     }
 
-    pub fn get_scheduler_status(&self) -> SchedulerStatusResult {
+    pub fn scheduler_status(&self) -> SchedulerStatusResult {
         let res = reqwest::blocking::get(dist::http::urls::scheduler_status(
             &self.scheduler_url().to_url(),
         ))

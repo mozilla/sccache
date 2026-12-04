@@ -258,7 +258,7 @@ fn test_dist_scheduler_status_servers() {
     system.add_scheduler();
     system.add_server();
 
-    let status = system.get_scheduler_status();
+    let status = system.scheduler_status();
     assert_eq!(status.num_servers, 1);
     assert!(status.num_cpus > 0);
     assert_eq!(status.in_progress, 0);
