@@ -264,10 +264,7 @@ mod toolchain_imp {
 
     fn soname_link(resolved: &Path, soname: Option<&str>) -> Option<(PathBuf, PathBuf)> {
         let soname = soname?;
-        if soname.is_empty() || soname.contains('/') || soname.contains('\\') {
-            return None;
-        }
-        if resolved.file_name() == Some(OsStr::new(soname)) {
+        if soname.contains('/') || resolved.file_name() == Some(OsStr::new(soname)) {
             return None;
         }
         Some((resolved.with_file_name(soname), resolved.to_path_buf()))
@@ -489,6 +486,7 @@ mod toolchain_imp {
         let libc = parse_ldd_output(same);
         assert_eq!(libc[0].soname.as_deref(), Some("libc.so.6"));
         assert!(soname_link(&libc[0].path, libc[0].soname.as_deref()).is_none());
+        assert!(soname_link(&libs[0].path, Some("sub/libzstd.so.1")).is_none());
 
         let dir = tempfile::tempdir().unwrap();
         let lib = dir.path().join("libzstd.so.1.5.7");
