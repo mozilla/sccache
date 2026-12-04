@@ -49,18 +49,14 @@ fn config_with_dist_auth(
     auth_config: sccache::config::DistAuth,
 ) -> sccache::config::FileConfig {
     sccache::config::FileConfig {
-        cache: Default::default(),
         dist: sccache::config::DistConfig {
             auth: auth_config,
-            scheduler_url: None,
             cache_dir: tmpdir.join("unused-cache"),
-            toolchains: vec![],
             toolchain_cache_size: 0,
             rewrite_includes_only: true,
+            ..Default::default()
         },
-        server_startup_timeout_ms: None,
-        basedirs: vec![],
-        client_side_mode: false,
+        ..Default::default()
     }
 }
 

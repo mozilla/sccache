@@ -1986,10 +1986,7 @@ fn config_overrides() {
             }),
             ..Default::default()
         },
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
-        basedirs: vec![],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     assert_eq!(
@@ -2064,11 +2061,8 @@ fn config_basedirs_overrides() {
     };
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["C:/file/basedir".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
@@ -2084,11 +2078,8 @@ fn config_basedirs_overrides() {
     };
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["C:/file/basedir".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
@@ -2104,11 +2095,8 @@ fn config_basedirs_overrides() {
     };
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["C:/file/basedir".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
@@ -2123,13 +2111,7 @@ fn config_basedirs_overrides() {
         ..Default::default()
     };
 
-    let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
-        basedirs: vec![],
-        client_side_mode: false,
-    };
+    let file_conf = FileConfig::default();
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
     assert!(config.basedirs.is_empty());
@@ -2148,11 +2130,8 @@ fn config_basedirs_overrides() {
     };
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["/file/basedir".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
@@ -2168,11 +2147,8 @@ fn config_basedirs_overrides() {
     };
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["/file/basedir".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
@@ -2188,11 +2164,8 @@ fn config_basedirs_overrides() {
     };
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["/file/basedir".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
@@ -2207,13 +2180,7 @@ fn config_basedirs_overrides() {
         ..Default::default()
     };
 
-    let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
-        basedirs: vec![],
-        client_side_mode: false,
-    };
+    let file_conf = FileConfig::default();
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
     assert!(config.basedirs.is_empty());
@@ -2225,13 +2192,7 @@ fn config_basedirs_overrides() {
         ..Default::default()
     };
 
-    let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
-        basedirs: vec![],
-        client_side_mode: false,
-    };
+    let file_conf = FileConfig::default();
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
     assert!(config.basedirs.is_empty());
@@ -2473,13 +2434,7 @@ fn test_env_basedirs_with_spaces() {
         ]
     );
     // The lead to trailing spaces are preserved and server fails to start
-    let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
-        basedirs: vec![],
-        client_side_mode: false,
-    };
+    let file_conf = FileConfig::default();
     Config::from_env_and_file_configs(env_conf, file_conf)
         .expect_err("Should fail due to non-absolute path");
 }
@@ -2503,13 +2458,7 @@ fn test_env_basedirs_with_spaces() {
         ]
     );
     // The lead to trailing spaces are preserved and server fails to start
-    let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
-        basedirs: vec![],
-        client_side_mode: false,
-    };
+    let file_conf = FileConfig::default();
     Config::from_env_and_file_configs(env_conf, file_conf)
         .expect_err("Should fail due to non-absolute path");
 }
@@ -3447,9 +3396,7 @@ size = "7g"
                 toolchain_cache_size: 5 * 1024 * 1024 * 1024,
                 ..Default::default()
             },
-            server_startup_timeout_ms: None,
-            basedirs: vec![],
-            client_side_mode: false,
+            ..Default::default()
         }
     );
 }
@@ -3499,11 +3446,8 @@ fn test_integration_config_normalizes_and_strips() {
     };
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["/home/user/project".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
@@ -3536,11 +3480,8 @@ fn test_integration_normalized_path_with_double_slashes() {
     };
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["/home//user///project/".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
@@ -3569,11 +3510,8 @@ fn test_integration_windows_path_normalization() {
     };
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["C:\\Users\\Test\\Project".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
@@ -3603,11 +3541,8 @@ fn test_integration_cow_borrowed_when_no_match() {
     };
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["/home/user/project".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
@@ -3636,13 +3571,7 @@ fn test_integration_cow_borrowed_when_empty_basedirs() {
         ..Default::default()
     };
 
-    let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
-        basedirs: vec![],
-        client_side_mode: false,
-    };
+    let file_conf = FileConfig::default();
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
     assert!(config.basedirs.is_empty());
@@ -3670,11 +3599,8 @@ fn test_integration_multiple_basedirs_longest_match() {
     };
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["/home/user".to_string(), "/home/user/project".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
@@ -3708,11 +3634,8 @@ fn test_integration_paths_with_dots_normalized() {
     };
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["/home/user/./project/../project".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
@@ -3742,11 +3665,8 @@ fn test_integration_windows_mixed_slashes() {
     };
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["C:\\Users\\test\\project".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
