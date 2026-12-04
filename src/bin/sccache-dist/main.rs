@@ -3,6 +3,7 @@ extern crate log;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
+use itertools::Itertools;
 use rand::{RngCore, rngs::OsRng};
 use sccache::config::{
     INSECURE_DIST_CLIENT_TOKEN, scheduler as scheduler_config, server as server_config,
@@ -777,6 +778,7 @@ impl SchedulerIncoming for Scheduler {
                 num_cpus: details.num_cpus,
                 in_progress: details.jobs_assigned.len(),
             })
+            .sorted_by(|a, b| a.address.cmp(&b.address))
             .collect();
 
         Ok(SchedulerStatusResult {
@@ -921,6 +923,30 @@ mod scheduler_tests {
         fn verify_token(&self, _job_id: JobId, _token: &str) -> Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn status_servers_are_sorted_by_address() {
+        let scheduler = Scheduler::new();
+        let addresses = ["127.0.0.1:10503", "127.0.0.1:10501", "127.0.0.1:10502"];
+
+        for address in addresses {
+            scheduler
+                .handle_heartbeat_server(
+                    address.parse().unwrap(),
+                    ServerNonce::new(),
+                    1,
+                    Box::new(TestJobAuthorizer),
+                )
+                .unwrap();
+        }
+
+        let status = scheduler.handle_status().unwrap();
+        let addresses: Vec<_> = status.servers.iter().map(|s| s.address.as_str()).collect();
+        assert_eq!(
+            addresses,
+            ["127.0.0.1:10501", "127.0.0.1:10502", "127.0.0.1:10503"]
+        );
     }
 
     struct ReapDuringAssign<'a> {
