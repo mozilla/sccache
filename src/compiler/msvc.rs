@@ -878,6 +878,8 @@ pub fn parse_arguments(
                 | Some(ClangModuleOutput(_))
                 | Some(ExtraHashFileClangModuleFile(_))
                 | Some(ModuleOnlyFlag)
+                | Some(GccModuleFlag)
+                | Some(GccModuleMapper(_))
                 | Some(IntegratedAs)
                 | Some(NoIntegratedAs)
                 | Some(ThinLtoIndex(_))
