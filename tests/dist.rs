@@ -258,14 +258,6 @@ fn test_dist_scheduler_status_servers() {
     system.add_scheduler();
     system.add_server();
 
-    let sccache_cfg = dist_test_sccache_client_cfg(tmpdir, system.scheduler_url());
-    let sccache_cfg_path = tmpdir.join("sccache-cfg.json");
-    write_json_cfg(tmpdir, "sccache-cfg.json", &sccache_cfg);
-    let sccache_cached_cfg_path = tmpdir.join("sccache-cached-cfg");
-
-    stop_local_daemon();
-    start_local_daemon(&sccache_cfg_path, &sccache_cached_cfg_path);
-
     let status = system.get_scheduler_status();
     assert_eq!(status.num_servers, 1);
     assert!(status.num_cpus > 0);
