@@ -459,10 +459,7 @@ mod test {
             .unwrap();
 
         // Use disk cache.
-        let mut config = Config {
-            cache: None,
-            ..Default::default()
-        };
+        let mut config = Config::default();
 
         let tempdir = tempfile::Builder::new()
             .prefix("sccache_test_rust_cargo")
