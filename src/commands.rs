@@ -36,7 +36,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
 use std::time::Duration;
@@ -139,25 +139,36 @@ fn run_server_process(startup_timeout: Option<Duration>) -> Result<ServerStartup
 #[cfg(not(windows))]
 fn redirect_stderr(f: File) {
     use libc::dup2;
-    use std::os::unix::io::IntoRawFd;
-    // Ignore errors here.
+    // Ignore errors here. Closing `f` keeps rotated error logs from leaking.
     unsafe {
-        dup2(f.into_raw_fd(), 2);
+        dup2(f.as_raw_fd(), 2);
     }
 }
 
 #[cfg(windows)]
 fn redirect_stderr(f: File) {
     use std::os::windows::io::IntoRawHandle;
-    use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, SetStdHandle};
-    // Ignore errors here.
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, SetStdHandle};
+    // Ignore errors here. Closing the old handle keeps rotated error logs from leaking.
     unsafe {
-        SetStdHandle(STD_ERROR_HANDLE, f.into_raw_handle() as _);
+        let previous = GetStdHandle(STD_ERROR_HANDLE);
+        if SetStdHandle(STD_ERROR_HANDLE, f.into_raw_handle() as _) != 0
+            && previous != 0
+            && previous != INVALID_HANDLE_VALUE
+        {
+            CloseHandle(previous);
+        }
     }
 }
 
-/// Create the log file and return an error if cannot be created
-pub(crate) fn create_error_log() -> Result<File> {
+/// How often the running server checks whether the error log has outgrown
+/// `error_log_max_size`.
+const ERROR_LOG_SIZE_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Create the log file and return it with its absolute path, or an error if
+/// it cannot be created.
+pub(crate) fn create_error_log() -> Result<(File, PathBuf)> {
     trace!("Create the log file");
     let name = match env::var("SCCACHE_ERROR_LOG") {
         Ok(filename) if !filename.is_empty() => filename,
@@ -172,7 +183,56 @@ pub(crate) fn create_error_log() -> Result<File> {
             bail!("Cannot open/write log file '{}'", name);
         }
     };
-    Ok(f)
+    let path = std::path::absolute(&name)
+        .with_context(|| format!("Cannot resolve log file path '{}'", name))?;
+    Ok((f, path))
+}
+
+/// If the error log at `path` is larger than `max_size` bytes, move it to
+/// `<path>.1`, replacing any earlier one, and return a fresh log at `path`.
+fn rotate_error_log_if_oversized(path: &Path, max_size: u64) -> io::Result<Option<File>> {
+    if std::fs::metadata(path)?.len() <= max_size {
+        return Ok(None);
+    }
+    std::fs::rename(path, path.with_added_extension("1"))?;
+    let f = OpenOptions::new().create(true).append(true).open(path)?;
+    Ok(Some(f))
+}
+
+/// Enforce `max_size` on the error log: once immediately, so a log left
+/// behind by a previous server is rotated before this one writes to it, and
+/// then periodically from a background thread for as long as the server runs.
+/// The server is already daemonized when this runs, so failures only warn.
+fn start_error_log_size_limiter(
+    path: PathBuf,
+    max_size: u64,
+    interval: Duration,
+    redirect: impl Fn(File) + Send + 'static,
+) {
+    let enforce = move || match rotate_error_log_if_oversized(&path, max_size) {
+        Ok(Some(f)) => {
+            redirect(f);
+            warn!(
+                "error log exceeded the configured maximum size ({max_size} bytes); \
+                 previous contents moved to {}",
+                path.with_added_extension("1").display()
+            );
+        }
+        Ok(None) => {}
+        Err(e) => warn!("failed to check/rotate error log: {e}"),
+    };
+    enforce();
+    let spawned = std::thread::Builder::new()
+        .name("error-log-size-limiter".to_owned())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(interval);
+                enforce();
+            }
+        });
+    if let Err(e) = spawned {
+        warn!("failed to spawn error log size limiter thread, the log will not be capped: {e}");
+    }
 }
 
 /// If `SCCACHE_ERROR_LOG` is set, redirect stderr to it.
@@ -881,7 +941,7 @@ pub fn run_command(cmd: Command) -> Result<i32> {
         Command::InternalStartServer => {
             trace!("Command::InternalStartServer");
             if env::var("SCCACHE_ERROR_LOG").is_ok() {
-                let f = create_error_log()?;
+                let (f, log_path) = create_error_log()?;
                 #[cfg(not(windows))]
                 let preserve = [f.as_raw_fd()];
                 #[cfg(windows)]
@@ -889,6 +949,14 @@ pub fn run_command(cmd: Command) -> Result<i32> {
                 // Can't report failure here, we're already daemonized.
                 daemonize(&preserve)?;
                 redirect_error_log(f)?;
+                if let Some(max_size) = config.error_log_max_size {
+                    start_error_log_size_limiter(
+                        log_path,
+                        max_size,
+                        ERROR_LOG_SIZE_CHECK_INTERVAL,
+                        redirect_stderr,
+                    );
+                }
             } else {
                 // We aren't asking for a log file
                 daemonize(&[])?;
@@ -1121,6 +1189,64 @@ mod test {
             .enable_all()
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn test_rotate_error_log_if_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.log");
+        let rotated = dir.path().join("server.log.1");
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(b"0123456789").unwrap();
+
+        // Under or at the limit: untouched.
+        assert!(rotate_error_log_if_oversized(&path, 10).unwrap().is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), b"0123456789");
+        assert!(!rotated.exists());
+
+        // Over the limit: the contents move to .1, and writes go to a fresh log.
+        let mut f = rotate_error_log_if_oversized(&path, 9).unwrap().unwrap();
+        assert_eq!(std::fs::read(&rotated).unwrap(), b"0123456789");
+        f.write_all(b"abcdefghij").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"abcdefghij");
+
+        // A second rotation replaces the earlier .1.
+        rotate_error_log_if_oversized(&path, 9).unwrap().unwrap();
+        assert_eq!(std::fs::read(&rotated).unwrap(), b"abcdefghij");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn test_error_log_size_limiter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.log");
+        let rotated = dir.path().join("server.log.1");
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(b"0123456789").unwrap();
+
+        // Stands in for stderr: each new log is sent here.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let redirect = move |f| {
+            let _ = tx.send(f);
+        };
+
+        // A log already over the limit is rotated before the call returns.
+        start_error_log_size_limiter(path.clone(), 5, Duration::from_millis(10), redirect);
+        assert_eq!(std::fs::read(&rotated).unwrap(), b"0123456789");
+
+        // Growth past the limit afterwards is caught by the background thread.
+        rx.try_recv().unwrap().write_all(b"abcdefghij").unwrap();
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(std::fs::read(&rotated).unwrap(), b"abcdefghij");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
     }
 
     #[test]
