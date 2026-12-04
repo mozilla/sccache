@@ -1957,9 +1957,6 @@ fn config_overrides() {
             }),
             ..Default::default()
         },
-        basedirs: None,
-        dist_cache_dir: None,
-        client_side_mode: None,
         ..Default::default()
     };
 
@@ -1974,14 +1971,12 @@ fn config_overrides() {
             memcached: Some(MemcachedCacheConfig {
                 url: "memurl".to_owned(),
                 expiration: 24 * 3600,
-                key_prefix: String::new(),
                 ..Default::default()
             }),
             redis: Some(RedisCacheConfig {
                 url: Some("myredisurl".to_owned()),
                 ttl: 25 * 3600,
                 io_timeout_secs: NonZeroU64::new(9),
-                key_prefix: String::new(),
                 ..Default::default()
             }),
             ..Default::default()
@@ -2019,7 +2014,6 @@ fn config_overrides() {
                 memcached: Some(MemcachedCacheConfig {
                     url: "memurl".to_owned(),
                     expiration: 24 * 3600,
-                    key_prefix: String::new(),
                     ..Default::default()
                 }),
                 redis: Some(RedisCacheConfig {
@@ -2039,11 +2033,7 @@ fn config_overrides() {
                 preprocessor_cache_mode: Default::default(),
                 rw_mode: CacheModeConfig::ReadWrite,
             },
-            dist: Default::default(),
-            server_startup_timeout: None,
-            skip_cache_check: false,
-            basedirs: vec![],
-            client_side_mode: false,
+            ..Default::default()
         }
     );
 }
@@ -2053,10 +2043,7 @@ fn config_overrides() {
 fn config_basedirs_overrides() {
     // Test that env variable takes precedence over file config
     let env_conf = EnvConfig {
-        cache: Default::default(),
         basedirs: vec!["C:/env/basedir".to_string()].into(),
-        dist_cache_dir: None,
-        client_side_mode: None,
         ..Default::default()
     };
 
@@ -2069,13 +2056,7 @@ fn config_basedirs_overrides() {
     assert_eq!(config.basedirs, vec![b"c:/env/basedir/".to_vec()]);
 
     // Test that file config is used when env is None
-    let env_conf = EnvConfig {
-        cache: Default::default(),
-        basedirs: None,
-        dist_cache_dir: None,
-        client_side_mode: None,
-        ..Default::default()
-    };
+    let env_conf = EnvConfig::default();
 
     let file_conf = FileConfig {
         basedirs: vec!["C:/file/basedir".to_string()],
@@ -2087,10 +2068,7 @@ fn config_basedirs_overrides() {
 
     // Test that env config is used when env is set but empty
     let env_conf = EnvConfig {
-        cache: Default::default(),
         basedirs: vec![].into(),
-        dist_cache_dir: None,
-        client_side_mode: None,
         ..Default::default()
     };
 
@@ -2104,10 +2082,7 @@ fn config_basedirs_overrides() {
 
     // Test that both empty results in empty
     let env_conf = EnvConfig {
-        cache: Default::default(),
         basedirs: vec![].into(),
-        dist_cache_dir: None,
-        client_side_mode: None,
         ..Default::default()
     };
 
@@ -2122,10 +2097,7 @@ fn config_basedirs_overrides() {
 fn config_basedirs_overrides() {
     // Test that env variable takes precedence over file config
     let env_conf = EnvConfig {
-        cache: Default::default(),
         basedirs: vec!["/env/basedir".to_string()].into(),
-        dist_cache_dir: None,
-        client_side_mode: None,
         ..Default::default()
     };
 
@@ -2138,13 +2110,7 @@ fn config_basedirs_overrides() {
     assert_eq!(config.basedirs, vec![b"/env/basedir/".to_vec()]);
 
     // Test that file config is used when env is None
-    let env_conf = EnvConfig {
-        cache: Default::default(),
-        basedirs: None,
-        dist_cache_dir: None,
-        client_side_mode: None,
-        ..Default::default()
-    };
+    let env_conf = EnvConfig::default();
 
     let file_conf = FileConfig {
         basedirs: vec!["/file/basedir".to_string()],
@@ -2156,10 +2122,7 @@ fn config_basedirs_overrides() {
 
     // Test that env config is used when env is set but empty
     let env_conf = EnvConfig {
-        cache: Default::default(),
         basedirs: vec![].into(),
-        dist_cache_dir: None,
-        client_side_mode: None,
         ..Default::default()
     };
 
@@ -2173,10 +2136,7 @@ fn config_basedirs_overrides() {
 
     // Test that both empty results in empty
     let env_conf = EnvConfig {
-        cache: Default::default(),
         basedirs: vec![].into(),
-        dist_cache_dir: None,
-        client_side_mode: None,
         ..Default::default()
     };
 
@@ -2184,13 +2144,7 @@ fn config_basedirs_overrides() {
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
     assert!(config.basedirs.is_empty());
-    let env_conf = EnvConfig {
-        cache: Default::default(),
-        basedirs: None,
-        dist_cache_dir: None,
-        client_side_mode: None,
-        ..Default::default()
-    };
+    let env_conf = EnvConfig::default();
 
     let file_conf = FileConfig::default();
 
@@ -3437,13 +3391,7 @@ fn test_integration_config_normalizes_and_strips() {
     use crate::util::strip_basedirs;
     use std::borrow::Cow;
 
-    let env_conf = EnvConfig {
-        cache: Default::default(),
-        basedirs: None,
-        dist_cache_dir: None,
-        client_side_mode: None,
-        ..Default::default()
-    };
+    let env_conf = EnvConfig::default();
 
     let file_conf = FileConfig {
         basedirs: vec!["/home/user/project".to_string()],
@@ -3471,13 +3419,7 @@ fn test_integration_normalized_path_with_double_slashes() {
     // Test that Config normalizes paths with double slashes
     use crate::util::strip_basedirs;
 
-    let env_conf = EnvConfig {
-        cache: Default::default(),
-        basedirs: None,
-        dist_cache_dir: None,
-        client_side_mode: None,
-        ..Default::default()
-    };
+    let env_conf = EnvConfig::default();
 
     let file_conf = FileConfig {
         basedirs: vec!["/home//user///project/".to_string()],
@@ -3501,13 +3443,7 @@ fn test_integration_windows_path_normalization() {
     // Test that Config normalizes Windows paths correctly
     use crate::util::strip_basedirs;
 
-    let env_conf = EnvConfig {
-        cache: Default::default(),
-        basedirs: None,
-        dist_cache_dir: None,
-        client_side_mode: None,
-        ..Default::default()
-    };
+    let env_conf = EnvConfig::default();
 
     let file_conf = FileConfig {
         basedirs: vec!["C:\\Users\\Test\\Project".to_string()],
@@ -3532,13 +3468,7 @@ fn test_integration_cow_borrowed_when_no_match() {
     use crate::util::strip_basedirs;
     use std::borrow::Cow;
 
-    let env_conf = EnvConfig {
-        cache: Default::default(),
-        basedirs: None,
-        dist_cache_dir: None,
-        client_side_mode: None,
-        ..Default::default()
-    };
+    let env_conf = EnvConfig::default();
 
     let file_conf = FileConfig {
         basedirs: vec!["/home/user/project".to_string()],
@@ -3563,13 +3493,7 @@ fn test_integration_cow_borrowed_when_empty_basedirs() {
     use crate::util::strip_basedirs;
     use std::borrow::Cow;
 
-    let env_conf = EnvConfig {
-        cache: Default::default(),
-        basedirs: None,
-        dist_cache_dir: None,
-        client_side_mode: None,
-        ..Default::default()
-    };
+    let env_conf = EnvConfig::default();
 
     let file_conf = FileConfig::default();
 
@@ -3590,13 +3514,7 @@ fn test_integration_multiple_basedirs_longest_match() {
     // Test that strip_basedirs prefers longest match with normalized basedirs
     use crate::util::strip_basedirs;
 
-    let env_conf = EnvConfig {
-        cache: Default::default(),
-        basedirs: None,
-        dist_cache_dir: None,
-        client_side_mode: None,
-        ..Default::default()
-    };
+    let env_conf = EnvConfig::default();
 
     let file_conf = FileConfig {
         basedirs: vec!["/home/user".to_string(), "/home/user/project".to_string()],
@@ -3625,13 +3543,7 @@ fn test_integration_paths_with_dots_normalized() {
     // Test that paths with . and .. are normalized correctly
     use crate::util::strip_basedirs;
 
-    let env_conf = EnvConfig {
-        cache: Default::default(),
-        basedirs: None,
-        dist_cache_dir: None,
-        client_side_mode: None,
-        ..Default::default()
-    };
+    let env_conf = EnvConfig::default();
 
     let file_conf = FileConfig {
         basedirs: vec!["/home/user/./project/../project".to_string()],
@@ -3656,13 +3568,7 @@ fn test_integration_windows_mixed_slashes() {
     // Test Windows path with mixed slashes in preprocessor output
     use crate::util::strip_basedirs;
 
-    let env_conf = EnvConfig {
-        cache: Default::default(),
-        basedirs: None,
-        dist_cache_dir: None,
-        client_side_mode: None,
-        ..Default::default()
-    };
+    let env_conf = EnvConfig::default();
 
     let file_conf = FileConfig {
         basedirs: vec!["C:\\Users\\test\\project".to_string()],
