@@ -66,6 +66,7 @@ mod toolchain_imp {
     use super::SimplifyPath;
     use fs_err as fs;
     use std::collections::BTreeMap;
+    use std::ffi::OsStr;
     use std::io::{Read, Write};
     use std::path::{Component, Path, PathBuf};
     use std::process;
@@ -98,14 +99,25 @@ mod toolchain_imp {
         }
 
         pub fn add_executable_and_deps(&mut self, executable: PathBuf) -> Result<()> {
-            let mut remaining = vec![executable];
-            while let Some(obj_path) = remaining.pop() {
+            let mut remaining = vec![PendingLib {
+                path: executable,
+                soname: None,
+            }];
+            while let Some(PendingLib {
+                path: obj_path,
+                soname,
+            }) = remaining.pop()
+            {
                 assert!(obj_path.is_absolute());
                 // If any parent directories are a symlink, resolve it first and record the link.
                 // This is important because ld-linux may not be configured to look in the resolved
                 // or non-resolved directory (i.e., both directories must work at runtime).
                 //
-                let tar_path = self.tarify_path(&obj_path)?;
+                let resolved = self.resolved_path(&obj_path)?;
+                // Record before the file_set check: a path first seen without a SONAME
+                // (the compiler itself) can show up again as a dependency that has one.
+                self.note_soname_symlink(&resolved, soname.as_deref());
+                let tar_path = tar_safe_path(resolved);
                 // If file already in the set, assume we've analysed all deps
                 if self.file_set.contains_key(&tar_path) {
                     continue;
@@ -217,13 +229,45 @@ mod toolchain_imp {
         ///
         /// Symlinks in the path are recorded for inclusion in the tarball.
         fn tarify_path(&mut self, path: &Path) -> Result<PathBuf> {
+            self.resolved_path(path).map(tar_safe_path)
+        }
+
+        fn resolved_path(&mut self, path: &Path) -> Result<PathBuf> {
             SimplifyPath {
                 resolved_symlinks: Some(&mut self.symlinks),
                 traversed_dirs: None,
             }
             .simplify(path)
-            .map(tar_safe_path)
         }
+
+        // The dynamic linker opens the SONAME (`libzstd.so.1`). `ldd` reports the
+        // file it actually mapped, which for a glibc-hwcaps library is the versioned
+        // object (`libzstd.so.1.5.7`) and not that name. The build server has no host
+        // `ld.so.cache`, so the SONAME has to exist next to the file we ship.
+        fn note_soname_symlink(&mut self, resolved: &Path, soname: Option<&str>) {
+            let Some((link, target)) = soname_link(resolved, soname) else {
+                return;
+            };
+            // A real file already occupies this name; don't mask it with a link.
+            if link.is_file() && !link.is_symlink() {
+                return;
+            }
+            self.symlinks.entry(link).or_insert(target);
+        }
+    }
+
+    struct PendingLib {
+        path: PathBuf,
+        /// Name the loader looked up, when `ldd` printed `name => path`.
+        soname: Option<String>,
+    }
+
+    fn soname_link(resolved: &Path, soname: Option<&str>) -> Option<(PathBuf, PathBuf)> {
+        let soname = soname?;
+        if soname.contains('/') || resolved.file_name() == Some(OsStr::new(soname)) {
+            return None;
+        }
+        Some((resolved.with_file_name(soname), resolved.to_path_buf()))
     }
 
     /// Strip a leading slash, if any.
@@ -254,7 +298,7 @@ mod toolchain_imp {
     // - static + non-PIE = ET_EXEC, ldd stderrs something like "\tnot a dynamic executable" or
     //   "ldd: a.out: Not a valid dynamic program" and exits with code 1
     //
-    fn find_ldd_libraries(executable: &Path) -> Result<Vec<PathBuf>> {
+    fn find_ldd_libraries(executable: &Path) -> Result<Vec<PendingLib>> {
         let process::Output {
             status,
             stdout,
@@ -300,7 +344,7 @@ mod toolchain_imp {
 
     // If it's a static PIE the output will be a line like "\tstatically linked", so be forgiving
     // in the parsing here and treat parsing oddities as an empty list.
-    fn parse_ldd_output(stdout: &str) -> Vec<PathBuf> {
+    fn parse_ldd_output(stdout: &str) -> Vec<PendingLib> {
         let mut libs = vec![];
         for line in stdout.lines() {
             let line = line.trim();
@@ -316,7 +360,7 @@ mod toolchain_imp {
                 continue;
             }
 
-            let libpath = match (parts.first(), parts.get(1), parts.get(2)) {
+            let (libpath, soname) = match (parts.first(), parts.get(1), parts.get(2)) {
                 // "linux-vdso.so.1 =>  (0x00007ffeb41f6000)"
                 (Some(_libname), Some(&"=>"), None) => continue,
                 // "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f6877b85000)"
@@ -331,13 +375,17 @@ mod toolchain_imp {
                     // Workaround: add libname to deps if it's absolute and exists.
                     let libname_path = PathBuf::from(libname);
                     if libname_path.is_absolute() {
-                        libs.push(libname_path);
+                        libs.push(PendingLib {
+                            path: libname_path,
+                            soname: None,
+                        });
+                        (PathBuf::from(libpath), None)
+                    } else {
+                        (PathBuf::from(libpath), Some((*libname).to_string()))
                     }
-
-                    PathBuf::from(libpath)
                 }
                 // "/lib64/ld-linux-x86-64.so.2 (0x00007f6878171000)"
-                (Some(libpath), None, None) => PathBuf::from(libpath),
+                (Some(libpath), None, None) => (PathBuf::from(libpath), None),
                 _ => continue,
             };
 
@@ -345,7 +393,10 @@ mod toolchain_imp {
                 continue;
             }
 
-            libs.push(libpath);
+            libs.push(PendingLib {
+                path: libpath,
+                soname,
+            });
         }
 
         libs
@@ -364,7 +415,7 @@ mod toolchain_imp {
         assert_eq!(
             parse_ldd_output(ubuntu_ls_output)
                 .iter()
-                .map(|p| p.to_str().unwrap())
+                .map(|lib| lib.path.to_str().unwrap())
                 .collect::<Vec<_>>(),
             &[
                 "/lib/x86_64-linux-gnu/libselinux.so.1",
@@ -399,7 +450,7 @@ mod toolchain_imp {
         assert_eq!(
             parse_ldd_output(archlinux_ls_output)
                 .iter()
-                .map(|p| p.to_str().unwrap())
+                .map(|lib| lib.path.to_str().unwrap())
                 .collect::<Vec<_>>(),
             &[
                 "/usr/lib/libcap.so.2",
@@ -408,6 +459,46 @@ mod toolchain_imp {
                 "/lib64/ld-linux-x86-64.so.2",
                 "/usr/lib64/ld-linux-x86-64.so.2",
             ]
+        );
+    }
+
+    #[test]
+    fn test_hwcaps_library_packaged_under_soname() {
+        // glibc-hwcaps: ldd names the versioned file, the loader opens the SONAME.
+        let output = "\tlibzstd.so.1 => /lib64/glibc-hwcaps/x86-64-v3/libzstd.so.1.5.7 (0x00007f8c0c000000)\n";
+        let libs = parse_ldd_output(output);
+        assert_eq!(libs.len(), 1);
+        assert_eq!(
+            libs[0].path,
+            Path::new("/lib64/glibc-hwcaps/x86-64-v3/libzstd.so.1.5.7")
+        );
+        assert_eq!(libs[0].soname.as_deref(), Some("libzstd.so.1"));
+        assert_eq!(
+            soname_link(&libs[0].path, libs[0].soname.as_deref()),
+            Some((
+                PathBuf::from("/lib64/glibc-hwcaps/x86-64-v3/libzstd.so.1"),
+                PathBuf::from("/lib64/glibc-hwcaps/x86-64-v3/libzstd.so.1.5.7"),
+            ))
+        );
+
+        // The lookup name already matches the file ldd printed, so no extra link.
+        let same = "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x1)\n";
+        let libc = parse_ldd_output(same);
+        assert_eq!(libc[0].soname.as_deref(), Some("libc.so.6"));
+        assert!(soname_link(&libc[0].path, libc[0].soname.as_deref()).is_none());
+        assert!(soname_link(&libs[0].path, Some("sub/libzstd.so.1")).is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("libzstd.so.1.5.7");
+        fs::write(&lib, b"elf").unwrap();
+        let mut builder = ToolchainPackageBuilder::new();
+        builder.note_soname_symlink(&lib, libs[0].soname.as_deref());
+        assert_eq!(
+            builder
+                .symlinks
+                .get(&lib.with_file_name("libzstd.so.1"))
+                .map(PathBuf::as_path),
+            Some(lib.as_path())
         );
     }
 }
