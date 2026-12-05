@@ -202,7 +202,7 @@ cos = [
   "opendal-http-transport-reqwest",
   "reqwest",
 ]
-default = ["all"]
+default = ["all", "vendored-cert-store"]
 gcs = [
   "opendal/services-gcs",
   "opendal-layer-logging",
@@ -231,13 +231,14 @@ redis = [
   "opendal-layer-logging",
   "opendal-layer-timeout",
 ]
-reqwest = ["dep:reqwest", "dep:webpki-root-certs"]
+reqwest = ["dep:reqwest"]
 s3 = [
   "opendal/services-s3",
   "opendal-layer-logging",
   "opendal-http-transport-reqwest",
   "reqwest",
 ]
+vendored-cert-store = ["dep:webpki-root-certs"]
 webdav = [
   "opendal/services-webdav",
   "opendal-layer-logging",
