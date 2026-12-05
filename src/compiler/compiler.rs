@@ -13,7 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::cache::{Cache, CacheWrite, DecompressionFailure, FileObjectSource, Storage};
+use crate::cache::utils::get_file_mode;
+use crate::cache::{
+    Cache, CacheRead, CacheWrite, DecompressionFailure, FileObjectSource, Storage, write_output,
+};
 use crate::compiler::args::*;
 use crate::compiler::c::{CCompiler, CCompilerKind};
 use crate::compiler::cicc::Cicc;
@@ -26,6 +29,7 @@ use crate::compiler::msvc::Msvc;
 use crate::compiler::nvcc::Nvcc;
 use crate::compiler::nvcc::NvccHostCompiler;
 use crate::compiler::nvhpc::Nvhpc;
+use crate::compiler::preprocessor_cache::{mangle_depfile, unmangle_depfile};
 use crate::compiler::ptxas::Ptxas;
 use crate::compiler::rust::{Rust, RustupProxy};
 use crate::compiler::tasking_vx::TaskingVX;
@@ -661,6 +665,7 @@ where
                 ..output
             })
             .collect::<Vec<_>>();
+        let depfile_root = compilation.depfile_root().map(Path::to_path_buf);
 
         let lookup = match cache_status.await {
             (Ok(Ok(Cache::Hit(mut entry))), duration) => {
@@ -685,20 +690,28 @@ where
                     // file - just leave that one alone and don't overwrite it from the cache.
                     outputs
                         .iter()
-                        .filter(|fobj_source| fobj_source.key != "d") // key "d" means dependency file
+                        .filter(|fobj_source| fobj_source.key != DEPFILE_KEY)
                         .cloned()
                         .collect()
                 } else {
                     // In this mode, no local preprocessing was done, so the dependency file (if any)
                     // has not been created. But in this mode, the cache key also includes a lot of
                     // information about filenames (and less relevant here, file hashes), so it *is* safe
-                    // to restore the dependency file from the cache.
+                    // to restore the dependency file from the cache. Basedirs leave the tree root out of
+                    // the key, so the dependency file is stored without it and gets this tree's root back.
                     outputs.clone()
                 };
 
                 let hit = CompileResult::CacheHit(duration, direct_cache_type);
-                match entry.extract_objects(filtered_outputs, &pool).await {
-                    Ok(()) => Ok(CacheLookupResult::Success(hit, output)),
+                match extract_outputs(entry, filtered_outputs, depfile_root.clone(), &pool).await {
+                    Ok(true) => Ok(CacheLookupResult::Success(hit, output)),
+                    Ok(false) => {
+                        debug!(
+                            "[{}]: Cached dependency file needs a basedir this compilation cannot put back",
+                            out_pretty
+                        );
+                        Ok(CacheLookupResult::Miss(MissType::Normal))
+                    }
                     Err(e) => {
                         if e.downcast_ref::<DecompressionFailure>().is_some() {
                             debug!("[{}]: Failed to decompress object", out_pretty);
@@ -835,7 +848,7 @@ where
                     fmt_duration_as_secs(&duration_compilation)
                 );
                 let start_create_artifact = Instant::now();
-                let mut entry = CacheWrite::from_objects(outputs, &pool)
+                let mut entry = outputs_to_cache_entry(outputs, depfile_root, &pool)
                     .await
                     .context("failed to zip up compiler outputs")?;
 
@@ -1177,6 +1190,12 @@ where
         true
     }
 
+    /// The basedir the dependency file is relative to: stored in the cache
+    /// without it and restored with it, so another checkout can use it.
+    fn depfile_root(&self) -> Option<&Path> {
+        None
+    }
+
     /// Adjust the stdout replayed from a cache hit for this compilation.
     fn cached_stdout(&self, stdout: Vec<u8>) -> Vec<u8> {
         stdout
@@ -1212,6 +1231,79 @@ impl OutputsRewriter for NoopOutputsRewriter {
     ) -> Result<()> {
         Ok(())
     }
+}
+
+/// The key of the dependency file among a compilation's outputs.
+const DEPFILE_KEY: &str = "d";
+
+/// Create a cache entry from `outputs`, with `depfile_root` left out of the
+/// dependency file, see [`mangle_depfile`].
+async fn outputs_to_cache_entry(
+    mut outputs: Vec<FileObjectSource>,
+    depfile_root: Option<PathBuf>,
+    pool: &tokio::runtime::Handle,
+) -> Result<CacheWrite> {
+    let depfile = match outputs.iter().position(|o| o.key == DEPFILE_KEY) {
+        Some(i) if depfile_root.is_some() => Some(outputs.remove(i)),
+        _ => None,
+    };
+    let mut entry = CacheWrite::from_objects(outputs, pool).await?;
+    if let (Some(depfile), Some(root)) = (depfile, depfile_root) {
+        entry = pool
+            .spawn_blocking(move || -> Result<CacheWrite> {
+                let mut f = match fs::File::open(&depfile.path) {
+                    Ok(f) => f,
+                    Err(_) if depfile.optional => return Ok(entry),
+                    Err(e) => return Err(e.into()),
+                };
+                let mode = get_file_mode(&f)?;
+                let mut contents = vec![];
+                f.read_to_end(&mut contents)?;
+                let contents = mangle_depfile(&contents, &root)?;
+                entry.put_object(&depfile.key, &mut &*contents, mode)?;
+                Ok(entry)
+            })
+            .await??;
+    }
+    Ok(entry)
+}
+
+/// Extract `outputs` from a cache entry, with `depfile_root` put back into the
+/// dependency file, see [`unmangle_depfile`]. `false`, with nothing extracted,
+/// if `depfile_root` cannot be put back.
+async fn extract_outputs(
+    mut entry: CacheRead,
+    mut outputs: Vec<FileObjectSource>,
+    depfile_root: Option<PathBuf>,
+    pool: &tokio::runtime::Handle,
+) -> Result<bool> {
+    if let Some(i) = outputs.iter().position(|o| o.key == DEPFILE_KEY) {
+        let depfile = outputs.remove(i);
+        let restored = pool
+            .spawn_blocking(move || -> Result<Option<CacheRead>> {
+                let mut contents = vec![];
+                let mode = match entry.get_object(&depfile.key, &mut contents) {
+                    Ok(mode) => mode,
+                    Err(_) if depfile.optional => return Ok(Some(entry)),
+                    Err(e) => return Err(e),
+                };
+                let Some(contents) = unmangle_depfile(&contents, depfile_root.as_deref())? else {
+                    return Ok(None);
+                };
+                write_output(&depfile.path, false, |to| {
+                    to.write_all(&contents)?;
+                    Ok(mode)
+                })?;
+                Ok(Some(entry))
+            })
+            .await??;
+        match restored {
+            Some(restored) => entry = restored,
+            None => return Ok(false),
+        }
+    }
+    entry.extract_objects(outputs, pool).await?;
+    Ok(true)
 }
 
 /// Result of generating a hash from a compiler command.
@@ -2160,6 +2252,145 @@ mod test {
                 "{invalid:?}"
             );
         }
+    }
+
+    fn depfile_output(path: PathBuf, optional: bool) -> FileObjectSource {
+        FileObjectSource {
+            key: DEPFILE_KEY.to_string(),
+            path,
+            optional,
+        }
+    }
+
+    fn to_cache_read(entry: CacheWrite) -> CacheRead {
+        CacheRead::from(Cursor::new(entry.finish().unwrap())).unwrap()
+    }
+
+    /// A dependency file stored from one tree is restored naming another.
+    #[test]
+    fn test_depfile_through_cache_entry() {
+        let runtime = Runtime::new().unwrap();
+        let pool = runtime.handle();
+        let dir = tempfile::tempdir().unwrap();
+        let (tree_a, tree_b) = (dir.path().join("a"), dir.path().join("b"));
+        let depfile = |tree: &Path| format!("main.o: {}\n", tree.join("main.c").display());
+        let (stored, restored) = (dir.path().join("stored.d"), dir.path().join("restored.d"));
+        fs::write(&stored, depfile(&tree_a)).unwrap();
+
+        let entry = runtime
+            .block_on(outputs_to_cache_entry(
+                vec![depfile_output(stored, false)],
+                Some(tree_a),
+                pool,
+            ))
+            .unwrap();
+        let outputs = vec![depfile_output(restored.clone(), false)];
+        let extracted = runtime
+            .block_on(extract_outputs(
+                to_cache_read(entry),
+                outputs,
+                Some(tree_b.clone()),
+                pool,
+            ))
+            .unwrap();
+        assert!(extracted);
+        assert_eq!(fs::read_to_string(&restored).unwrap(), depfile(&tree_b));
+    }
+
+    /// A compilation outside every basedir cannot restore a dependency file
+    /// stored from a tree, and nothing is extracted.
+    #[test]
+    fn test_depfile_without_root_is_not_extracted() {
+        let runtime = Runtime::new().unwrap();
+        let pool = runtime.handle();
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        let stored = dir.path().join("stored.d");
+        fs::write(
+            &stored,
+            format!("main.o: {}\n", tree.join("main.c").display()),
+        )
+        .unwrap();
+        let object = dir.path().join("main.o");
+        fs::write(&object, "object").unwrap();
+
+        let entry = runtime
+            .block_on(outputs_to_cache_entry(
+                vec![
+                    FileObjectSource {
+                        key: "obj".to_string(),
+                        path: object.clone(),
+                        optional: false,
+                    },
+                    depfile_output(stored, false),
+                ],
+                Some(tree),
+                pool,
+            ))
+            .unwrap();
+        fs::remove_file(&object).unwrap();
+        let restored = dir.path().join("restored.d");
+        let outputs = vec![
+            FileObjectSource {
+                key: "obj".to_string(),
+                path: object.clone(),
+                optional: false,
+            },
+            depfile_output(restored.clone(), false),
+        ];
+        let extracted = runtime
+            .block_on(extract_outputs(to_cache_read(entry), outputs, None, pool))
+            .unwrap();
+        assert!(!extracted);
+        assert!(!restored.exists());
+        assert!(!object.exists());
+    }
+
+    /// A missing dependency file is skipped if optional, and an error if not,
+    /// both when storing and when restoring.
+    #[test]
+    fn test_depfile_missing() {
+        let runtime = Runtime::new().unwrap();
+        let pool = runtime.handle();
+        let dir = tempfile::tempdir().unwrap();
+        let tree = Some(dir.path().join("tree"));
+        let missing = dir.path().join("missing.d");
+
+        let store = |optional| {
+            runtime.block_on(outputs_to_cache_entry(
+                vec![depfile_output(missing.clone(), optional)],
+                tree.clone(),
+                pool,
+            ))
+        };
+        assert!(store(false).is_err());
+        let entry = store(true).unwrap();
+
+        let restored = dir.path().join("restored.d");
+        let entry = to_cache_read(entry);
+        let extracted = runtime
+            .block_on(extract_outputs(
+                entry,
+                vec![depfile_output(restored.clone(), true)],
+                tree.clone(),
+                pool,
+            ))
+            .unwrap();
+        assert!(extracted);
+        assert!(!restored.exists());
+
+        let entry = to_cache_read(CacheWrite::new());
+        assert!(
+            runtime
+                .block_on(extract_outputs(
+                    entry,
+                    vec![depfile_output(restored.clone(), false)],
+                    tree,
+                    pool,
+                ))
+                .is_err()
+        );
+        assert!(!restored.exists());
     }
 
     #[test]
