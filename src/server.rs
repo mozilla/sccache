@@ -40,7 +40,7 @@ use futures::future::FutureExt;
 use futures::{Sink, SinkExt, Stream, StreamExt, TryFutureExt, future};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::ffi::OsString;
 use std::future::Future;
@@ -1834,8 +1834,8 @@ where
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct PerLanguageCount {
-    counts: HashMap<String, u64>,
-    adv_counts: HashMap<String, u64>,
+    counts: BTreeMap<String, u64>,
+    adv_counts: BTreeMap<String, u64>,
 }
 
 impl PerLanguageCount {
@@ -1923,10 +1923,10 @@ pub struct ServerStats {
     /// The count of compilation failures.
     pub compile_fails: u64,
     /// Counts of reasons why compiles were not cached.
-    pub not_cached: HashMap<String, usize>,
+    pub not_cached: BTreeMap<String, usize>,
     /// The count of compilations that were successfully distributed indexed
     /// by the server that ran those compilations.
-    pub dist_compiles: HashMap<String, usize>,
+    pub dist_compiles: BTreeMap<String, usize>,
     /// The count of compilations that were distributed but failed and had to be re-run locally
     pub dist_errors: u64,
     /// Multi-level cache statistics (if multi-level caching is enabled)
@@ -2799,11 +2799,11 @@ mod tests {
 
     #[test]
     fn test_print_cache_hits_rate_server_stats() {
-        let mut cache_hits_counts = HashMap::new();
+        let mut cache_hits_counts = BTreeMap::new();
         cache_hits_counts.insert("Rust".to_string(), 100);
         cache_hits_counts.insert("C/C++".to_string(), 200);
 
-        let mut cache_misses_counts = HashMap::new();
+        let mut cache_misses_counts = BTreeMap::new();
         cache_misses_counts.insert("Rust".to_string(), 50);
         cache_misses_counts.insert("Cuda".to_string(), 300);
 
@@ -2833,11 +2833,11 @@ mod tests {
 
     #[test]
     fn test_print_cache_hits_rate_advanced_server_stats() {
-        let mut cache_hits_counts = HashMap::new();
+        let mut cache_hits_counts = BTreeMap::new();
         cache_hits_counts.insert("rust".to_string(), 50);
         cache_hits_counts.insert("c/c++ [clang]".to_string(), 30);
 
-        let mut cache_misses_counts = HashMap::new();
+        let mut cache_misses_counts = BTreeMap::new();
         cache_misses_counts.insert("rust".to_string(), 100);
         cache_misses_counts.insert("cuda".to_string(), 70);
 
@@ -2891,6 +2891,31 @@ mod tests {
                 .unwrap();
             assert!(find_s1 < find_s2);
         }
+    }
+
+    #[test]
+    fn test_json_stats_sorted() {
+        let mut stats = ServerStats::default();
+        let clang = CompilerKind::C(crate::compiler::CCompilerKind::Clang);
+        for lang in [Language::Cxx, Language::Assembler, Language::C] {
+            stats.cache_hits.increment(&clang, &lang);
+        }
+        stats
+            .cache_hits
+            .increment(&CompilerKind::Rust, &Language::Rust);
+        for reason in ["-o", "-E", "crate-type (bin)", "-"] {
+            stats.not_cached.insert(reason.to_string(), 1);
+        }
+        for server in ["server2", "server1"] {
+            stats.dist_compiles.insert(server.to_string(), 1);
+        }
+
+        let json = serde_json::to_string(&stats).unwrap();
+        assert!(json.contains(
+            r#""cache_hits":{"counts":{"Assembler":1,"C/C++":2,"Rust":1},"adv_counts":{"assembler [clang]":1,"c [clang]":1,"c++ [clang]":1,"rust":1}}"#
+        ));
+        assert!(json.contains(r#""not_cached":{"-":1,"-E":1,"-o":1,"crate-type (bin)":1}"#));
+        assert!(json.contains(r#""dist_compiles":{"server1":1,"server2":1}"#));
     }
 
     const RMETA_NOTIFICATION: &[u8] = b"{\"artifact\":\"/t/libdep.rmeta\",\"emit\":\"metadata\"}\n";
