@@ -661,7 +661,6 @@ mod test {
     use super::*;
     use crate::cache::CacheWrite;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
     use tokio::runtime::Builder as RuntimeBuilder;
 
     fn miss_is(result: &Result<Cache>) -> bool {
