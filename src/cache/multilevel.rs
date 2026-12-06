@@ -560,10 +560,6 @@ impl MultiLevelStorage {
                     storage,
                 ));
                 trace!("Added cache level: {}", level_name);
-                // The fallback bucket is a read-only second level. It is NOT
-                // individually gated: its levels share the gate through the
-                // chain wrapper the same way the paired single-cache form does
-                // (gate on the chain, never on an unprefixed tail level).
                 if let Some(fallback) =
                     gcs_fallback_storage(&cache_type, &config.basedirs, config.skip_cache_check)?
                 {

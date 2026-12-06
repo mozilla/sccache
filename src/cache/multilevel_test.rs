@@ -2150,6 +2150,74 @@ fn a_slow_first_level_exceeds_its_share_trips_its_gate_and_a_healthy_level_serve
 }
 
 #[test]
+#[serial_test::serial(multilevel_env)]
+fn each_level_of_a_gated_pair_carries_its_own_gate() {
+    // A backend and its fallback level, each wrapped with its own gate the
+    // way a configured pair is (gated_levels). The lookup deadline is
+    // pinned to 100 ms, so the stalled first level is cut at its 50 ms
+    // share on every lookup until its gate trips; the healthy second level
+    // serves throughout.
+    let runtime = RuntimeBuilder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let stalled = SlowMissingLevel::new(Duration::from_millis(500));
+    let healthy = CountingLevel::new();
+    healthy.put_entry("hit_key");
+
+    temp_env::with_vars(
+        [
+            ("SCCACHE_BACKEND_BACKOFF_THRESHOLD", Some("3")),
+            ("SCCACHE_BACKEND_BACKOFF_COOLDOWN_SECS", Some("60")),
+        ],
+        || {
+            let storage = MultiLevelStorage::with_total_budget_override(
+                crate::cache::backend_backoff::BackoffStorage::gated_levels(vec![
+                    stalled.clone(),
+                    healthy.clone(),
+                ]),
+                Duration::from_millis(100),
+            );
+
+            runtime.block_on(async {
+                // Three lookups: the stalled level is cut at its share each
+                // time, which is three timeouts, and the healthy level
+                // answers every one.
+                for _ in 0..3 {
+                    match storage.get("hit_key").await.unwrap() {
+                        Cache::Hit(_) => {}
+                        _ => panic!("the healthy level must serve the hit"),
+                    }
+                }
+                let stats = storage.stats();
+                assert_eq!(stats.0[0].timeouts, 3, "each cut is one timeout");
+                assert_eq!(stats.0[0].misses, 0, "a timeout is never counted as a miss");
+                assert_eq!(stats.0[1].hits, 3);
+                assert_eq!(stalled.reads(), 3);
+
+                // The third timeout reached the threshold, so the stalled
+                // level's own gate is open: the next lookup skips it without
+                // a read, and the healthy level still serves. A wrapped
+                // chain-as-a-whole would have reset the gate on each of the
+                // three timeouts and read the stalled level a fourth time.
+                match storage.get("hit_key").await.unwrap() {
+                    Cache::Hit(_) => {}
+                    _ => panic!("the healthy level must keep serving"),
+                }
+                assert_eq!(
+                    stalled.reads(),
+                    3,
+                    "the open gate skipped the stalled level"
+                );
+                assert_eq!(healthy.reads(), 4);
+                assert_eq!(storage.stats().0[0].timeouts, 3);
+            });
+        },
+    );
+}
+
+#[test]
 fn local_hits_keep_serving_while_the_remote_level_is_in_cooldown() {
     // L0 (local) holds the entry, L1 (remote) has tripped its gate:
     // lookups still hit L0, the skipped remote is not contacted, and a
