@@ -345,6 +345,7 @@ impl BackoffStorage {
     /// Wrapping the chain as a whole would leave the levels ungated: the
     /// chain reports a level that outlasted its share as an ordinary
     /// error, which the wrapper would count as an answer.
+    #[cfg_attr(not(any_cache_remote), allow(dead_code))]
     pub(crate) fn gated_levels(levels: Vec<Arc<dyn Storage>>) -> Vec<Arc<dyn Storage>> {
         levels.into_iter().map(Self::chain_level).collect()
     }
