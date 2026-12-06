@@ -2193,9 +2193,10 @@ fn each_level_of_a_gated_pair_carries_its_own_gate() {
 
                 // The third timeout reached the threshold, so the stalled
                 // level's own gate is open: the next lookup skips it without
-                // a read, and the healthy level still serves. A wrapped
-                // chain-as-a-whole would have reset the gate on each of the
-                // three timeouts and read the stalled level a fourth time.
+                // a read, and the healthy level still serves. A single gate
+                // around the whole pair would have counted each of these
+                // lookups as an answer and read the stalled level a fourth
+                // time.
                 match storage.get("hit_key").await.unwrap() {
                     Cache::Hit(_) => {}
                     _ => panic!("the healthy level must keep serving"),
