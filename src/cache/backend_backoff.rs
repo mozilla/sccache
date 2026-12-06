@@ -720,13 +720,13 @@ mod test {
         // The cooldown is running: refuse, admit nothing.
         assert!(backoff.try_admit().is_none());
         std::thread::sleep(Duration::from_millis(40));
-        // Expired: the first lookup becomes the single recovery probe…
+        // Expired: the first lookup becomes the single recovery probe.
         let probe = backoff.try_admit();
         assert!(
             matches!(probe, Some(Admission::Probe(_))),
             "the expired cooldown admits the single recovery probe"
         );
-        // …and a second concurrent lookup keeps skipping until it answers.
+        // A second concurrent lookup keeps skipping until it answers.
         assert!(backoff.try_admit().is_none());
         // The probe timing out again restarts the cooldown.
         backoff.record_timed_out(probe.unwrap());
