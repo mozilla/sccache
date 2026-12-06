@@ -733,19 +733,15 @@ where
                 );
                 Ok(CacheLookupResult::Miss(MissType::ForcedRecache))
             }
-            (Ok(Err(err)), _) if err.is::<crate::cache::backend_backoff::LevelSkipped>() => {
+            (Ok(Err(err)), duration)
+                if err.is::<crate::cache::backend_backoff::LevelSkipped>()
+                    || err.is::<crate::cache::backend_backoff::LevelTimedOut>() =>
+            {
                 debug!(
-                    "[{}]: Cache read skipped (backend backoff) in {}",
+                    "[{}]: Cache read skipped or timed out ({:#}) in {}",
                     out_pretty,
-                    fmt_duration_as_secs(&start.elapsed())
-                );
-                Ok(CacheLookupResult::Miss(MissType::TimedOut))
-            }
-            (Ok(Err(err)), _) if err.is::<crate::cache::backend_backoff::LevelTimedOut>() => {
-                debug!(
-                    "[{}]: Cache read timed out (backend backoff) in {}",
-                    out_pretty,
-                    fmt_duration_as_secs(&start.elapsed())
+                    err,
+                    fmt_duration_as_secs(&duration)
                 );
                 Ok(CacheLookupResult::Miss(MissType::TimedOut))
             }
