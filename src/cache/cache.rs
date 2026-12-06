@@ -310,20 +310,18 @@ pub fn storage_from_config(
     if let Some(cache_type) = &config.cache {
         debug!("Configuring single cache from CacheType");
         let storage = build_single_cache(cache_type, &config.basedirs, config.skip_cache_check)?;
-        // A standalone backend bounds its own reads and carries the per-level
-        // backoff gate (the degenerate one-level chain). The GCS fallback, if
-        // one is configured, becomes a second level of its own — and a
-        // two-level chain wraps both levels, so the gate still rides.
+        // A backend's reads are bounded and gated wherever it is used: each
+        // level of the fallback pair carries its own gate, and a backend on
+        // its own is wrapped as a single level.
         if let Some(fallback) =
             gcs_fallback_storage(cache_type, &config.basedirs, config.skip_cache_check)?
         {
             debug!("Adding the gcs fallback as a second cache level");
-            return Ok(crate::cache::backend_backoff::BackoffStorage::chain_level(
-                Arc::new(MultiLevelStorage::new(vec![storage, fallback])),
-            ));
+            let levels = crate::cache::backend_backoff::BackoffStorage::gated_levels(vec![
+                storage, fallback,
+            ]);
+            return Ok(Arc::new(MultiLevelStorage::new(levels)));
         }
-        // A standalone backend bounds its own reads and carries the per-level
-        // backoff gate (the degenerate one-level chain).
         return Ok(crate::cache::backend_backoff::BackoffStorage::standalone(
             storage,
         ));

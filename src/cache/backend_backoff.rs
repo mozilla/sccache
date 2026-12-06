@@ -341,9 +341,18 @@ impl BackoffStorage {
         })
     }
 
-    /// Wrap a standalone (single) cache backend. The wrapper applies the
-    /// full read timeout itself. (Without a remote cache feature there is
-    /// no standalone backend; the wrapper then wraps chain levels only.)
+    /// Wrap every level of a chain, so each one carries its own gate.
+    /// Wrapping the chain as a whole would leave the levels ungated: the
+    /// chain reports a level that outlasted its share as an ordinary
+    /// error, which the wrapper would count as an answer.
+    pub(crate) fn gated_levels(levels: Vec<Arc<dyn Storage>>) -> Vec<Arc<dyn Storage>> {
+        levels.into_iter().map(Self::chain_level).collect()
+    }
+
+    /// Wrap a standalone (single) cache backend, one configured without a
+    /// fallback level. The wrapper applies the full read timeout itself.
+    /// (Without a remote cache feature there is no standalone backend; the
+    /// wrapper then wraps chain levels only.)
     #[cfg_attr(not(any_cache_remote), allow(dead_code))]
     pub(crate) fn standalone(inner: Arc<dyn Storage>) -> Arc<dyn Storage> {
         Arc::new(Self {
