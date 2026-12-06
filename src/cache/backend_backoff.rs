@@ -156,8 +156,8 @@ impl BackendBackoff {
     ///
     /// | `open_until`       | probe window            | result |
     /// |--------------------|-------------------------|--------|
-    /// | `None`             | –                       | admit as a plain read |
-    /// | `Some(t)`, running | –                       | refuse |
+    /// | `None`             | n/a                     | admit as a plain read |
+    /// | `Some(t)`, running | n/a                     | refuse |
     /// | `Some(t)`, expired | none, or window passed  | admit as the probe, arm `probe_deadline` |
     /// | `Some(t)`, expired | window still in future  | refuse |
     ///

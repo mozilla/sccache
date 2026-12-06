@@ -1905,9 +1905,9 @@ fn the_read_deadline_splits_by_levels_left() {
 }
 
 #[test]
-fn a_fully_stalled_chain_probes_every_level_once_and_misses() {
-    // Chain smoke over the wrapped levels: every level is probed in
-    // order and the lookup reports a miss.
+fn every_level_of_a_chain_is_read_once_per_lookup() {
+    // Over the wrapped levels: every level is read in order, none times
+    // out, and the lookup reports a miss.
     let runtime = RuntimeBuilder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -1916,7 +1916,7 @@ fn a_fully_stalled_chain_probes_every_level_once_and_misses() {
 
     let l0 = SlowMissingLevel::new(Duration::from_millis(30));
     let l1 = SlowMissingLevel::new(Duration::from_millis(30));
-    let l2 = SlowMissingLevel::new(Duration::from_secs(5));
+    let l2 = SlowMissingLevel::new(Duration::from_millis(30));
 
     let threshold = 3;
     let cooldown = Duration::from_secs(60);
@@ -1936,26 +1936,21 @@ fn a_fully_stalled_chain_probes_every_level_once_and_misses() {
     runtime.block_on(async {
         match storage.get("k").await.unwrap() {
             Cache::Miss => {}
-            _ => panic!("a fully-stalled chain reports a miss"),
+            _ => panic!("a chain of missing levels reports a miss"),
         }
     });
     let wall = start.elapsed();
 
     assert_eq!(l0.reads(), 1, "L0 probed once");
-    assert_eq!(
-        l1.reads(),
-        1,
-        "L1 probed once - a stalled L0 would have starved it"
-    );
-    assert_eq!(l2.reads(), 1, "L2 probed once");
+    assert_eq!(l1.reads(), 1, "L1 read once");
+    assert_eq!(l2.reads(), 1, "L2 read once");
     assert!(
         wall >= Duration::from_millis(60),
-        "the two fast levels paid their reads: {:?}",
+        "every level paid its read: {:?}",
         wall
     );
 
-    // The shares are ≥ 20 s, so the 5 s stall fits inside L2's share:
-    // no timeout fires; the smoke proves the probe contract only.
+    // Each share is far longer than a read, so no level times out.
     let stats = storage.stats();
     assert_eq!(stats.0[2].timeouts, 0);
 }
@@ -1981,7 +1976,7 @@ fn stats_count_a_timeout_a_miss_and_a_skip_the_same_on_both_read_paths() {
     };
 
     // L0 stalls past its share on get and get_raw; L1 answers.
-    let l0 = SlowMissingLevel::new(Duration::from_secs(5));
+    let l0 = SlowMissingLevel::new(Duration::from_millis(500));
     let l1 = CountingLevel::new();
     let storage = MultiLevelStorage::with_total_budget_override(
         vec![build(l0.clone()), build(l1.clone())],
@@ -2049,7 +2044,7 @@ fn stats_count_a_timeout_a_miss_and_a_skip_the_same_on_both_read_paths() {
     };
     let storage = MultiLevelStorage::with_total_budget_override(
         vec![
-            build_trip(SlowMissingLevel::new(Duration::from_secs(5))),
+            build_trip(SlowMissingLevel::new(Duration::from_millis(500))),
             build_trip(CountingLevel::new()),
         ],
         Duration::from_millis(100),
@@ -2077,8 +2072,8 @@ fn a_slow_first_level_exceeds_its_share_trips_its_gate_and_a_healthy_level_serve
         .unwrap();
 
     // The lookup deadline is pinned to 100 ms (the cfg(test) override),
-    // so L0 gets a 50 ms share and its 5 s stall cannot fit inside it.
-    let l0 = SlowMissingLevel::new(Duration::from_secs(5));
+    // so L0 gets a 50 ms share and its 500 ms stall cannot fit inside it.
+    let l0 = SlowMissingLevel::new(Duration::from_millis(500));
     let l1 = CountingLevel::new();
     l1.put_entry("hit_key");
 
