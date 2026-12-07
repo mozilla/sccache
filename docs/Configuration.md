@@ -210,7 +210,7 @@ Note that some env variables may need sccache server restart to take effect.
 * `SCCACHE_DIST_CLIENT_CACHE_DIR` distributed toolchain cache directory; overrides `[dist].cache_dir` from the configuration file.
 * `SCCACHE_DTLTO_JOBS` how many ThinLTO backend jobs `sccache --dtlto` runs at a time. Defaults to the number of CPUs. See [ThinLTO](ThinLTO.md)
 * `SCCACHE_IDLE_TIMEOUT` how long the local daemon process waits for more client requests before exiting, in seconds. Set to `0` to run sccache permanently
-* `SCCACHE_STARTUP_NOTIFY` specify a path to a socket which will be used for server completion notification
+* `SCCACHE_STARTUP_NOTIFY` specify a path to a socket which will be used for server completion notification; on Unix, `-` means a socket passed as the server's stdin, which is how the client starts the server
 * `SCCACHE_MAX_FRAME_LENGTH` how much data can be transferred between client and server
 * `SCCACHE_NO_DAEMON` set to `1` to disable putting the server to the background
 * `SCCACHE_CLIENT_SIDE` set to `1` to run the compile in the client process and use the daemon only as a gateway to the cache storage (see [the architecture doc](Architecture.md#client-side-mode-sccache_client_side)). This is the recommended mode and is expected to become the only supported configuration in the future. Ignored when `SCCACHE_LOG` or distributed compilation is in use.

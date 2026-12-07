@@ -95,25 +95,31 @@ async fn read_server_startup_status<R: AsyncReadExt + Unpin>(
 /// for it to start up.
 #[cfg(not(windows))]
 fn run_server_process(startup_timeout: Option<Duration>) -> Result<ServerStartup> {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
     trace!("run_server_process");
-    let tempdir = tempfile::Builder::new().prefix("sccache").tempdir()?;
-    let socket_path = tempdir.path().join("sock");
     let runtime = new_client_runtime()?;
     let exe_path = env::current_exe()?;
     let workdir = exe_path.parent().expect("executable path has no parent?!");
 
-    // Spawn a blocking task to bind the Unix socket. Note that the socket
-    // must be bound before spawning `_child` below to avoid a race between
-    // the parent binding the socket and the child connecting to it.
-    let listener = {
+    // The server reports back over a socketpair handed over as its stdin
+    // rather than a socket bound under TMPDIR: a long TMPDIR made the bind
+    // fail, and with it every compile that had to start a server. Once the
+    // spawn returns, the server holds the only copy of its end, so a server
+    // that exits without reporting is seen at once as end-of-file.
+    let (startup, server_end) = UnixStream::pair()?;
+    startup.set_nonblocking(true)?;
+    let startup = {
         let _guard = runtime.enter();
-        tokio::net::UnixListener::bind(&socket_path)?
+        tokio::net::UnixStream::from_std(startup)?
     };
 
     let _child = process::Command::new(&exe_path)
         .current_dir(workdir)
+        .stdin(OwnedFd::from(server_end))
         .env("SCCACHE_START_SERVER", "1")
-        .env("SCCACHE_STARTUP_NOTIFY", &socket_path)
+        .env("SCCACHE_STARTUP_NOTIFY", "-")
         .env("RUST_BACKTRACE", "1")
         // The daemon is always a storage proxy; it never runs in client-side
         // mode itself.  Strip the variable so an inherited value cannot
@@ -122,9 +128,9 @@ fn run_server_process(startup_timeout: Option<Duration>) -> Result<ServerStartup
         .spawn()?;
 
     let startup = async move {
-        let (socket, _) = listener.accept().await?;
-
-        read_server_startup_status(socket).await
+        read_server_startup_status(startup)
+            .await
+            .context("server exited before reporting its startup status")
     };
 
     let timeout = startup_timeout.unwrap_or(SERVER_STARTUP_TIMEOUT);
@@ -880,20 +886,28 @@ pub fn run_command(cmd: Command) -> Result<i32> {
         }
         Command::InternalStartServer => {
             trace!("Command::InternalStartServer");
+            let notify = server::StartupNotify::from_env()?;
+            #[cfg(not(windows))]
+            let mut preserve = match &notify {
+                server::StartupNotify::Stream(s) => vec![s.as_raw_fd()],
+                _ => vec![],
+            };
+            #[cfg(windows)]
+            let mut preserve = Vec::new();
             if env::var("SCCACHE_ERROR_LOG").is_ok() {
                 let f = create_error_log()?;
                 #[cfg(not(windows))]
-                let preserve = [f.as_raw_fd()];
+                preserve.push(f.as_raw_fd());
                 #[cfg(windows)]
-                let preserve = [f.as_raw_handle()];
+                preserve.push(f.as_raw_handle());
                 // Can't report failure here, we're already daemonized.
                 daemonize(&preserve)?;
                 redirect_error_log(f)?;
             } else {
                 // We aren't asking for a log file
-                daemonize(&[])?;
+                daemonize(&preserve)?;
             }
-            server::start_server(config, &get_addr())?;
+            server::start_server(config, &get_addr(), notify)?;
         }
         Command::StartServer => {
             trace!("Command::StartServer");

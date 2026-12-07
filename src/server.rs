@@ -174,25 +174,60 @@ fn notify_server_startup_internal<W: Write>(mut w: W, status: ServerStartup) -> 
     util::write_length_prefixed_bincode(&mut w, status)
 }
 
+/// Where the server reports its startup status, from `SCCACHE_STARTUP_NOTIFY`.
+pub enum StartupNotify {
+    None,
+    /// A Unix socket or Windows named pipe to connect to.
+    Path(OsString),
+    /// `SCCACHE_STARTUP_NOTIFY=-`: a socket the client passed as our stdin.
+    /// Unlike a path it needs no temp directory, so a long `TMPDIR` cannot
+    /// break startup.
+    #[cfg(unix)]
+    Stream(std::os::unix::net::UnixStream),
+}
+
+impl StartupNotify {
+    /// Must run before daemonizing, which points stdin at /dev/null. The
+    /// clone is close-on-exec, so compilers the server runs do not get it,
+    /// and lands above fd 2, so that redirect cannot close it either.
+    pub fn from_env() -> Result<Self> {
+        Ok(match env::var_os("SCCACHE_STARTUP_NOTIFY") {
+            None => StartupNotify::None,
+            #[cfg(unix)]
+            Some(name) if name == "-" => {
+                use anyhow::Context as _;
+                use std::os::fd::AsFd;
+                let fd = io::stdin()
+                    .as_fd()
+                    .try_clone_to_owned()
+                    .context("SCCACHE_STARTUP_NOTIFY=- but stdin is closed")?;
+                StartupNotify::Stream(fd.into())
+            }
+            Some(name) => StartupNotify::Path(name),
+        })
+    }
+}
+
 #[cfg(unix)]
-fn notify_server_startup(name: Option<&OsString>, status: ServerStartup) -> Result<()> {
+fn notify_server_startup(notify: &StartupNotify, status: ServerStartup) -> Result<()> {
     use std::os::unix::net::UnixStream;
-    let name = match name {
-        Some(s) => s,
-        None => return Ok(()),
-    };
     debug!("notify_server_startup({:?})", status);
-    let stream = UnixStream::connect(name)?;
-    notify_server_startup_internal(stream, status)
+    match notify {
+        StartupNotify::None => Ok(()),
+        StartupNotify::Path(name) => {
+            notify_server_startup_internal(UnixStream::connect(name)?, status)
+        }
+        StartupNotify::Stream(stream) => notify_server_startup_internal(stream, status),
+    }
 }
 
 #[cfg(windows)]
-fn notify_server_startup(name: Option<&OsString>, status: ServerStartup) -> Result<()> {
+fn notify_server_startup(notify: &StartupNotify, status: ServerStartup) -> Result<()> {
     use fs::OpenOptions;
 
-    let name = match name {
-        Some(s) => s,
-        None => return Ok(()),
+    let name = match notify {
+        StartupNotify::Path(name) => name,
+        StartupNotify::None => return Ok(()),
     };
     let pipe = OpenOptions::new().write(true).read(true).open(name)?;
     notify_server_startup_internal(pipe, status)
@@ -497,7 +532,11 @@ thread_local! {
 ///
 /// Spins an event loop handling client connections until a client
 /// requests a shutdown.
-pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()> {
+pub fn start_server(
+    config: &Config,
+    addr: &crate::net::SocketAddr,
+    notify: StartupNotify,
+) -> Result<()> {
     info!("start_server: {addr}");
     let panic_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -517,15 +556,13 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
     let pool = runtime.handle().clone();
     let dist_client = DistClientContainer::new(config, &pool);
 
-    let notify = env::var_os("SCCACHE_STARTUP_NOTIFY");
-
     let raw_storage = match storage_from_config(config, &pool) {
         Ok(storage) => storage,
         Err(err) => {
             error!("storage init failed for: {err:?}");
 
             notify_server_startup(
-                notify.as_ref(),
+                &notify,
                 ServerStartup::Err {
                     reason: err.to_string(),
                 },
@@ -542,7 +579,7 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
                 error!("storage check failed for: {err:?}");
 
                 notify_server_startup(
-                    notify.as_ref(),
+                    &notify,
                     ServerStartup::Err {
                         reason: err.to_string(),
                     },
@@ -626,7 +663,7 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
         Ok((addr, run)) => {
             info!("server started, listening on {addr}");
             notify_server_startup(
-                notify.as_ref(),
+                &notify,
                 ServerStartup::Ok {
                     addr: addr.to_string(),
                 },
@@ -637,16 +674,16 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
         Err(e) => {
             error!("failed to start server: {}", e);
             if io::ErrorKind::AddrInUse == e.kind() {
-                notify_server_startup(notify.as_ref(), ServerStartup::AddrInUse)?;
+                notify_server_startup(&notify, ServerStartup::AddrInUse)?;
             } else if cfg!(windows) && Some(10013) == e.raw_os_error() {
                 // 10013 is the "WSAEACCES" error, which can occur if the requested port
                 // has been allocated for other purposes, such as winNAT or Hyper-V.
                 let windows_help_message = "A Windows port exclusion is blocking use of the configured port.\nTry setting SCCACHE_SERVER_PORT to a new value.";
                 let reason: String = format!("{windows_help_message}\n{e}");
-                notify_server_startup(notify.as_ref(), ServerStartup::Err { reason })?;
+                notify_server_startup(&notify, ServerStartup::Err { reason })?;
             } else {
                 let reason = e.to_string();
-                notify_server_startup(notify.as_ref(), ServerStartup::Err { reason })?;
+                notify_server_startup(&notify, ServerStartup::Err { reason })?;
             }
             Err(e.into())
         }
