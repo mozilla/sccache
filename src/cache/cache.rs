@@ -310,13 +310,21 @@ pub fn storage_from_config(
     if let Some(cache_type) = &config.cache {
         debug!("Configuring single cache from CacheType");
         let storage = build_single_cache(cache_type, &config.basedirs, config.skip_cache_check)?;
+        // A backend's reads are bounded and gated wherever it is used: each
+        // level of the fallback pair carries its own gate, and a backend on
+        // its own is wrapped as a single level.
         if let Some(fallback) =
             gcs_fallback_storage(cache_type, &config.basedirs, config.skip_cache_check)?
         {
             debug!("Adding the gcs fallback as a second cache level");
-            return Ok(Arc::new(MultiLevelStorage::new(vec![storage, fallback])));
+            let levels = crate::cache::backend_backoff::BackoffStorage::gated_levels(vec![
+                storage, fallback,
+            ]);
+            return Ok(Arc::new(MultiLevelStorage::new(levels)));
         }
-        return Ok(storage);
+        return Ok(crate::cache::backend_backoff::BackoffStorage::standalone(
+            storage,
+        ));
     }
 
     // No remote cache configured - use disk cache only

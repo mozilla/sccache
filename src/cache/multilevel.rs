@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use bytes::Bytes;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -37,6 +38,32 @@ macro_rules! inc_stat {
     };
 }
 
+/// How one level's read inside a chain lookup ended. A skipped or
+/// timed-out level was not actually checked, so it is never counted as
+/// a miss; a timeout is counted on the level's stats, a skip on
+/// neither side.
+enum LevelOutcome<R> {
+    /// The level's backoff gate is open: passed over without paying
+    /// its timeout.
+    Skipped,
+    /// The level ran out of its share of the lookup deadline, or
+    /// reported its own timeout marker: counted under `timeouts`.
+    TimedOut,
+    /// The level answered - a hit, a miss, or a fast error. The
+    /// lookup probed it, so a miss here is a miss.
+    Answered(Result<R>),
+}
+
+impl<R> LevelOutcome<R> {
+    fn map_answered<T>(self, f: impl FnOnce(R) -> T) -> LevelOutcome<T> {
+        match self {
+            LevelOutcome::Answered(value) => LevelOutcome::Answered(value.map(f)),
+            LevelOutcome::Skipped => LevelOutcome::Skipped,
+            LevelOutcome::TimedOut => LevelOutcome::TimedOut,
+        }
+    }
+}
+
 /// Lock-free atomic counters for multi-level cache statistics.
 /// Stored directly in MultiLevelStorage to avoid mutex contention.
 struct AtomicLevelStats {
@@ -44,6 +71,7 @@ struct AtomicLevelStats {
     location: String,
     hits: AtomicU64,
     misses: AtomicU64,
+    timeouts: AtomicU64,
     writes: AtomicU64,
     write_failures: AtomicU64,
     backfills_from: AtomicU64,
@@ -59,6 +87,7 @@ impl AtomicLevelStats {
             location,
             hits: Default::default(),
             misses: Default::default(),
+            timeouts: Default::default(),
             writes: Default::default(),
             write_failures: Default::default(),
             backfills_from: Default::default(),
@@ -92,6 +121,7 @@ impl AtomicLevelStats {
             location: self.location.clone(),
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
+            timeouts: self.timeouts.load(Ordering::Relaxed),
             writes: self.writes.load(Ordering::Relaxed),
             write_failures: self.write_failures.load(Ordering::Relaxed),
             backfills_from: self.backfills_from.load(Ordering::Relaxed),
@@ -113,6 +143,9 @@ pub struct LevelStats {
     pub hits: u64,
     /// Number of cache misses (checked but not found) at this level
     pub misses: u64,
+    /// Number of reads at this level that ran out of their time budget
+    #[serde(default)]
+    pub timeouts: u64,
     /// Number of successful writes to this level
     pub writes: u64,
     /// Number of failed writes to this level
@@ -155,6 +188,7 @@ impl std::ops::AddAssign for LevelStats {
         // name and location identify the level — keep lhs values
         self.hits += rhs.hits;
         self.misses += rhs.misses;
+        self.timeouts += rhs.timeouts;
         self.writes += rhs.writes;
         self.write_failures += rhs.write_failures;
         self.backfills_from += rhs.backfills_from;
@@ -218,6 +252,11 @@ impl LevelStats {
         stats.push((
             format!("  {} misses", self.name),
             self.misses.to_string(),
+            0,
+        ));
+        stats.push((
+            format!("  {} timeouts", self.name),
+            self.timeouts.to_string(),
             0,
         ));
 
@@ -326,6 +365,10 @@ pub struct MultiLevelStorage {
     atomic_stats: Vec<Arc<AtomicLevelStats>>,
     /// Base directories for path normalization, propagated to compiler pipeline
     basedirs: Vec<Vec<u8>>,
+    /// Test-only: pins the lookup deadline (mirrors the wrapper's
+    /// `timeout_override`).
+    #[cfg(test)]
+    total_budget_override: Option<Duration>,
 }
 
 impl MultiLevelStorage {
@@ -363,12 +406,89 @@ impl MultiLevelStorage {
             write_error_policy,
             atomic_stats,
             basedirs,
+            #[cfg(test)]
+            total_budget_override: None,
         }
+    }
+
+    /// Test-only constructor: the chain with the lookup deadline pinned.
+    #[cfg(test)]
+    pub(crate) fn with_total_budget_override(
+        levels: Vec<Arc<dyn Storage>>,
+        total_budget: Duration,
+    ) -> Self {
+        let mut storage = Self::new(levels);
+        storage.total_budget_override = Some(total_budget);
+        storage
     }
 
     /// Get a snapshot of current multi-level cache statistics.
     pub fn stats(&self) -> MultiLevelStats {
         MultiLevelStats(self.atomic_stats.iter().map(|s| s.snapshot()).collect())
+    }
+
+    /// The read deadline a lookup splits across its levels.
+    fn total_read_budget(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(budget) = self.total_budget_override {
+            return budget;
+        }
+        crate::cache::backend_backoff::read_timeout()
+    }
+
+    /// Run one level's read under its share of the lookup deadline and
+    /// classify the outcome. A level cut by the timer - or reporting its
+    /// own timeout marker - is counted under `timeouts` and marked
+    /// unchecked; a gated level is skipped and marked unchecked; a fast
+    /// backend error is an answered read the caller probes. The first
+    /// skip or timeout a lookup sees is the error it reports.
+    async fn gated_level_read<F, R>(
+        &self,
+        idx: usize,
+        budget: Duration,
+        start: Instant,
+        make_read: impl FnOnce() -> F,
+        unchecked: &mut Option<anyhow::Error>,
+    ) -> LevelOutcome<R>
+    where
+        F: Future<Output = Result<R>>,
+    {
+        let read = make_read();
+        tokio::pin!(read);
+        let result = match tokio::time::timeout(budget, read.as_mut()).await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::Error::new(
+                crate::cache::backend_backoff::LevelTimedOut,
+            )),
+        };
+        match result {
+            Ok(answered) => LevelOutcome::Answered(Ok(answered)),
+            Err(error) if error.is::<crate::cache::backend_backoff::LevelSkipped>() => {
+                debug!(
+                    "Cache level {} is in backoff, skipping it for this lookup",
+                    idx
+                );
+                unchecked.get_or_insert_with(|| {
+                    anyhow::Error::new(crate::cache::backend_backoff::LevelSkipped)
+                });
+                LevelOutcome::Skipped
+            }
+            Err(error) if error.is::<crate::cache::backend_backoff::LevelTimedOut>() => {
+                warn!(
+                    "Cache level {} timed out after {:?}, trying next level",
+                    idx,
+                    start.elapsed()
+                );
+                inc_stat!(self.atomic_stats.get(idx), timeouts, 1);
+                unchecked.get_or_insert_with(|| {
+                    anyhow::Error::new(crate::cache::backend_backoff::LevelTimedOut)
+                });
+                LevelOutcome::TimedOut
+            }
+            // Any other error is the level answering with a fast error:
+            // probed, and counted as a miss like any other answer.
+            Err(error) => LevelOutcome::Answered(Err(error)),
+        }
     }
 
     /// Create a multi-level storage from configuration.
@@ -418,7 +538,9 @@ impl MultiLevelStorage {
                     rw_mode,
                     config.basedirs.clone(),
                 ));
-                storages.push(disk_storage);
+                storages.push(crate::cache::backend_backoff::BackoffStorage::chain_level(
+                    disk_storage,
+                ));
                 trace!("Added disk cache level");
             } else {
                 // Build remote cache - get the appropriate CacheType
@@ -434,11 +556,15 @@ impl MultiLevelStorage {
                         .with_context(|| {
                             format!("Failed to build cache for level '{}'", level_name)
                         })?;
-                storages.push(storage);
+                storages.push(crate::cache::backend_backoff::BackoffStorage::chain_level(
+                    storage,
+                ));
                 trace!("Added cache level: {}", level_name);
                 if let Some(fallback) =
                     gcs_fallback_storage(&cache_type, &config.basedirs, config.skip_cache_check)?
                 {
+                    let fallback =
+                        crate::cache::backend_backoff::BackoffStorage::chain_level(fallback);
                     storages.push(fallback);
                     trace!("Added the fallback level of: {}", level_name);
                 }
@@ -476,21 +602,25 @@ impl MultiLevelStorage {
         Ok(())
     }
 
-    fn record_read_hit(&self, hit_level: usize, duration: Duration) {
+    fn record_read_hit(&self, hit_level: usize, duration: Duration, probed: &[usize]) {
         inc_stat!(self.atomic_stats.get(hit_level), hits, 1);
         inc_stat!(
             self.atomic_stats.get(hit_level),
             hit_duration_nanos,
             duration.as_nanos() as u64
         );
-        for miss_idx in 0..hit_level {
-            inc_stat!(self.atomic_stats.get(miss_idx), misses, 1);
+        for miss_idx in probed {
+            if *miss_idx < hit_level {
+                inc_stat!(self.atomic_stats.get(*miss_idx), misses, 1);
+            }
         }
     }
 
-    fn record_all_read_misses(&self) {
-        for idx in 0..self.levels.len() {
-            inc_stat!(self.atomic_stats.get(idx), misses, 1);
+    /// Count a miss on every level this lookup actually probed; a level
+    /// skipped by its backoff gate was not checked, so it is not a miss.
+    fn record_read_misses(&self, probed: &[usize]) {
+        for idx in probed {
+            inc_stat!(self.atomic_stats.get(*idx), misses, 1);
         }
     }
 
@@ -571,84 +701,142 @@ impl MultiLevelStorage {
 #[async_trait]
 impl CacheStorage for MultiLevelStorage {
     async fn get(&self, key: &str) -> Result<Cache> {
+        let total_budget = self.total_read_budget();
+        let lookup_start = Instant::now();
+        let level_count = self.levels.len();
+        let mut probed = Vec::with_capacity(level_count);
+        // The first level this lookup could not actually check - a gate
+        // skip or a level that outlasted its budget. The lookup then ends
+        // as a timed-out lookup, never as a clean miss.
+        let mut unchecked = None;
+
         for (idx, level) in self.levels.iter().enumerate() {
+            let levels_left = (level_count - idx) as u32;
+            let budget = crate::cache::backend_backoff::level_budget(
+                total_budget,
+                lookup_start.elapsed(),
+                levels_left,
+            );
             let start = Instant::now();
             let mut raw_bytes_for_backfill = None;
-            let cache_result = if idx > 0 {
-                match level.get_with_raw(key).await {
-                    Ok((cache, raw_bytes)) => {
-                        raw_bytes_for_backfill = raw_bytes;
-                        Ok(cache)
-                    }
-                    Err(error) => Err(error),
-                }
+            let read = if idx > 0 {
+                self.gated_level_read(
+                    idx,
+                    budget,
+                    start,
+                    || level.get_with_raw(key),
+                    &mut unchecked,
+                )
+                .await
+                .map_answered(|(cache, raw_bytes)| {
+                    raw_bytes_for_backfill = raw_bytes;
+                    cache
+                })
             } else {
-                level.get(key).await
+                self.gated_level_read(idx, budget, start, || level.get(key), &mut unchecked)
+                    .await
             };
 
-            match cache_result {
-                Ok(Cache::Hit(entry)) => {
-                    let duration = start.elapsed();
-                    debug!("Cache hit at level {} in {:?}", idx, duration);
+            match read {
+                LevelOutcome::Skipped | LevelOutcome::TimedOut => continue,
+                LevelOutcome::Answered(cache_result) => {
+                    probed.push(idx);
+                    match cache_result {
+                        Ok(Cache::Hit(entry)) => {
+                            let duration = start.elapsed();
+                            debug!("Cache hit at level {} in {:?}", idx, duration);
 
-                    self.record_read_hit(idx, duration);
+                            self.record_read_hit(idx, duration, &probed);
 
-                    // Raw bytes obtained above are reused for backfilling;
-                    // no second read is needed for a raw-capable level.
-                    if let Some(raw_bytes) = raw_bytes_for_backfill {
-                        self.backfill_raw_hit(key, &raw_bytes, idx);
-                    } else if idx > 0 {
-                        debug!(
-                            "Cache backend at level {} does not support get_raw(), skipping backfill",
-                            idx
-                        );
+                            // Raw bytes obtained above are reused for backfilling;
+                            // no second read is needed for a raw-capable level.
+                            if let Some(raw_bytes) = raw_bytes_for_backfill {
+                                self.backfill_raw_hit(key, &raw_bytes, idx);
+                            } else if idx > 0 {
+                                debug!(
+                                    "Cache backend at level {} does not support get_raw(), skipping backfill",
+                                    idx
+                                );
+                            }
+
+                            return Ok(Cache::Hit(entry));
+                        }
+                        Ok(Cache::Miss) => {
+                            trace!("Cache miss at level {}, trying next level", idx);
+                        }
+                        Ok(other) => {
+                            return Ok(other);
+                        }
+                        Err(e) => {
+                            warn!(
+                                "Error checking cache level {}: {}, trying next level",
+                                idx, e
+                            );
+                        }
                     }
-
-                    return Ok(Cache::Hit(entry));
-                }
-                Ok(Cache::Miss) => {
-                    trace!("Cache miss at level {}, trying next level", idx);
-                    continue;
-                }
-                Ok(other) => {
-                    return Ok(other);
-                }
-                Err(e) => {
-                    warn!(
-                        "Error checking cache level {}: {}, trying next level",
-                        idx, e
-                    );
-                    continue;
                 }
             }
         }
         debug!("Cache miss at all levels");
 
-        self.record_all_read_misses();
+        self.record_read_misses(&probed);
+
+        // A lookup that could not check every level reports the way a
+        // timed-out lookup reports (the caller maps the markers to
+        // `MissType::TimedOut`), so the stats keep counting the lookups
+        // the backend never answered.
+        if let Some(error) = unchecked {
+            return Err(error);
+        }
 
         Ok(Cache::Miss)
     }
 
     async fn get_raw(&self, key: &str) -> Result<Option<Bytes>> {
+        let total_budget = self.total_read_budget();
+        let lookup_start = Instant::now();
+        let level_count = self.levels.len();
+        let mut probed = Vec::with_capacity(level_count);
+        let mut unchecked = None;
+
         for (idx, level) in self.levels.iter().enumerate() {
+            let levels_left = (level_count - idx) as u32;
+            let budget = crate::cache::backend_backoff::level_budget(
+                total_budget,
+                lookup_start.elapsed(),
+                levels_left,
+            );
             let start = Instant::now();
-            match level.get_raw(key).await {
-                Ok(Some(bytes)) => {
-                    self.record_read_hit(idx, start.elapsed());
-                    self.backfill_raw_hit(key, &bytes, idx);
-                    return Ok(Some(bytes));
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    warn!(
-                        "Error checking cache level {}: {}, trying next level",
-                        idx, error
-                    );
+            let read = self
+                .gated_level_read(idx, budget, start, || level.get_raw(key), &mut unchecked)
+                .await;
+
+            match read {
+                LevelOutcome::Skipped | LevelOutcome::TimedOut => continue,
+                LevelOutcome::Answered(read_result) => {
+                    probed.push(idx);
+                    match read_result {
+                        Ok(Some(bytes)) => {
+                            self.record_read_hit(idx, start.elapsed(), &probed);
+                            self.backfill_raw_hit(key, &bytes, idx);
+                            return Ok(Some(bytes));
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            warn!(
+                                "Error checking cache level {}: {}, trying next level",
+                                idx, error
+                            );
+                        }
+                    }
                 }
             }
         }
 
-        self.record_all_read_misses();
+        self.record_read_misses(&probed);
+        if let Some(error) = unchecked {
+            return Err(error);
+        }
         Ok(None)
     }
 
