@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
+use crate::cache::multilevel::MultiLevelStats;
 use crate::cache::{Cache, CacheMode, CacheStorage, CacheWrite, PreprocessorCacheStorage, Storage};
 use crate::compiler::PreprocessorCacheEntry;
 use crate::config::PreprocessorCacheModeConfig;
@@ -66,6 +67,11 @@ impl CacheStorage for ReadOnlyStorage {
     /// Get the maximum storage size, if applicable.
     async fn max_size(&self) -> Result<Option<u64>> {
         self.0.max_size().await
+    }
+
+    /// Get multi-level cache statistics, if the inner storage is multi-level.
+    fn multilevel_stats(&self) -> Option<MultiLevelStats> {
+        self.0.multilevel_stats()
     }
 
     /// Return the base directories for path normalization if configured
@@ -175,6 +181,22 @@ mod test {
         let readonly_storage = ReadOnlyStorage(std::sync::Arc::new(disk_cache));
 
         assert_eq!(readonly_storage.basedirs(), basedirs.as_slice());
+    }
+
+    #[test]
+    fn readonly_storage_forwards_multilevel_stats() {
+        let storage = ReadOnlyStorage(Arc::new(MockStorage::new(None, false)));
+        assert!(storage.multilevel_stats().is_none());
+
+        let levels: Vec<Arc<dyn Storage>> = vec![
+            Arc::new(MockStorage::new(None, false)),
+            Arc::new(MockStorage::new(None, false)),
+        ];
+        let storage = ReadOnlyStorage(Arc::new(crate::cache::multilevel::MultiLevelStorage::new(
+            levels,
+        )));
+        let stats = storage.multilevel_stats().expect("multi-level stats");
+        assert_eq!(stats.0.len(), 2);
     }
 
     #[test]
