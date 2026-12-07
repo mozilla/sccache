@@ -19,6 +19,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial(reqwest_tls_env)]
+    #[cfg(vendored_cert_store)]
     fn http_transport_builds_with_invalid_native_ca_paths() -> reqwest::Result<()> {
         temp_env::with_vars(
             [
