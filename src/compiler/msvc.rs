@@ -967,13 +967,17 @@ pub fn parse_arguments(
     match output_arg {
         // If output file name is not given, use default naming rule
         None => {
-            outputs.insert(
-                "obj",
-                ArtifactDescriptor {
-                    path: Path::new(&input).with_extension("obj"),
-                    optional: false,
-                },
-            );
+            // cl.exe writes <name>.obj to the working directory, not next to the source.
+            match Path::new(&input).file_name() {
+                Some(file_name) => outputs.insert(
+                    "obj",
+                    ArtifactDescriptor {
+                        path: cwd.join(file_name).with_extension("obj"),
+                        optional: false,
+                    },
+                ),
+                None => cannot_cache!("invalid input file"),
+            };
         }
         Some(o) => {
             if o.as_os_str()
@@ -1740,6 +1744,25 @@ mod test {
         assert_eq!(
             replace_show_includes(b"", preprocessor_stderr, includes_prefix),
             preprocessor_stderr.to_vec()
+        );
+    }
+
+    #[test]
+    fn test_parse_arguments_default_output_in_cwd() {
+        let args = ovec!["-c", "sub/dir/foo.c"];
+        let outputs = match parse_arguments(args) {
+            CompilerArguments::Ok(args) => args.outputs,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_map_contains!(
+            outputs,
+            (
+                "obj",
+                ArtifactDescriptor {
+                    path: PathBuf::from("foo.obj"),
+                    optional: false
+                }
+            )
         );
     }
 
