@@ -972,7 +972,7 @@ pub fn parse_arguments(
                 Some(file_name) => outputs.insert(
                     "obj",
                     ArtifactDescriptor {
-                        path: cwd.join(file_name).with_extension("obj"),
+                        path: Path::new(file_name).with_extension("obj"),
                         optional: false,
                     },
                 ),
