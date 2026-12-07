@@ -74,6 +74,36 @@ jobs:
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
+  docker-image:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: alpine
+            file: docker/Dockerfile
+            base_image: ""
+          - variant: debian
+            file: docker/Dockerfile.glibc
+            base_image: debian:bookworm-slim
+          - variant: ubuntu
+            file: docker/Dockerfile.glibc
+            base_image: ubuntu:24.04
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v5
+
+      - name: Build image
+        run: |
+          args=()
+          if [ -n "${{ matrix.base_image }}" ]; then
+            args+=(--build-arg "BASE_IMAGE=${{ matrix.base_image }}")
+          fi
+          docker build --load -f "${{ matrix.file }}" "${args[@]}" -t sccache:ci .
+
+      - name: Run sccache from the image
+        run: docker run --rm sccache:ci --version
+
   gha:
     runs-on: ubuntu-24.04
     needs: build

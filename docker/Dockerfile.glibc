@@ -1,0 +1,92 @@
+# glibc variants (Debian, Ubuntu) of docker/Dockerfile. One file, selected by BASE_IMAGE:
+#
+# docker build -f docker/Dockerfile.glibc -t sccache:debian .
+# docker build -f docker/Dockerfile.glibc -t sccache:ubuntu --build-arg BASE_IMAGE=ubuntu:24.04 .
+#
+# The binary is dynamically linked against the glibc of BASE_IMAGE. It runs on
+# images with the same or a newer glibc.
+ARG BASE_IMAGE=debian:bookworm-slim
+
+FROM ${BASE_IMAGE} AS bootstrap_os
+  ENV DEBIAN_FRONTEND=noninteractive
+
+  # hadolint ignore=DL3008
+  RUN apt-get update \
+      && apt-get upgrade -y --no-install-recommends \
+      && rm -rf /var/lib/apt/lists/*
+
+FROM bootstrap_os AS bootstrap_build_deps
+  SHELL [ "/bin/bash", "-o", "pipefail", "-c" ]
+
+  # hadolint ignore=DL3008
+  RUN apt-get update \
+      && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates clang curl libssl-dev make pkg-config \
+      && rm -rf /var/lib/apt/lists/*
+
+  ENV RUSTUP_HOME=/usr/local/rustup \
+      CARGO_HOME=/usr/local/cargo \
+      PATH="/usr/local/cargo/bin:${PATH}"
+
+  RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+      | sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
+
+FROM bootstrap_build_deps AS bootstrap_builder
+  ENV RUST_BACKTRACE=1 \
+      CC=clang \
+      CXX=clang++
+
+  WORKDIR /src
+
+  COPY . .
+
+  # See docker/Dockerfile for limiting features to reduce the security footprint.
+  RUN cargo build --release --message-format short
+
+# docker build -f docker/Dockerfile.glibc -t sccache:pipeline --target=pipeline .
+FROM bootstrap_os AS pipeline
+  # hadolint ignore=DL3008,SC2016
+  RUN apt-get update \
+      && apt-get install -y --no-install-recommends ca-certificates \
+      && rm -rf /var/lib/apt/lists/* \
+      && { \
+        printf '%s\n' '#!/bin/sh'; \
+        printf '%s\n' 'set -eu'; \
+        printf '%s\n' 'if [ "${#}" -gt 0 ] && [ "${1#-}" = "${1}" ] && command -v "${1}" > /dev/null 2>&1; then'; \
+        printf '%s\n' '  exec "${@}"'; \
+        printf '%s\n' 'else exec /usr/local/cargo/bin/sccache "${@}"; fi'; \
+      } > /init \
+      && chmod +x /init
+
+  COPY --from=bootstrap_builder /src/target/release/sccache /usr/local/cargo/bin/
+
+  ENV PATH="/usr/local/cargo/bin:${PATH}" \
+      RUSTC_WRAPPER="/usr/local/cargo/bin/sccache" \
+      CARGO_INCREMENTAL=0
+
+  WORKDIR /root
+
+  HEALTHCHECK --retries=1 --timeout=15s CMD [ "/usr/local/cargo/bin/sccache", "--version" ]
+
+  ENTRYPOINT [ "/init" ]
+
+# Default target. glibc needs a dynamic loader, so this is the slim base image
+# plus the binary, not `scratch` as in docker/Dockerfile.
+FROM bootstrap_os
+  ENV HOME=/root \
+      RUSTC_WRAPPER="/bin/sccache"
+
+  RUN mkdir -p /root/.cargo \
+      && { \
+        printf '%s\n' '[build]'; \
+        printf '%s\n' 'rustc-wrapper = "/bin/sccache"'; \
+        printf '%s\n' 'incremental = false'; \
+      } > /root/.cargo/config.toml
+
+  COPY --from=bootstrap_builder /src/target/release/sccache /bin/
+
+  ENTRYPOINT [ "/bin/sccache" ]
+
+  CMD [ "--version" ]
+
+# vi: nospell
