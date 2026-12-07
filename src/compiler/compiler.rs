@@ -616,6 +616,23 @@ where
         );
         let (key, compilation, weak_toolchain_key, direct_cache_type) = match result {
             Err(e) => {
+                if let Some(super::gcc_modules::GccModuleScanFailed(executable)) =
+                    e.downcast_ref::<super::gcc_modules::GccModuleScanFailed>()
+                {
+                    let start = Instant::now();
+                    let mut cmd = creator.clone().new_command_with_env(executable, env_vars);
+                    cmd.args(&arguments).current_dir(&cwd);
+                    let output = match run_input_output(cmd, None).await {
+                        Ok(output) => output,
+                        Err(e) => e.downcast::<ProcessError>()?.0,
+                    };
+                    let result = if output.status.success() {
+                        CompileResult::NotCacheable(DistType::NoDist, start.elapsed())
+                    } else {
+                        CompileResult::CompileFailed(DistType::NoDist, start.elapsed())
+                    };
+                    return Ok((result, output));
+                }
                 return match e.downcast::<ProcessError>() {
                     Ok(ProcessError(output)) => {
                         debug!("[{}]: process error: {:?}", out_pretty, output);

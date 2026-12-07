@@ -401,21 +401,32 @@ Known Caveats
 
 ### C++20 Modules
 
-sccache has partial support for C++20 named modules when using **Clang**. The following flags are supported:
+sccache has partial support for C++20 named modules when using **Clang** or **GCC 14+**. The following flags are supported:
+
+**Clang:**
 
 * `-fmodule-file=<path>` and `-fmodule-file=<name>=<path>` - importing precompiled module interfaces
 * `-fmodule-output=<path>` - generating module interface output alongside object files
 * `--precompile` - compiling module interface units
 * `-fmodules-reduced-bmi` - generating reduced BMI files
 
-The following module-related flags are **not supported** and will bypass the cache:
+**GCC:**
+
+* `-fmodules-ts` (or `-fmodules`) - enabling C++20 named modules
+* `-fmodule-mapper=<file>` - using a module mapper unit (e.g. with CMake) as opposed to `gcm.cache`
+* `-fmodule-only` - generating a compiled module interface
+* `-x c++` - compiling module source files on GCC versions that do not recognize their extension
+
+The following Clang flags are **not supported** and will bypass the cache:
 
 * `-fmodules` and `-fcxx-modules` - Clang header modules (not C++20 named modules)
 * `-fprebuilt-implicit-modules` and `-fprebuilt-module-path` - implicit module discovery
 
 With **clang-cl**, `-fmodule-file=[<name>=]<path>` and `-x c++-module` together with `-fmodule-output=<path>` are supported, but not through `-Xclang` or `-clang:`.
 
-**GCC** and **MSVC** C++20 modules are not yet supported. Compilations using `-fmodules-ts` (GCC) or `/interface`, `/ifcOutput`, etc. (MSVC) will bypass the cache.
+With **GCC**, header units and external module mappers bypass the cache.
+
+**MSVC** C++20 modules are not yet supported. Compilations using `/interface`, `/ifcOutput`, etc. will bypass the cache.
 
 ### User Agent
 

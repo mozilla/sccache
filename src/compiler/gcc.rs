@@ -60,9 +60,22 @@ impl CCompilerImpl for Gcc {
         &self,
         arguments: &[OsString],
         cwd: &Path,
-        _env_vars: &[(OsString, OsString)],
+        env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<ParsedArguments> {
-        parse_arguments(arguments, cwd, &ARGS[..], self.gplusplus, self.kind())
+        let parsed = parse_arguments(arguments, cwd, &ARGS[..], self.gplusplus, self.kind());
+        if let CompilerArguments::Ok(args) = &parsed
+            && super::gcc_modules::enabled(args)
+        {
+            for (key, _) in env_vars {
+                match key.to_str() {
+                    Some("CXX_MODULE_MAPPER") => cannot_cache!("CXX_MODULE_MAPPER"),
+                    Some("DEPENDENCIES_OUTPUT") => cannot_cache!("DEPENDENCIES_OUTPUT"),
+                    Some("SUNPRO_DEPENDENCIES") => cannot_cache!("SUNPRO_DEPENDENCIES"),
+                    _ => {}
+                }
+            }
+        }
+        parsed
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -165,6 +178,8 @@ ArgData! { pub
     TestCoverage,
     Coverage,
     ModuleOnlyFlag,
+    GccModuleFlag,
+    GccModuleMapper(OsString),
     ExtraHashFile(PathBuf),
     // Only valid for clang, but this needs to be here since clang shares gcc's arg parsing.
     // For -fmodule-file which can be either "path" or "name=path"
@@ -230,13 +245,13 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("-b", OsString, Separated, PassThrough),
     flag!("-c", DoCompilation),
     take_arg!("-fcallgraph-info", OsString, Concatenated(b'='), TooHard),
+    take_arg!("-fdeps-file", OsString, Concatenated(b'='), TooHard),
     take_arg!("-fdiagnostics-color", OsString, Concatenated(b'='), DiagnosticsColor),
-    // Old: gcc/clang header module flag.
-    flag!("-fmodules", TooHardFlag),
-    // New: C++20 gcc modules flag.
-    // TODO: Add support for GCC modules
-    // See https://github.com/mozilla/sccache/issues/2630
-    flag!("-fmodules-ts", TooHardFlag),
+    take_arg!("-fmodule-header", OsString, Concatenated, TooHard),
+    take_arg!("-fmodule-mapper", OsString, Concatenated(b'='), GccModuleMapper),
+    flag!("-fmodule-only", GccModuleFlag),
+    flag!("-fmodules", GccModuleFlag),
+    flag!("-fmodules-ts", GccModuleFlag),
     flag!("-fno-diagnostics-color", NoDiagnosticsColorFlag),
     flag!("-fno-profile-generate", TooHardFlag),
     flag!("-fno-profile-use", TooHardFlag),
@@ -306,6 +321,7 @@ where
     let mut output_arg = None;
     let mut module_output_path = None;
     let mut module_only_flag = false;
+    let mut gcc_module_flag = None;
     let mut input_arg = None;
     let mut double_dash_input = false;
     let mut dep_target = None;
@@ -381,6 +397,19 @@ where
                 cannot_cache!(arg.flag_str().expect("Can't be Argument::Raw/UnknownFlag",))
             }
             Some(ModuleOnlyFlag) => module_only_flag = true,
+            Some(GccModuleFlag) | Some(GccModuleMapper(_)) => {
+                let flag = arg.flag_str().expect("Can't be Argument::Raw/UnknownFlag");
+
+                if kind != CCompilerKind::Gcc {
+                    cannot_cache!(flag);
+                }
+                if let Some(GccModuleMapper(value)) = arg.get_data()
+                    && !super::gcc_modules::is_file_mapper(value)
+                {
+                    cannot_cache!(flag);
+                }
+                gcc_module_flag = Some(flag);
+            }
             Some(PedanticFlag) => pedantic_flag = true,
             // standard values vary, but extension values all start with "gnu"
             Some(Standard(version)) => language_extensions = version.starts_with("gnu"),
@@ -461,7 +490,7 @@ where
                     "c-header" => Some(Language::CHeader),
                     "c++" => Some(Language::Cxx),
                     "c++-header" => Some(Language::CxxHeader),
-                    "c++-module" => Some(Language::CxxModule),
+                    "c++-module" if kind != CCompilerKind::Gcc => Some(Language::CxxModule),
                     "objective-c" => Some(Language::ObjectiveC),
                     "objective-c-header" => Some(Language::ObjectiveCHeader),
                     "objective-c++" => Some(Language::ObjectiveCxx),
@@ -506,6 +535,8 @@ where
         let args = match arg.get_data() {
             Some(SplitDwarf)
             | Some(ModuleOnlyFlag)
+            | Some(GccModuleFlag)
+            | Some(GccModuleMapper(_))
             | Some(PedanticFlag)
             | Some(Standard(_))
             | Some(ProfileGenerate)
@@ -585,6 +616,8 @@ where
         let args = match arg.get_data() {
             Some(SplitDwarf)
             | Some(ModuleOnlyFlag)
+            | Some(GccModuleFlag)
+            | Some(GccModuleMapper(_))
             | Some(PedanticFlag)
             | Some(Standard(_))
             | Some(ProfileGenerate)
@@ -694,6 +727,14 @@ where
     let language = match language {
         None => {
             let mut lang = Language::from_file_name(Path::new(&input));
+            if kind == CCompilerKind::Gcc
+                && matches!(
+                    Path::new(&input).extension().and_then(OsStr::to_str),
+                    Some("ccm" | "cxxm" | "c++m")
+                )
+            {
+                lang = Some(Language::CxxModule);
+            }
             if let (Some(Language::C), true) = (lang, plusplus) {
                 lang = Some(Language::Cxx);
             }
@@ -701,6 +742,23 @@ where
         }
         l => l,
     };
+    if let Some(flag) = gcc_module_flag {
+        if !matches!(language, Some(Language::Cxx | Language::CxxModule))
+            || seen_arch.is_some()
+            || too_hard_for_preprocessor_cache_mode.is_some()
+            || common_args.iter().any(|arg| {
+                arg == "-fpreprocessed"
+                    || arg == "-fdirectives-only"
+                    || arg == "-fsearch-include-path"
+            })
+        {
+            cannot_cache!(flag);
+        }
+        too_hard_for_preprocessor_cache_mode = Some(flag.into());
+    } else if kind == CCompilerKind::Gcc && language == Some(Language::CxxModule) {
+        // some GCCs treat these as linker inputs unless explicitly given `-x c++`
+        cannot_cache!("GCC module source without module flags");
+    }
     let language = match language {
         Some(l) => l,
         None => cannot_cache!("unknown source language"),
@@ -749,12 +807,20 @@ where
         }
         if let DepArgumentRequirePath::Missing = need_explicit_dep_argument_path {
             dependency_args.push(OsString::from("-MF"));
-            dependency_args.push(Path::new(&output).with_extension("d").into_os_string());
+            let path = output.with_extension("d");
+            dependency_args.push(path.clone().into_os_string());
+            if gcc_module_flag.is_some() {
+                dep_path = Some(path);
+            }
         }
 
         if let Some(path) = dep_path {
             outputs.insert(
-                "d",
+                if gcc_module_flag.is_some() {
+                    "gcc-depfile"
+                } else {
+                    "d"
+                },
                 ArtifactDescriptor {
                     path: path.clone(),
                     optional: false,
@@ -852,11 +918,16 @@ fn module_artifact_descriptor(
 }
 
 pub fn language_to_gcc_arg(lang: Language) -> Option<&'static str> {
-    lang.to_gcc_arg()
+    if lang == Language::CxxModule {
+        // unsupported GCC versions won't emit a scan
+        None
+    } else {
+        lang.to_gcc_arg()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn preprocess_cmd<F, T>(
+pub(super) fn preprocess_cmd<F, T>(
     cmd: &mut T,
     parsed_args: &ParsedArguments,
     arch_args: &[OsString],
@@ -1134,10 +1205,12 @@ where
     //    compilation would come back with a single-arch object.
     // 4. A ThinLTO backend reads the modules it imports from by the paths in
     //    its index, and those are not shipped.
+    // 5. GCC modules need the local mapper and the CMI repository.
     let dist_command = if has_verbose_flag
         || parsed_args.language == Language::Cuda
         || parsed_args.language == Language::LlvmIr
         || parsed_args.is_multiarch()
+        || (kind == CCompilerKind::Gcc && super::gcc_modules::enabled(parsed_args))
     {
         None
     } else {
@@ -2744,25 +2817,42 @@ mod test {
     }
 
     #[test]
+    fn test_parse_arguments_cxx20_modules() {
+        for flag in ["-fmodules-ts", "-fmodules"] {
+            let CompilerArguments::Ok(args) = parse_arguments_(
+                stringvec!["-c", "foo.cppm", flag, "-fmodule-mapper=map", "-MD"],
+                true,
+            ) else {
+                panic!("expected cacheable GCC modules with {flag}");
+            };
+            assert_eq!(args.language, Language::CxxModule);
+            assert_eq!(args.common_args, ovec![flag, "-fmodule-mapper=map"]);
+            assert!(args.too_hard_for_preprocessor_cache_mode.is_some());
+            assert_eq!(args.outputs["gcc-depfile"].path, Path::new("foo.d"));
+        }
+    }
+
+    #[test]
     fn test_parse_arguments_cxx20_modules_unsupported() {
-        // C++20 modules are not yet supported in GCC mode
+        for (flag, reason) in [
+            ("-fmodule-mapper=|mapper", "-fmodule-mapper"),
+            ("-fmodule-mapper=localhost:4242", "-fmodule-mapper"),
+            ("-fmodule-mapper=map?ident", "-fmodule-mapper"),
+            ("-fmodule-header=user", "-fmodule-header"),
+            ("-fdeps-file=scan.json", "-fdeps-file"),
+        ] {
+            assert_eq!(
+                CompilerArguments::CannotCache(reason, None),
+                parse_arguments_(stringvec!["-c", "foo.cpp", "-fmodules-ts", flag], true)
+            );
+        }
+    }
 
-        // -fmodules-ts - enables C++20 modules support in GCC
+    #[test]
+    fn test_gcc_does_not_accept_clang_module_language() {
         assert_eq!(
-            CompilerArguments::CannotCache("-fmodules-ts", None),
-            parse_arguments_(
-                stringvec!["-c", "foo.cpp", "-fmodules-ts", "-o", "foo.o"],
-                false
-            )
-        );
-
-        // -fmodules - older/clang-style modules flag
-        assert_eq!(
-            CompilerArguments::CannotCache("-fmodules", None),
-            parse_arguments_(
-                stringvec!["-c", "foo.cpp", "-fmodules", "-o", "foo.o"],
-                false
-            )
+            CompilerArguments::CannotCache("-x", None),
+            parse_arguments_(stringvec!["-c", "-x", "c++-module", "foo.cppm"], true)
         );
     }
 
