@@ -41,7 +41,6 @@ mod compiler;
 pub mod config;
 pub mod dist;
 mod dtlto;
-#[allow(dead_code)]
 mod git;
 mod jobserver;
 pub mod lru_disk_cache;

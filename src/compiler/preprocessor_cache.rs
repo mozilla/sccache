@@ -450,6 +450,7 @@ pub fn preprocessor_cache_entry_hash_key(
     multiarch: bool,
     config: PreprocessorCacheModeConfig,
     basedirs: &[Vec<u8>],
+    git_root: bool,
 ) -> anyhow::Result<Option<String>> {
     // If you change any of the inputs to the hash, you should change `FORMAT_VERSION`.
     let mut m = Digest::new();
@@ -463,6 +464,10 @@ pub fn preprocessor_cache_entry_hash_key(
     // missed the code only one architecture sees: don't reuse those entries.
     if multiarch {
         m.update(b"multiarch-per-pass");
+    }
+    // An entry hands back the object key, which leaves the git root out only when this is set.
+    if git_root {
+        m.update(b"basedirs-git-root");
     }
     hash_arguments(&mut m, arguments, basedirs);
     for hash in extra_hashes {
@@ -1396,6 +1401,7 @@ mod test {
         env_vars: &'a [(OsString, OsString)],
         multiarch: bool,
         basedirs: &'a [Vec<u8>],
+        git_root: bool,
     }
 
     impl EntryKey<'_> {
@@ -1413,6 +1419,7 @@ mod test {
                 self.multiarch,
                 PreprocessorCacheModeConfig::activated(),
                 self.basedirs,
+                self.git_root,
             )
             .unwrap()
             .expect("no time macros in the input")
@@ -1513,6 +1520,7 @@ mod test {
                 false,
                 config,
                 &[],
+                false,
             )
             .unwrap()
             .unwrap()
@@ -1613,6 +1621,24 @@ mod test {
 
         let fat = ["-arch", "x86_64", "-arch", "arm64"];
         assert_ne!(key(&fat, true), key(&fat, false));
+    }
+
+    #[test]
+    fn test_preprocessor_cache_entry_hash_key_git_root() {
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("test.c");
+        std::fs::write(&file, b"int main() { return 0; }").unwrap();
+        let key = |git_root| {
+            EntryKey {
+                git_root,
+                ..Default::default()
+            }
+            .of(&file)
+        };
+
+        assert_ne!(key(true), key(false));
     }
 
     #[test]
