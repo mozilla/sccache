@@ -1556,14 +1556,14 @@ impl Iterator for ExpandResponseFile<'_> {
 
 /// Windows takes 32,767 characters with the nul (os error 206); this leaves some room.
 #[cfg(windows)]
-const COMMAND_LINE_LIMIT: Option<usize> = Some(32_000);
+pub(super) const COMMAND_LINE_LIMIT: Option<usize> = Some(32_000);
 
 /// Unix's `ARG_MAX` is megabytes, far above what a rustc command line reaches.
 #[cfg(not(windows))]
-const COMMAND_LINE_LIMIT: Option<usize> = None;
+pub(super) const COMMAND_LINE_LIMIT: Option<usize> = None;
 
 /// An upper bound: every `\` and `"` counts as escaped, which overcounts paths a lot.
-fn command_line_len(executable: &Path, arguments: &[OsString]) -> usize {
+pub(super) fn command_line_len(executable: &Path, arguments: &[OsString]) -> usize {
     let len = |arg: &OsStr| {
         let bytes = arg.as_encoded_bytes();
         bytes.len() + 3 + bytes.iter().filter(|b| matches!(b, b'"' | b'\\')).count()
@@ -1625,9 +1625,9 @@ fn arguments_for_spawn(
 }
 
 /// Keeps the response file of [`arguments_for_spawn`] until the compile has run.
-struct WithResponseFile<C> {
-    inner: C,
-    _response_file: Option<tempfile::NamedTempFile>,
+pub(super) struct WithResponseFile<C> {
+    pub(super) inner: C,
+    pub(super) _response_file: Option<tempfile::NamedTempFile>,
 }
 
 #[async_trait]

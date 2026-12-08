@@ -14,6 +14,7 @@
 
 use crate::compiler::args::*;
 use crate::compiler::c::{ArtifactDescriptor, CCompilerImpl, CCompilerKind, ParsedArguments};
+use crate::compiler::rust::{COMMAND_LINE_LIMIT, WithResponseFile, command_line_len};
 use crate::compiler::{
     CCompileCommand, Cacheable, ColorMode, CompileCommand, CompilerArguments, Language,
     SingleCompileCommand, clang, gcc, write_temp_file,
@@ -137,11 +138,17 @@ impl CCompilerImpl for Msvc {
     where
         T: CommandCreatorSync,
     {
-        generate_compile_commands(path_transformer, executable, parsed_args, cwd, env_vars).map(
-            |(command, dist_command, cacheable)| {
-                (CCompileCommand::new(command), dist_command, cacheable)
-            },
-        )
+        let (mut command, dist_command, cacheable) =
+            generate_compile_commands(path_transformer, executable, parsed_args, cwd, env_vars)?;
+        // The response file lives as long as the command, see `arguments_for_spawn`.
+        let (arguments, response_file) =
+            arguments_for_spawn(executable, command.arguments, COMMAND_LINE_LIMIT)?;
+        command.arguments = arguments;
+        let command = WithResponseFile {
+            inner: command,
+            _response_file: response_file,
+        };
+        Ok((CCompileCommand::new(command), dist_command, cacheable))
     }
 }
 
@@ -1166,6 +1173,101 @@ fn msvc_input_arg(parsed_args: &ParsedArguments, input: &OsStr) -> OsString {
     arg
 }
 
+/// Appends `arg` to `out` quoted as `CommandLineToArgvW` splits it, which cl.exe and
+/// clang-cl both follow in response files.
+fn push_quoted_msvc_arg(arg: &str, out: &mut String) {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\r', '"']) {
+        out.push_str(arg);
+        return;
+    }
+    out.push('"');
+    let mut backslashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                out.push(c);
+                backslashes = 0;
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+}
+
+/// A response file cl.exe and clang-cl read `arguments` back from unchanged, if any. It
+/// is UTF-16LE with a byte order mark, which both read whatever the code page.
+fn response_file_contents(arguments: &[OsString]) -> Option<Vec<u8>> {
+    let mut contents = String::new();
+    for arg in arguments {
+        let arg = arg.to_str()?;
+        if arg.starts_with('@') {
+            return None;
+        }
+        push_quoted_msvc_arg(arg, &mut contents);
+        contents.push('\n');
+    }
+    let read_back: Vec<String> = SplitMsvcResponseFileArgs::from(&contents).collect();
+    if read_back.len() != arguments.len()
+        || read_back
+            .iter()
+            .zip(arguments)
+            .any(|(a, b)| OsStr::new(a) != b)
+    {
+        return None;
+    }
+    let mut bytes = vec![0xFF, 0xFE];
+    bytes.extend(contents.encode_utf16().flat_map(u16::to_le_bytes));
+    Some(bytes)
+}
+
+/// Passes a command line too long to spawn as one `@file`, which must live until the
+/// compiler has run. Arguments a response file would change are left as they are.
+fn arguments_for_spawn(
+    executable: &Path,
+    arguments: Vec<OsString>,
+    limit: Option<usize>,
+) -> Result<(Vec<OsString>, Option<tempfile::NamedTempFile>)> {
+    let len = command_line_len(executable, &arguments);
+    if !matches!(limit, Some(limit) if len > limit) {
+        return Ok((arguments, None));
+    }
+    let Some(contents) = response_file_contents(&arguments) else {
+        warn!(
+            "a command line of {len} characters is too long for this platform, and holds an \
+             argument no response file can pass to {}",
+            executable.display()
+        );
+        return Ok((arguments, None));
+    };
+    let mut file = tempfile::Builder::new()
+        .prefix("sccache-args")
+        .suffix(".rsp")
+        .tempfile()
+        .context("Failed to create a response file")?;
+    file.write_all(&contents)
+        .and_then(|()| file.flush())
+        .context("Failed to write a response file")?;
+    debug!(
+        "a command line of {len} characters is too long for this platform: {} reads its {} \
+         arguments from {}",
+        executable.display(),
+        arguments.len(),
+        file.path().display()
+    );
+    let mut arg = OsString::from("@");
+    arg.push(file.path());
+    Ok((vec![arg], Some(file)))
+}
+
+/// [`preprocess_args`] on a command, for the tests.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn preprocess_cmd<T>(
     cmd: &mut T,
@@ -1178,6 +1280,24 @@ fn preprocess_cmd<T>(
 ) where
     T: RunCommand,
 {
+    cmd.args(&preprocess_args(
+        parsed_args,
+        may_dist,
+        rewrite_includes_only,
+        preprocessor_cache_mode,
+        is_clang,
+    ))
+    .current_dir(cwd);
+}
+
+fn preprocess_args(
+    parsed_args: &ParsedArguments,
+    may_dist: bool,
+    rewrite_includes_only: bool,
+    preprocessor_cache_mode: bool,
+    is_clang: bool,
+) -> Vec<OsString> {
+    let mut cmd: Vec<OsString> = vec![];
     // When performing distributed compilation, line number info is important for error
     // reporting and to not cause spurious compilation failure (e.g. no exceptions build
     // fails due to exceptions transitively included in the stdlib).
@@ -1186,41 +1306,41 @@ fn preprocess_cmd<T>(
     // Otherwise, use -EP to maximize cache hits (because no absolute file paths are
     // emitted) and improve performance.
     if may_dist || parsed_args.profile_generate || preprocessor_cache_mode {
-        cmd.arg("-E");
+        cmd.push("-E".into());
     } else {
-        cmd.arg("-EP");
+        cmd.push("-EP".into());
     }
 
-    cmd.arg("-nologo")
-        .args(&parsed_args.preprocessor_args)
-        .args(&parsed_args.dependency_args)
-        .args(&parsed_args.common_args)
-        .current_dir(cwd);
+    cmd.push("-nologo".into());
+    cmd.extend_from_slice(&parsed_args.preprocessor_args);
+    cmd.extend_from_slice(&parsed_args.dependency_args);
+    cmd.extend_from_slice(&parsed_args.common_args);
 
     if is_clang {
         if parsed_args.depfile.is_some() && !parsed_args.msvc_show_includes {
-            cmd.arg("-showIncludes");
+            cmd.push("-showIncludes".into());
         }
     } else {
         // cl.exe can product the dep list itself, in a JSON format that some tools will be expecting.
         if let Some(ref depfile) = parsed_args.depfile {
-            cmd.arg("/sourceDependencies");
-            cmd.arg(depfile);
+            cmd.push("/sourceDependencies".into());
+            cmd.push(depfile.into());
         }
         // Windows SDK generates C4668 during preprocessing, but compiles fine.
         // Read for more info: https://github.com/mozilla/sccache/issues/1725
         // And here: https://github.com/mozilla/sccache/issues/2250
-        cmd.arg("/WX-");
+        cmd.push("/WX-".into());
     }
 
     if rewrite_includes_only && is_clang {
-        cmd.arg("-clang:-frewrite-includes");
+        cmd.push("-clang:-frewrite-includes".into());
     }
 
     if parsed_args.double_dash_input {
-        cmd.arg("--");
+        cmd.push("--".into());
     }
-    cmd.arg(msvc_input_arg(parsed_args, parsed_args.input.as_os_str()));
+    cmd.push(msvc_input_arg(parsed_args, parsed_args.input.as_os_str()));
+    cmd
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1239,18 +1359,20 @@ pub async fn preprocess<T>(
 where
     T: CommandCreatorSync,
 {
-    let mut cmd = creator
-        .clone()
-        .new_command_with_env(executable, without_cl_env_vars(env_vars));
-    preprocess_cmd(
-        &mut cmd,
+    let arguments = preprocess_args(
         parsed_args,
-        cwd,
         may_dist,
         rewrite_includes_only,
         preprocessor_cache_mode,
         is_clang,
     );
+    // The response file lives until the preprocessor has run, see `arguments_for_spawn`.
+    let (arguments, _response_file) =
+        arguments_for_spawn(executable, arguments, COMMAND_LINE_LIMIT)?;
+    let mut cmd = creator
+        .clone()
+        .new_command_with_env(executable, without_cl_env_vars(env_vars));
+    cmd.args(&arguments).current_dir(cwd);
 
     if log_enabled!(Debug) {
         debug!("preprocess: {:?}", cmd);
@@ -4041,5 +4163,89 @@ mod test {
             // Test the conversion from UTF-16 to the OEM codepage
             assert_eq!(wide_char_to_multi_byte(&INPUT_WORDS).unwrap(), INPUT_BYTES);
         }
+    }
+
+    fn read_response_file(path: &Path) -> Vec<String> {
+        let bytes = fs::read(path).unwrap();
+        assert_eq!(bytes[..2], [0xFF, 0xFE]);
+        let units: Vec<u16> = bytes[2..]
+            .chunks(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        let contents = String::from_utf16(&units).unwrap();
+        SplitMsvcResponseFileArgs::from(&contents).collect()
+    }
+
+    #[test]
+    fn test_response_file_round_trips_quoting() {
+        let arguments = ovec![
+            "-Fofoo.obj",
+            "",
+            "-Ic:\\with space\\",
+            "-DQUOTE=\"x\"",
+            "-DTAIL=a\\\\",
+            "tab\there",
+            "c:\\plain\\path.cpp"
+        ];
+        let contents = response_file_contents(&arguments).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), contents).unwrap();
+        let read_back = read_response_file(file.path());
+        assert_eq!(
+            read_back,
+            [
+                "-Fofoo.obj",
+                "",
+                "-Ic:\\with space\\",
+                "-DQUOTE=\"x\"",
+                "-DTAIL=a\\\\",
+                "tab\there",
+                "c:\\plain\\path.cpp"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_arguments_for_spawn() {
+        let cl = Path::new("clang-cl.exe");
+        let short = ovec!["-c", "foo.cpp"];
+        let (spawned, file) = arguments_for_spawn(cl, short.clone(), Some(32_000)).unwrap();
+        assert_eq!(spawned, short);
+        assert!(file.is_none());
+
+        // The shape of a C++ module interface's compile: hundreds of module maps.
+        let mut long = ovec!["-c", "-TP", "-nologo"];
+        long.extend((0..400).map(|i| {
+            OsString::from(format!(
+                "-fmodule-file=spp.asts.module_{i}=D:\\a\\spp\\spp\\build\\CMakeFiles\\\
+                 spp_lib.dir\\spp.asts.module_{i}.pcm"
+            ))
+        }));
+        long.push("D:\\a\\spp\\spp\\headers\\spp\\asts\\_all.ixx".into());
+        assert!(command_line_len(cl, &long) > 32_000);
+        let (spawned, file) = arguments_for_spawn(cl, long.clone(), Some(32_000)).unwrap();
+        let file = file.unwrap();
+        let mut expected = OsString::from("@");
+        expected.push(file.path());
+        assert_eq!(spawned, vec![expected]);
+        let read_back = read_response_file(file.path());
+        assert_eq!(read_back.len(), long.len());
+        assert!(read_back.iter().zip(&long).all(|(a, b)| OsStr::new(a) == b));
+
+        // Without a limit (not Windows), nothing changes.
+        let (spawned, file) = arguments_for_spawn(cl, long.clone(), None).unwrap();
+        assert_eq!(spawned, long);
+        assert!(file.is_none());
+    }
+
+    #[test]
+    fn test_arguments_for_spawn_keeps_nested_response_files() {
+        let cl = Path::new("cl.exe");
+        let mut long = ovec!["@nested.rsp"];
+        long.extend((0..2_000).map(|i| OsString::from(format!("-DDEFINE_{i}=1"))));
+        assert!(command_line_len(cl, &long) > 32_000);
+        let (spawned, file) = arguments_for_spawn(cl, long.clone(), Some(32_000)).unwrap();
+        assert_eq!(spawned, long);
+        assert!(file.is_none());
     }
 }
