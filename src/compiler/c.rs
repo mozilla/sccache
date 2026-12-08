@@ -1938,29 +1938,26 @@ mod test {
 
     use super::*;
 
-    fn parse_gcc_args(args: &[&str]) -> ParsedArguments {
+    fn parse_args(args: &[&str], kind: CCompilerKind) -> ParsedArguments {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        match super::super::gcc::parse_arguments(
-            &args,
-            ".".as_ref(),
-            &super::super::gcc::ARGS[..],
-            false,
-            CCompilerKind::Gcc,
-        ) {
-            CompilerArguments::Ok(parsed) => parsed,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        }
-    }
-
-    fn parse_clang_args(args: &[&str]) -> ParsedArguments {
-        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        match super::super::gcc::parse_arguments(
-            &args,
-            ".".as_ref(),
-            (&super::super::gcc::ARGS[..], &super::super::clang::ARGS[..]),
-            false,
-            CCompilerKind::Clang,
-        ) {
+        let cwd = Path::new(".");
+        let parsed = match kind {
+            CCompilerKind::Gcc => super::super::gcc::Gcc {
+                gplusplus: false,
+                version: None,
+                assembler_digest: None,
+            }
+            .parse_arguments(&args, cwd, &[]),
+            CCompilerKind::Clang => super::super::clang::Clang {
+                clangplusplus: false,
+                is_appleclang: false,
+                version: None,
+                assembler_digest: None,
+            }
+            .parse_arguments(&args, cwd, &[]),
+            kind => panic!("parse_args does not support {:?}", kind),
+        };
+        match parsed {
             CompilerArguments::Ok(parsed) => parsed,
             o => panic!("Got unexpected parse result: {:?}", o),
         }
@@ -1968,28 +1965,34 @@ mod test {
 
     #[test]
     fn test_without_define_args() {
-        let args = parse_gcc_args(&[
-            "-c", "foo.c", "-o", "foo.o", "-O2", "-DFOO", "-D", "BAR=1", "-fPIC", "-UNDEBUG", "-U",
-            "BAZ", "-Wall",
-        ]);
+        let args = parse_args(
+            &[
+                "-c", "foo.c", "-o", "foo.o", "-O2", "-DFOO", "-D", "BAR=1", "-fPIC", "-UNDEBUG",
+                "-U", "BAZ", "-Wall",
+            ],
+            CCompilerKind::Gcc,
+        );
         assert_eq!(without_define_args(&args), ovec!["-O2", "-fPIC", "-Wall"]);
     }
 
     #[test]
     fn test_without_define_args_keeps_fortify_source() {
-        let args = parse_gcc_args(&[
-            "-c",
-            "foo.c",
-            "-o",
-            "foo.o",
-            "-D_FORTIFY_SOURCE=2",
-            "-U_FORTIFY_SOURCE",
-            "-D",
-            "_FORTIFY_SOURCE",
-            "-D_FORTIFY_SOURCE_X",
-            "-DX_FORTIFY_SOURCE",
-            "-DFOO",
-        ]);
+        let args = parse_args(
+            &[
+                "-c",
+                "foo.c",
+                "-o",
+                "foo.o",
+                "-D_FORTIFY_SOURCE=2",
+                "-U_FORTIFY_SOURCE",
+                "-D",
+                "_FORTIFY_SOURCE",
+                "-D_FORTIFY_SOURCE_X",
+                "-DX_FORTIFY_SOURCE",
+                "-DFOO",
+            ],
+            CCompilerKind::Gcc,
+        );
         assert_eq!(
             without_define_args(&args),
             ovec![
@@ -2002,16 +2005,19 @@ mod test {
 
     #[test]
     fn test_without_define_args_preserves_split_dwarf_and_option_values() {
-        let args = parse_gcc_args(&[
-            "-c",
-            "foo.c",
-            "-o",
-            "foo.o",
-            "-gsplit-dwarf",
-            "-DUSER",
-            "-Xassembler",
-            "-Dvalue",
-        ]);
+        let args = parse_args(
+            &[
+                "-c",
+                "foo.c",
+                "-o",
+                "foo.o",
+                "-gsplit-dwarf",
+                "-DUSER",
+                "-Xassembler",
+                "-Dvalue",
+            ],
+            CCompilerKind::Gcc,
+        );
         assert_eq!(
             without_define_args(&args),
             ovec![
@@ -2023,36 +2029,48 @@ mod test {
         );
 
         // The split-DWARF define is recognized even when it isn't last.
-        let mut args = parse_gcc_args(&["-c", "foo.c", "-o", "foo.o", "-gsplit-dwarf"]);
+        let mut args = parse_args(
+            &["-c", "foo.c", "-o", "foo.o", "-gsplit-dwarf"],
+            CCompilerKind::Gcc,
+        );
         args.common_args.push("-DUSER".into());
         assert_eq!(
             without_define_args(&args),
             ovec!["-gsplit-dwarf", "-D_gsplit_dwarf_path=foo.dwo"]
         );
         // A trailing -D without a value takes the split-DWARF define as its value.
-        let args = parse_gcc_args(&["-c", "foo.c", "-o", "foo.o", "-gsplit-dwarf", "-D"]);
+        let args = parse_args(
+            &["-c", "foo.c", "-o", "foo.o", "-gsplit-dwarf", "-D"],
+            CCompilerKind::Gcc,
+        );
         assert_eq!(
             without_define_args(&args),
             ovec!["-gsplit-dwarf", "-D", "-D_gsplit_dwarf_path=foo.dwo"]
         );
 
-        let mut args = parse_gcc_args(&["-c", "foo.c", "-o", "foo.o"]);
+        let mut args = parse_args(&["-c", "foo.c", "-o", "foo.o"], CCompilerKind::Gcc);
         args.common_args = ovec!["-Xclang", "-Dvalue", "-DUSER"];
         assert_eq!(without_define_args(&args), ovec!["-Xclang", "-Dvalue"]);
     }
 
     #[test]
     fn test_unused_define_does_not_change_hash_key() {
-        let static_args = parse_gcc_args(&["-c", "foo.cpp", "-o", "foo.o", "-O2", "-fPIC"]);
-        let shared_args = parse_gcc_args(&[
-            "-c",
-            "foo.cpp",
-            "-o",
-            "foo.o",
-            "-O2",
-            "-Dfoo_EXPORTS",
-            "-fPIC",
-        ]);
+        let static_args = parse_args(
+            &["-c", "foo.cpp", "-o", "foo.o", "-O2", "-fPIC"],
+            CCompilerKind::Gcc,
+        );
+        let shared_args = parse_args(
+            &[
+                "-c",
+                "foo.cpp",
+                "-o",
+                "foo.o",
+                "-O2",
+                "-Dfoo_EXPORTS",
+                "-fPIC",
+            ],
+            CCompilerKind::Gcc,
+        );
         let hash = |args: &ParsedArguments| {
             assert!(preprocessor_output_has_defines(
                 CCompilerKind::Gcc,
@@ -2073,7 +2091,10 @@ mod test {
 
     #[test]
     fn test_preprocessor_output_has_defines() {
-        let args = parse_gcc_args(&["-c", "foo.cpp", "-o", "foo.o", "-DFOO"]);
+        let args = parse_args(
+            &["-c", "foo.cpp", "-o", "foo.o", "-DFOO"],
+            CCompilerKind::Gcc,
+        );
         assert!(preprocessor_output_has_defines(
             CCompilerKind::Gcc,
             &args,
@@ -2107,7 +2128,10 @@ mod test {
             b""
         ));
 
-        let preprocessed = parse_gcc_args(&["-c", "foo.ii", "-o", "foo.o", "-DFOO"]);
+        let preprocessed = parse_args(
+            &["-c", "foo.ii", "-o", "foo.o", "-DFOO"],
+            CCompilerKind::Gcc,
+        );
         assert!(!preprocessor_output_has_defines(
             CCompilerKind::Gcc,
             &preprocessed,
@@ -2115,7 +2139,10 @@ mod test {
             b""
         ));
 
-        let cuda = parse_gcc_args(&["-c", "foo.cu", "-o", "foo.o", "-DFOO"]);
+        let cuda = parse_args(
+            &["-c", "foo.cu", "-o", "foo.o", "-DFOO"],
+            CCompilerKind::Gcc,
+        );
         assert!(!preprocessor_output_has_defines(
             CCompilerKind::Clang,
             &cuda,
@@ -2123,14 +2150,17 @@ mod test {
             b""
         ));
 
-        let modules = parse_gcc_args(&[
-            "-c",
-            "foo.cpp",
-            "-o",
-            "foo.o",
-            "-DFOO",
-            "-fmodule-file=foo.pcm",
-        ]);
+        let modules = parse_args(
+            &[
+                "-c",
+                "foo.cpp",
+                "-o",
+                "foo.o",
+                "-DFOO",
+                "-fmodule-file=foo.pcm",
+            ],
+            CCompilerKind::Gcc,
+        );
         assert!(!preprocessor_output_has_defines(
             CCompilerKind::Clang,
             &modules,
@@ -2143,11 +2173,14 @@ mod test {
     fn test_object_records_defines() {
         fn gcc(flags: &[&str]) -> bool {
             let args = [&["-c", "foo.c", "-o", "foo.o", "-DFOO"][..], flags].concat();
-            object_records_defines(CCompilerKind::Gcc, &parse_gcc_args(&args))
+            object_records_defines(CCompilerKind::Gcc, &parse_args(&args, CCompilerKind::Gcc))
         }
         fn clang(flags: &[&str]) -> bool {
             let args = [&["-c", "foo.c", "-o", "foo.o", "-DFOO"][..], flags].concat();
-            object_records_defines(CCompilerKind::Clang, &parse_clang_args(&args))
+            object_records_defines(
+                CCompilerKind::Clang,
+                &parse_args(&args, CCompilerKind::Clang),
+            )
         }
         assert!(!gcc(&[]));
         assert!(!gcc(&["-g", "-O3"]));
@@ -2200,7 +2233,7 @@ mod test {
         // Precompiled headers keep every macro definition.
         fn pch(args: &[&str]) -> bool {
             let args = [args, &["-o", "foo.gch", "-DFOO"][..]].concat();
-            object_records_defines(CCompilerKind::Gcc, &parse_gcc_args(&args))
+            object_records_defines(CCompilerKind::Gcc, &parse_args(&args, CCompilerKind::Gcc))
         }
         assert!(pch(&["-c", "foo.h"]));
         assert!(pch(&["-c", "foo.hpp"]));
