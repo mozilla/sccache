@@ -125,6 +125,7 @@ zip = { version = "9", default-features = false }
 zstd = "0.13"
 
 # dist-server only
+logforth-syslog = { version = "0.1.1", optional = true }
 nix = { version = "0.30.0", optional = true, features = [
   "mount",
   "user",
@@ -135,7 +136,6 @@ nix = { version = "0.30.0", optional = true, features = [
 rouille = { version = "3.6", optional = true, default-features = false, features = [
   "ssl",
 ] }
-syslog = { version = "7", optional = true }
 version-compare = { version = "0.1.1", optional = true }
 
 [build-dependencies]
@@ -265,11 +265,11 @@ dist-server = [
   "jwt",
   "flate2",
   "libmount",
+  "logforth-syslog",
   "nix",
   "openssl",
   "reqwest",
   "rouille",
-  "syslog",
   "version-compare",
 ]
 # Enables dist tests with external requirements
