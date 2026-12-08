@@ -2,12 +2,14 @@
 
 use anyhow::{Context, Result};
 use assert_cmd::assert::OutputAssertExt;
-use chrono::Local;
 use fs_err as fs;
 use log::trace;
+use logforth::append::Stderr;
+use logforth::bridge::log::LogBridge;
+use logforth::filter::rustlog::RustLogFilterBuilder;
+use logforth::layout::TextLayout;
 use std::convert::Infallible;
 use std::ffi::OsString;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
@@ -22,18 +24,14 @@ pub static SCCACHE_BIN: LazyLock<&Path> =
 
 /// Ensures the logger is only initialized once. Panics if initialization fails.
 static LOGGER: LazyLock<Result<(), Infallible>> = LazyLock::new(|| {
-    env_logger::Builder::new()
-        .format(|f, record| {
-            writeln!(
-                f,
-                "{} [{}] - {}",
-                Local::now().format("%Y-%m-%dT%H:%M:%S%.3f"),
-                record.level(),
-                record.args()
-            )
-        })
-        .parse_env("RUST_LOG")
-        .init();
+    let filter = RustLogFilterBuilder::from_default_env()
+        .unwrap_or_default()
+        .build();
+    let appender = Stderr::new().with_layout(TextLayout::new().utc().precision(3).no_color());
+    let logger = logforth::builder()
+        .dispatch(|d| d.filter(filter).append(appender))
+        .build();
+    LogBridge::new(logger).install();
     Ok(())
 });
 

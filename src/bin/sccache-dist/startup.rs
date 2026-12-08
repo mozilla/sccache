@@ -69,7 +69,10 @@ impl StartupNotifier {
     }
 }
 
-pub fn run(initialize: impl FnOnce(&mut StartupNotifier) -> Result<Infallible>) -> Result<i32> {
+pub fn run(
+    init_parent: impl FnOnce() -> Result<()>,
+    initialize: impl FnOnce(&mut StartupNotifier) -> Result<Infallible>,
+) -> Result<i32> {
     if std::env::var("SCCACHE_NO_DAEMON").as_deref() == Ok("1") {
         daemonize(&[])?;
         return initialize(&mut StartupNotifier { stream: None }).map(|never| match never {});
@@ -87,6 +90,7 @@ pub fn run(initialize: impl FnOnce(&mut StartupNotifier) -> Result<Infallible>) 
     match daemonize_with_parent() {
         Outcome::Parent(result) => {
             drop(daemon);
+            init_parent()?;
             result.context("failed to daemonize scheduler")?;
             wait_for_startup(launcher, STARTUP_TIMEOUT)?;
             Ok(0)
@@ -198,7 +202,8 @@ mod tests {
             // SAFETY: only this isolated test subprocess closes fd 0, after Rust
             // startup has initialized it; nothing subsequently uses it as stdin.
             assert_eq!(unsafe { libc::close(libc::STDIN_FILENO) }, 0);
-            let error = run(|_| panic!("initialization must not be reached")).unwrap_err();
+            let error =
+                run(|| Ok(()), |_| panic!("initialization must not be reached")).unwrap_err();
             assert_eq!(
                 error.to_string(),
                 "startup sockets must not occupy standard file descriptors"
