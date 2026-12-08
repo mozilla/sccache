@@ -3024,6 +3024,94 @@ fn test_basedirs_from_compile_env(preprocessor_cache_mode: bool) {
     stop_local_daemon();
 }
 
+/// With `SCCACHE_BASEDIRS_GIT_ROOT` a source file that expands `__FILE__` is shared between
+/// checkouts, also when built outside of them, and its dependency file names the files of the
+/// checkout it is restored in. Preprocessor cache mode keeps entries per checkout, so it doesn't
+/// miss a header that only one of them has, and apart from those made with the option off.
+#[test]
+#[cfg(unix)]
+fn test_basedirs_git_root() {
+    let Some(compiler) = find_gcc_or_clang() else {
+        return;
+    };
+    let tempdir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tempdir.path()).unwrap();
+    restart_local_daemon_with(&root, &sccache_client_cfg(&root, true));
+    // Old enough for preprocessor cache mode to record them.
+    let backdated =
+        filetime::FileTime::from_system_time(SystemTime::now() - Duration::from_secs(10));
+    let write = |path: PathBuf, content: &str| {
+        fs::write(&path, content).unwrap();
+        filetime::set_file_times(&path, backdated, backdated).unwrap();
+    };
+    for checkout in ["a", "b", "c"] {
+        let dir = root.join(checkout);
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::create_dir(dir.join("inc")).unwrap();
+        write(
+            dir.join("main.c"),
+            "#include \"h.h\"\nconst char *file = __FILE__;\n",
+        );
+        write(dir.join("inc/h.h"), "int x;\n");
+    }
+    // Found before inc/h.h, as the source's own directory is searched first.
+    write(root.join("c/h.h"), "int y;\n");
+
+    let compile_with = |checkout: &str, git_root: &str| {
+        let dir = root.join(checkout);
+        sccache_command()
+            .args(compile_cmdline(
+                compiler.name,
+                &compiler.exe,
+                dir.join("main.c").to_str().unwrap(),
+                "main.o",
+                vec![
+                    OsString::from(format!("-I{}", dir.join("inc").display())),
+                    "-MD".into(),
+                    "-MF".into(),
+                    dir.join("main.d").into(),
+                ],
+            ))
+            .current_dir(&root)
+            .env("SCCACHE_CONF", root.join("sccache-cfg.json"))
+            .env("SCCACHE_BASEDIRS_GIT_ROOT", git_root)
+            .assert()
+            .success();
+    };
+    let compile = |checkout: &str| compile_with(checkout, "true");
+    let stats = |hits, misses, direct_hits, direct_misses| {
+        get_stats(move |info| {
+            assert_eq!(hits, info.stats.cache_hits.all());
+            assert_eq!(misses, info.stats.cache_misses.all());
+            assert_eq!(direct_hits, info.stats.direct_cache_hits.all());
+            assert_eq!(direct_misses, info.stats.direct_cache_misses.all());
+        });
+    };
+    zero_stats();
+    compile("a");
+    compile("b");
+    stats(1, 1, 0, 2);
+    compile("c");
+    stats(1, 2, 0, 3);
+    compile("a");
+    stats(2, 2, 1, 3);
+    // A preprocessor cache hit restores the dependency file a stored with its object, naming b's
+    // files.
+    compile("b");
+    stats(3, 2, 2, 3);
+    let depfile = fs::read_to_string(root.join("b/main.d")).unwrap();
+    assert!(
+        depfile.contains(root.join("b/inc/h.h").to_str().unwrap())
+            && !depfile.contains(root.join("a").to_str().unwrap()),
+        "{depfile}"
+    );
+    // Turned off, b's entry no longer hands back the object a built.
+    compile_with("b", "false");
+    stats(3, 3, 2, 4);
+
+    stop_local_daemon();
+}
+
 #[test]
 fn test_stats_no_server() {
     // Ensure there's no existing sccache server running.

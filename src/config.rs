@@ -955,12 +955,19 @@ where
         .into()
 }
 
+pub(crate) fn parse_bool(value: &str) -> Option<bool> {
+    match value.to_lowercase().as_str() {
+        "true" | "on" | "1" => Some(true),
+        "false" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 fn bool_from_env_var(env_var_name: &str) -> Result<Option<bool>> {
     string_from_env_var(env_var_name)
-        .map(|value| match value.to_lowercase().as_str() {
-            "true" | "on" | "1" => Ok(true),
-            "false" | "off" | "0" => Ok(false),
-            _ => bail!(
+        .map(|value| match parse_bool(&value) {
+            Some(value) => Ok(value),
+            None => bail!(
                 "{} must be 'true', 'on', '1', 'false', 'off' or '0'.",
                 env_var_name
             ),
@@ -1424,6 +1431,8 @@ pub(crate) fn basedirs_display(basedirs: &[Vec<u8>]) -> Vec<Cow<'_, str>> {
         .map(|b| String::from_utf8_lossy(b))
         .collect()
 }
+
+pub const BASEDIRS_GIT_ROOT_VAR: &str = "SCCACHE_BASEDIRS_GIT_ROOT";
 
 // The directories crate changed the location of `config_dir` on macos in version 3,
 // so we also check the config in `preference_dir` (new in that version), which

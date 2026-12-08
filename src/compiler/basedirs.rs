@@ -10,10 +10,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::config::{basedirs_display, normalize_basedirs, split_basedirs};
+use crate::config::{
+    BASEDIRS_GIT_ROOT_VAR, basedirs_display, normalize_basedirs, parse_bool, split_basedirs,
+};
+use crate::git::worktree_root;
 use crate::util::env_var_name_matches;
 use std::borrow::Cow;
 use std::ffi::OsString;
+use std::path::Path;
+
+pub fn compile_uses_git_root(env_vars: &[(OsString, OsString)]) -> bool {
+    env_vars.iter().any(|(k, v)| {
+        env_var_name_matches(k, BASEDIRS_GIT_ROOT_VAR)
+            && v.to_str().and_then(parse_bool) == Some(true)
+    })
+}
+
+/// `basedirs` and the root of the git working tree holding `dir`.
+pub fn with_worktree_root<'a>(mut basedirs: Cow<'a, [Vec<u8>]>, dir: &Path) -> Cow<'a, [Vec<u8>]> {
+    if let Some(root) = worktree_root(dir)
+        && let Ok(Some(root)) = normalize_basedirs(vec![root]).map(|mut roots| roots.pop())
+        && !basedirs.contains(&root)
+    {
+        basedirs.to_mut().push(root);
+    }
+    basedirs
+}
 
 /// The basedirs for one compile: `SCCACHE_BASEDIRS` from its environment when set,
 /// else the configured ones. An invalid value is ignored.
@@ -98,4 +120,16 @@ fn test_compile_basedirs() {
         compile_basedirs(&[("SCCACHE_BASEDIRS".into(), invalid)], &configured),
         configured.as_slice()
     );
+}
+
+#[test]
+fn test_compile_uses_git_root() {
+    let uses = |value: &str| compile_uses_git_root(&[(BASEDIRS_GIT_ROOT_VAR.into(), value.into())]);
+    for value in ["true", "TRUE", "on", "1"] {
+        assert!(uses(value), "{value}");
+    }
+    for value in ["false", "off", "0", "yes", ""] {
+        assert!(!uses(value), "{value}");
+    }
+    assert!(!compile_uses_git_root(&[]));
 }

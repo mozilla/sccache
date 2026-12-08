@@ -383,6 +383,12 @@ basedirs = ["/home/user/project"]
 basedirs = ["/home/user/project", "/home/user/workspace"]
 ```
 
+### Sharing the cache between git worktrees
+
+Instead of listing every worktree, sccache can strip the root of the one each C or C++ source file is in: the nearest directory above it holding `.git`, without running git. This is off by default; set `SCCACHE_BASEDIRS_GIT_ROOT=true` to turn it on.
+
+[Preprocessor cache mode](docs/Local.md) keeps its entries per worktree, as it does not notice a header that only one worktree has: the first build of a C or C++ file in a new worktree runs the preprocessor, and then gets the object another worktree built.
+
 ---
 
 Known Caveats
