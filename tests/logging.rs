@@ -45,8 +45,7 @@ fn test_log_timestamp_format_without_millis() {
     let output = cmd.output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
 
-    // Pattern for timestamp without milliseconds: [2025-10-09T14:42:35Z DEBUG ...]
-    let timestamp_regex = Regex::new(r"\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\s+\w+\s+").unwrap();
+    let timestamp_regex = Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\s+\w+\s+").unwrap();
 
     // Check that we have at least one log line with the expected format
     assert!(
@@ -56,7 +55,7 @@ fn test_log_timestamp_format_without_millis() {
     );
 
     // Ensure NO milliseconds are present (no decimal point after seconds)
-    let millis_regex = Regex::new(r"\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z").unwrap();
+    let millis_regex = Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z").unwrap();
     assert!(
         !millis_regex.is_match(&stderr),
         "Unexpected milliseconds found in timestamp when SCCACHE_LOG_MILLIS not set:\n{}",
@@ -79,9 +78,7 @@ fn test_log_timestamp_format_with_millis() {
     let output = cmd.output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
 
-    // Pattern for timestamp with milliseconds: [2025-10-09T14:44:56.628Z DEBUG ...]
-    let millis_regex =
-        Regex::new(r"\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\s+\w+\s+").unwrap();
+    let millis_regex = Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\s+\w+\s+").unwrap();
 
     // Check that we have at least one log line with millisecond precision
     assert!(
@@ -97,7 +94,7 @@ fn test_log_millis_flag_with_various_values() {
     let tempdir = TempDir::new().unwrap();
 
     // Pattern for timestamp with milliseconds
-    let millis_regex = Regex::new(r"\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z").unwrap();
+    let millis_regex = Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z").unwrap();
 
     for value in &["1", "true", "yes", "anything"] {
         let mut cmd = Command::new(sccache_bin());
@@ -146,7 +143,7 @@ fn start_server(tempdir: &TempDir) {
 }
 
 fn log_record_regex() -> Regex {
-    Regex::new(r"\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\s+DEBUG\s").unwrap()
+    Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\s+DEBUG\s").unwrap()
 }
 
 #[test]

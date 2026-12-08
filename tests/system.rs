@@ -2055,7 +2055,7 @@ fn find_hip_compiler() -> Option<Compiler> {
 #[test_case(false ; "without preprocessor cache")]
 #[cfg(any(unix, target_env = "msvc"))]
 fn test_sccache_command(preprocessor_cache_mode: bool) {
-    let _ = env_logger::try_init();
+    harness::init_test_logging();
     let tempdir = tempfile::Builder::new()
         .prefix("sccache_system_test")
         .tempdir()
@@ -2114,7 +2114,7 @@ fn test_sccache_command(preprocessor_cache_mode: bool) {
 fn test_assembler_affects_cache(preprocessor_cache_mode: bool) {
     use fs_err::os::unix::fs::OpenOptionsExt;
 
-    let _ = env_logger::try_init();
+    harness::init_test_logging();
     let tempdir = tempfile::Builder::new()
         .prefix("sccache_system_test")
         .tempdir()
@@ -2251,7 +2251,7 @@ fn probe_dtlto_toolchain(clang: PathBuf) -> Option<(PathBuf, PathBuf)> {
 #[test]
 #[cfg(unix)]
 fn test_thinlto_backend_compiles() {
-    let _ = env_logger::try_init();
+    harness::init_test_logging();
     let Some((clang, lld)) = find_dtlto_toolchain() else {
         warn!("No clang with a DTLTO-capable ld.lld found, skipping test");
         return;
@@ -2407,7 +2407,7 @@ fn test_multiarch_slice_specific_code_affects_cache(
     preprocessor_cache_mode: bool,
     in_headers: bool,
 ) {
-    let _ = env_logger::try_init();
+    harness::init_test_logging();
     let tempdir = tempfile::Builder::new()
         .prefix("sccache_system_test")
         .tempdir()
@@ -2469,7 +2469,7 @@ fn test_multiarch_slice_specific_code_affects_cache(
 #[test_case(false ; "without preprocessor cache")]
 #[cfg(target_os = "macos")]
 fn test_multiarch_depfile_matches_compiler(preprocessor_cache_mode: bool) {
-    let _ = env_logger::try_init();
+    harness::init_test_logging();
     let tempdir = tempfile::Builder::new()
         .prefix("sccache_system_test")
         .tempdir()
@@ -2553,7 +2553,7 @@ fn restart_local_daemon_with(dir: &Path, cfg: &sccache::config::FileConfig) {
 #[test]
 #[cfg(all(unix, not(target_os = "macos")))]
 fn test_unreadable_preprocessor_cache_entry_is_a_miss() {
-    let _ = env_logger::try_init();
+    harness::init_test_logging();
     let tempdir = tempfile::Builder::new()
         .prefix("sccache_system_test")
         .tempdir()
@@ -2622,7 +2622,7 @@ fn test_unreadable_preprocessor_cache_entry_is_a_miss() {
 #[test]
 #[cfg(all(unix, not(target_os = "macos")))]
 fn test_basedirs_preprocessor_cache_checks_own_tree() {
-    let _ = env_logger::try_init();
+    harness::init_test_logging();
     let tempdir = tempfile::Builder::new()
         .prefix("sccache_system_test")
         .tempdir()
@@ -2716,7 +2716,7 @@ fn test_basedirs_preprocessor_cache_checks_own_tree() {
 #[test]
 #[cfg(all(unix, not(target_os = "macos")))]
 fn test_basedirs_preprocessor_cache_checks_header_in_other_basedir() {
-    let _ = env_logger::try_init();
+    harness::init_test_logging();
     let tempdir = tempfile::Builder::new()
         .prefix("sccache_system_test")
         .tempdir()
@@ -2803,7 +2803,7 @@ fn test_basedirs_preprocessor_cache_checks_header_in_other_basedir() {
 #[test_case(false ; "without preprocessor cache")]
 #[cfg(unix)]
 fn test_basedirs_from_compile_env(preprocessor_cache_mode: bool) {
-    let _ = env_logger::try_init();
+    harness::init_test_logging();
     let tempdir = tempfile::Builder::new()
         .prefix("sccache_system_test")
         .tempdir()
@@ -2894,7 +2894,7 @@ fn test_stats_no_server() {
 #[test_case(false ; "without preprocessor cache")]
 #[cfg(any(unix, target_env = "msvc"))]
 fn test_cuda_sccache_command(preprocessor_cache_mode: bool) {
-    let _ = env_logger::try_init();
+    harness::init_test_logging();
     let tempdir = tempfile::Builder::new()
         .prefix("sccache_system_test")
         .tempdir()
@@ -2938,7 +2938,7 @@ fn test_cuda_sccache_command(preprocessor_cache_mode: bool) {
 #[test_case(false ; "without preprocessor cache")]
 #[cfg(any(unix, target_env = "msvc"))]
 fn test_hip_sccache_command(preprocessor_cache_mode: bool) {
-    let _ = env_logger::try_init();
+    harness::init_test_logging();
     let tempdir = tempfile::Builder::new()
         .prefix("sccache_system_test")
         .tempdir()
