@@ -18,9 +18,8 @@ use std::{env, ffi::OsString, fmt, net::SocketAddr, path::PathBuf, str::FromStr}
 use anyhow::{anyhow, bail};
 use clap::{Arg, ArgGroup, Command as ClapCommand, ValueEnum};
 use sccache::{config, dist::ServerId};
-use syslog::Facility;
 
-use crate::cmdline::{AuthSubcommand, Command};
+use crate::cmdline::{AuthSubcommand, Command, ParsedCommand, SyslogConfig};
 
 #[derive(Debug, Clone)]
 struct TokenLength(usize);
@@ -79,7 +78,7 @@ impl FromStr for LogLevel {
     }
 }
 
-impl From<LogLevel> for log::LevelFilter {
+impl From<LogLevel> for logforth::record::Level {
     fn from(log_level: LogLevel) -> Self {
         match log_level {
             LogLevel::Error => Self::Error,
@@ -169,18 +168,13 @@ fn get_clap_command() -> ClapCommand {
         )
 }
 
-fn check_init_syslog(name: &str, log_level: LogLevel) {
-    let level = log::LevelFilter::from(log_level);
-    drop(syslog::init(Facility::LOG_DAEMON, level, Some(name)));
-}
-
-/// Parse commandline `args` into a `Result<Command>` to execute.
 pub fn try_parse_from(
     args: impl IntoIterator<Item = impl Into<OsString> + Clone>,
-) -> anyhow::Result<Command> {
+) -> anyhow::Result<ParsedCommand> {
     let matches = get_clap_command().try_get_matches_from(args)?;
 
-    Ok(match matches.subcommand() {
+    let mut syslog = None;
+    let command = match matches.subcommand() {
         Some(("auth", matches)) => Command::Auth(match matches.subcommand() {
             // Size based on https://briansmith.org/rustdoc/ring/hmac/fn.recommended_key_len.html
             Some(("generate-jwt-hs256-key", _)) => AuthSubcommand::Base64 { num_bytes: 256 / 8 },
@@ -229,12 +223,12 @@ pub fn try_parse_from(
             _ => unreachable!("Subcommand is enforced by clap"),
         }),
         Some(("scheduler", matches)) => {
-            if matches.contains_id("syslog") {
-                let log_level = matches
-                    .get_one::<LogLevel>("syslog")
-                    .expect("`syslog` is required");
-                check_init_syslog("sccache-scheduler", *log_level);
-            }
+            syslog = matches
+                .get_one::<LogLevel>("syslog")
+                .map(|log_level| SyslogConfig {
+                    app_name: "sccache-scheduler",
+                    level: (*log_level).into(),
+                });
 
             let config_path = matches
                 .get_one::<PathBuf>("config")
@@ -246,12 +240,12 @@ pub fn try_parse_from(
             }
         }
         Some(("server", matches)) => {
-            if matches.contains_id("syslog") {
-                let log_level = matches
-                    .get_one::<LogLevel>("syslog")
-                    .expect("`syslog` is required");
-                check_init_syslog("sccache-buildserver", *log_level);
-            }
+            syslog = matches
+                .get_one::<LogLevel>("syslog")
+                .map(|log_level| SyslogConfig {
+                    app_name: "sccache-buildserver",
+                    level: (*log_level).into(),
+                });
 
             let config_path = matches
                 .get_one::<PathBuf>("config")
@@ -263,7 +257,8 @@ pub fn try_parse_from(
             }
         }
         _ => unreachable!("Subcommand is enforced by clap"),
-    })
+    };
+    Ok(ParsedCommand { command, syslog })
 }
 
 #[cfg(test)]
@@ -280,6 +275,50 @@ mod tests {
         let mut args = vec![EXE, "auth", "generate-jwt-hs256-server-token"];
         args.extend_from_slice(subcommand_args);
         args
+    }
+
+    #[test]
+    fn daemon_syslog_options() {
+        use logforth::record::Level;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for (subcommand, config, app_name, level_arg, level) in [
+            (
+                "scheduler",
+                r#"
+public_addr = "127.0.0.1:0"
+client_auth = { type = "DANGEROUSLY_INSECURE" }
+server_auth = { type = "DANGEROUSLY_INSECURE" }
+"#,
+                "sccache-scheduler",
+                "info",
+                Level::Info,
+            ),
+            (
+                "server",
+                r#"
+public_addr = "127.0.0.1:0"
+cache_dir = "/tmp"
+scheduler_url = "http://127.0.0.1:10600"
+builder = { type = "docker" }
+scheduler_auth = { type = "DANGEROUSLY_INSECURE" }
+"#,
+                "sccache-buildserver",
+                "warn",
+                Level::Warn,
+            ),
+        ] {
+            std::fs::write(&path, config).unwrap();
+            let args = [EXE, subcommand, "--config", path.to_str().unwrap()];
+            assert_eq!(try_parse_from(args).unwrap().syslog, None);
+            let parse = |value| try_parse_from(args.into_iter().chain(["--syslog", value]));
+            assert_eq!(
+                parse(level_arg).unwrap().syslog,
+                Some(SyslogConfig { app_name, level })
+            );
+            assert!(parse("verbose").is_err());
+        }
     }
 
     #[test]
@@ -322,7 +361,10 @@ mod tests {
     // for `Command` yet
     fn assert_args_parse_to_auth(args: Vec<&'static str>, ideal_auth: AuthSubcommand) {
         match try_parse_from(&args) {
-            Ok(Command::Auth(auth)) => assert_eq!(auth, ideal_auth),
+            Ok(ParsedCommand {
+                command: Command::Auth(auth),
+                syslog: None,
+            }) => assert_eq!(auth, ideal_auth),
             _ => panic!("Bad parsing for: {:#?}", args),
         }
     }

@@ -226,7 +226,7 @@ fn test_server_unsupported_compiler() {
 
 #[test]
 fn test_server_compile() {
-    let _ = env_logger::try_init();
+    crate::test::utils::init_test_logging();
     let f = TestFixture::new();
     let gcc = f.mk_bin("gcc").unwrap();
     let (addr, sender, server_creator, child) = run_server_thread(f.tempdir.path(), None);
@@ -393,7 +393,7 @@ fn test_cli_rmeta_notification_delivery_from_daemon() {
     use crate::protocol::{CompileFinished, Response};
     use crate::util::write_length_prefixed_bincode;
 
-    let _ = env_logger::try_init();
+    crate::test::utils::init_test_logging();
     let f = TestFixture::new();
     let stderr = SharedWriter::default();
 
@@ -460,7 +460,7 @@ fn test_cli_rmeta_notification_delivery_from_daemon() {
 /// sccache falls back to a normal compilation.
 #[test]
 fn test_cli_rmeta_notification_delivery_after_daemon_disconnect() {
-    let _ = env_logger::try_init();
+    crate::test::utils::init_test_logging();
     let f = TestFixture::new();
     let stderr = SharedWriter::default();
 
