@@ -2797,6 +2797,96 @@ fn test_basedirs_preprocessor_cache_checks_header_in_other_basedir() {
     stop_local_daemon();
 }
 
+/// A path the code holds, here one a generated header defines, ends up in the
+/// object file: two checkouts that only differ by it cannot share the object.
+#[test_case(true ; "with preprocessor cache")]
+#[test_case(false ; "without preprocessor cache")]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn test_basedirs_keep_paths_in_code(preprocessor_cache_mode: bool) {
+    let _ = env_logger::try_init();
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache_system_test")
+        .tempdir()
+        .unwrap();
+
+    let Some(compiler) = find_gcc_or_clang() else {
+        return;
+    };
+
+    let trees: Vec<PathBuf> = ["treea", "treeb"]
+        .iter()
+        .map(|name| tempdir.path().join(name))
+        .collect();
+    let backdated =
+        filetime::FileTime::from_system_time(SystemTime::now() - Duration::from_secs(10));
+    for tree in &trees {
+        fs::create_dir_all(tree.join("inc")).unwrap();
+        let header = tree.join("inc").join("cfg.h");
+        let data = tree.join("data");
+        fs::write(&header, format!("#define DATA \"{}\"\n", data.display())).unwrap();
+        let source = tree.join("main.c");
+        fs::write(
+            &source,
+            "#include \"cfg.h\"\nconst char *data(void) { return DATA; }\n",
+        )
+        .unwrap();
+        // Preprocessor cache mode refuses to record files modified during the
+        // compilation, and would not store an entry at all otherwise.
+        for file in [&header, &source] {
+            filetime::set_file_times(file, backdated, backdated).unwrap();
+        }
+    }
+
+    let mut sccache_cfg = sccache_client_cfg(tempdir.path(), preprocessor_cache_mode);
+    sccache_cfg.basedirs = trees
+        .iter()
+        .map(|tree| tree.to_str().unwrap().to_string())
+        .collect();
+    restart_local_daemon_with(tempdir.path(), &sccache_cfg);
+    zero_stats();
+
+    let compile = |tree: &Path| {
+        sccache_command()
+            .args(compile_cmdline(
+                compiler.name,
+                &compiler.exe,
+                "main.c",
+                "main.o",
+                vec![OsString::from(format!("-I{}", tree.join("inc").display()))],
+            ))
+            .current_dir(tree)
+            .envs(compiler.env_vars.clone())
+            .assert()
+            .success();
+        fs::read(tree.join("main.o")).unwrap()
+    };
+
+    let object_a = compile(&trees[0]);
+    let object_b = compile(&trees[1]);
+    let treea = trees[0].to_str().unwrap().as_bytes();
+    assert!(
+        !object_b.windows(treea.len()).any(|window| window == treea),
+        "treeb was handed treea's object file, with treea's data path"
+    );
+    get_stats(|info| {
+        assert_eq!(0, info.stats.cache_hits.all());
+        assert_eq!(2, info.stats.cache_misses.all());
+    });
+
+    // And the cache still works: treea's object is in it.
+    fs::remove_file(trees[0].join("main.o")).unwrap();
+    assert!(
+        object_a == compile(&trees[0]),
+        "treea's object came back changed"
+    );
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_hits.all());
+        assert_eq!(2, info.stats.cache_misses.all());
+    });
+
+    stop_local_daemon();
+}
+
 /// `SCCACHE_BASEDIRS` set for each compile rather than for the server: each
 /// checkout names only its own root and the second one still hits.
 #[test_case(true ; "with preprocessor cache")]
