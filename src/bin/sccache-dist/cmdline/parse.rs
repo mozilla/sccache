@@ -26,9 +26,7 @@ use std::{
 
 use anyhow::{anyhow, bail};
 use clap::{Arg, ArgGroup, Command as ClapCommand, ValueEnum};
-use logforth_syslog::{
-    Facility, Framing, Sender, Severity, SyslogContext, format_rfc3164, jiff::tz::TimeZone,
-};
+use logforth_syslog::{Facility, Sender, Severity, SyslogContext, UtcOffset, format_rfc3164};
 use sccache::{config, dist::ServerId};
 
 use crate::cmdline::{AuthSubcommand, Command};
@@ -185,7 +183,6 @@ const UNIX_SYSLOG_PATHS: [&str; 2] = ["/dev/log", "/var/run/log"];
 struct SyslogLogger {
     sender: Mutex<Sender>,
     context: SyslogContext,
-    timezone: TimeZone,
     level: log::LevelFilter,
 }
 
@@ -196,19 +193,17 @@ impl SyslogLogger {
         level: log::LevelFilter,
     ) -> io::Result<Self> {
         for path in paths {
-            let mut sender = match Sender::unix(path.as_ref()) {
+            let sender = match Sender::unix(path.as_ref()) {
                 Ok(sender) => sender,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(err) => return Err(err),
             };
-            sender.set_framing(Framing::Nul);
             return Ok(Self {
                 sender: Mutex::new(sender),
                 context: SyslogContext::empty()
                     .with_facility(Facility::Daemon)
                     .with_app_name(name)
                     .with_proc_id(std::process::id().to_string()),
-                timezone: TimeZone::system(),
                 level,
             });
         }
@@ -236,12 +231,19 @@ impl log::Log for SyslogLogger {
         };
         let message = record.args().to_string();
         let mut buf = Vec::new();
+        let now = SystemTime::now();
+        let offset = UtcOffset::from_seconds(
+            chrono::DateTime::<chrono::Local>::from(now)
+                .offset()
+                .local_minus_utc(),
+        )
+        .unwrap_or(UtcOffset::UTC);
         if format_rfc3164(
             &mut buf,
             &self.context,
             severity,
-            SystemTime::now(),
-            &self.timezone,
+            now,
+            offset,
             message.as_bytes(),
         )
         .is_ok()
