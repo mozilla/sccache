@@ -1317,8 +1317,11 @@ pub fn num_cpus() -> usize {
 /// paths with mixed forward and backward slashes, which can occur when different build tools
 /// produce preprocessor output.
 ///
-/// Only paths that start with one of the basedirs are modified. The paths are expected to be
-/// in the format found in preprocessor output (e.g., `# 1 "/path/to/file"`).
+/// Only the path a line marker names is modified: `# 1 "/path/to/file"`, or
+/// `#line 1 "/path/to/file"`. A basedir anywhere else is part of the code being
+/// compiled, such as the string `__FILE__` expands to or a source path that a
+/// generated header defines, and it ends up in the object file: stripping it
+/// would hand one checkout an object file that names another.
 pub fn strip_basedirs<'a>(preprocessor_output: &'a [u8], basedirs: &[Vec<u8>]) -> Cow<'a, [u8]> {
     if basedirs.is_empty() || preprocessor_output.is_empty() {
         return Cow::Borrowed(preprocessor_output);
@@ -1361,13 +1364,7 @@ pub fn strip_basedirs<'a>(preprocessor_output: &'a [u8], basedirs: &[Vec<u8>]) -
             let finder = memchr::memmem::find_iter(normalized_output, needle);
 
             for pos in finder {
-                // Check if this is a valid boundary (start, whitespace, quote, or '<')
-                let is_boundary = pos == 0
-                    || normalized_output[pos - 1].is_ascii_whitespace()
-                    || normalized_output[pos - 1] == b'"'
-                    || normalized_output[pos - 1] == b'<';
-
-                if is_boundary {
+                if starts_line_marker_path(normalized_output, pos) {
                     matches.push((pos, needle.len(), idx));
                 }
             }
@@ -1414,6 +1411,30 @@ pub fn strip_basedirs<'a>(preprocessor_output: &'a [u8], basedirs: &[Vec<u8>]) -
     result.extend_from_slice(&preprocessor_output[current_pos..]);
 
     Cow::Owned(result)
+}
+
+/// Whether `pos` is where the quoted path of a line marker starts, after
+/// `# 12 "` or `#line 12 "` at the start of a line.
+fn starts_line_marker_path(output: &[u8], pos: usize) -> bool {
+    let Some(quote) = pos.checked_sub(1) else {
+        return false;
+    };
+    if output[quote] != b'"' {
+        return false;
+    }
+    let line_start = memchr::memrchr(b'\n', &output[..quote]).map_or(0, |i| i + 1);
+    let Some(directive) = output[line_start..quote]
+        .trim_ascii_start()
+        .strip_prefix(b"#")
+    else {
+        return false;
+    };
+    let directive = directive.trim_ascii_start();
+    let line_number = directive
+        .strip_prefix(b"line")
+        .unwrap_or(directive)
+        .trim_ascii();
+    !line_number.is_empty() && line_number.iter().all(u8::is_ascii_digit)
 }
 
 /// The length of the basedir prefix of `path`, if it lies under one.
@@ -2416,14 +2437,25 @@ mod tests {
     }
 
     #[test]
-    fn test_strip_basedir_not_at_boundary() {
-        // basedir should only match at word boundaries
+    fn test_strip_basedir_only_in_line_markers() {
         let basedir = b"/home/user/".to_vec();
-        let input = b"text/home/user/file.c and \"/home/user/other.c\"";
+        // The paths in the code end up in the object file
+        let input = b"# 1 \"/home/user/a.c\"\n\
+            # 3 \"/home/user/b.h\" 1 3 4\n\
+            #line 7 \"/home/user/c.h\"\n\
+            #define ROOT \"/home/user/\"\n\
+            #include \"/home/user/d.h\"\n\
+            const char *file = \"/home/user/a.c\";\n\
+            text/home/user/file.c # 1 \"/home/user/e.c\"";
         let output = super::strip_basedirs(input, std::slice::from_ref(&basedir));
-        // Should only replace the second occurrence (after quote)
-        let expected = b"text/home/user/file.c and \"other.c\"";
-        assert_eq!(&*output, expected);
+        let expected = b"# 1 \"a.c\"\n\
+            # 3 \"b.h\" 1 3 4\n\
+            #line 7 \"c.h\"\n\
+            #define ROOT \"/home/user/\"\n\
+            #include \"/home/user/d.h\"\n\
+            const char *file = \"/home/user/a.c\";\n\
+            text/home/user/file.c # 1 \"/home/user/e.c\"";
+        assert_eq!(&*output, &expected[..]);
     }
 
     #[test]

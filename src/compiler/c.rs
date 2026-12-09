@@ -1983,6 +1983,17 @@ mod test {
             b"/home/user1/project".to_vec(), // This should match (longest)
         ];
         assert_eq!(h1, hash_with_basedirs(preprocessed1, &multi_basedirs));
+
+        // Test 7: A path in the code ends up in the object file, so it is
+        // hashed as it is
+        let with_literal1 = b"# 1 \"/home/user1/project/src/main.c\"\n\
+            const char *root = \"/home/user1/project/data\";";
+        let with_literal2 = b"# 1 \"/home/user2/project/src/main.c\"\n\
+            const char *root = \"/home/user2/project/data\";";
+        assert_neq!(
+            hash_with_basedirs(with_literal1, &basedirs),
+            hash_with_basedirs(with_literal2, &basedirs)
+        );
     }
 
     #[cfg(target_os = "windows")]
