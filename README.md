@@ -357,7 +357,9 @@ export SCCACHE_BASEDIRS="/home/user/project:/home/user/workspace"
 
 Path matching is **case-insensitive** on Windows and **case-sensitive** on other operating systems.
 
-Base directories are stripped from the preprocessed source and from the compiler arguments alike. The arguments matter because a flag can name the tree it is building: `-ffile-prefix-map=/home/user/project=.` makes the object file independent of where the tree is checked out, but the flag itself is not, and it is hashed verbatim.
+In the preprocessed source, base directories are only stripped from the line markers, which name the files it was read from. A base directory anywhere else is part of the code and ends up in the object file, such as the string `__FILE__` expands to or a source path a generated header defines, so it still counts. To share entries for files that use `__FILE__`, add `-fmacro-prefix-map=/home/user/project=.` (or `-ffile-prefix-map`) to the compile, which makes the string the same in every checkout.
+
+Base directories are also stripped from the compiler arguments. The arguments matter because a flag can name the tree it is building: `-ffile-prefix-map=/home/user/project=.` makes the object file independent of where the tree is checked out, but the flag itself is not, and it is hashed verbatim.
 
 In an argument only the places that are expected to spell a pathname are considered: the whole argument, the value of an option written with an `=` (either half of a prefix map), and the value glued to a short option such as `-I`. A base directory appearing anywhere else is left alone, so a definition the compiler bakes into the output verbatim, `-DROOT="/home/user/project"`, still counts. A match also has to end where a path component ends, so a sibling `/home/user/project-docs` is not one.
 
