@@ -258,13 +258,15 @@ jobs:
           RUSTC_WRAPPER: ""
           RUSTFLAGS: "-Cinstrument-coverage -Ccodegen-units=1 -Copt-level=0 -Coverflow-checks=off"
 
-      # Catches tests that assume intermediates live under target/ (#2520, rust-lang/cargo#16147).
+      # Catches tests that assume intermediates live under target/ (#2520, rust-lang/cargo#16147)
+      # or that no target triple is set.
       # A separate target dir keeps this uninstrumented build from replacing the coverage binaries.
       - if: ${{ matrix.build_dir_check }}
-        name: Execute tests with an external build-dir
+        name: Execute tests with an external build-dir and an explicit target
         run: cargo nextest run --locked --profile ci --test sccache_rustc --test sccache_cargo --test cache_hit_rate
         env:
           CARGO_BUILD_BUILD_DIR: "{cargo-cache-home}/build/{workspace-path-hash}"
+          CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
           CARGO_TARGET_DIR: target/build-dir-check
           CARGO_INCREMENTAL: "0"
           RUSTC_WRAPPER: ""
