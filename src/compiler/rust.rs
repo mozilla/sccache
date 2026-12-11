@@ -2280,11 +2280,14 @@ where
             // CARGO_TARGET_DIR and CARGO_BUILD_* configure Cargo. What they change for rustc
             // arrives as arguments, which are hashed. A crate that reads one with `env!` gets it
             // through dep-info, also hashed.
+            // CARGO_TRIM_PATHS_* are for build scripts to forward to the tools they run.
+            // rustc does not read them
             // CARGO_ENCODED_RUSTFLAGS is already cached in argument list
             if var == "CARGO_MAKEFLAGS"
                 || var.starts_with("CARGO_REGISTRIES_")
                 || var == "CARGO_TARGET_DIR"
                 || var.starts_with("CARGO_BUILD_")
+                || var.starts_with("CARGO_TRIM_PATHS_")
                 || var == "CARGO_ENCODED_RUSTFLAGS"
             {
                 continue;
@@ -4595,6 +4598,14 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                     ),
                     (
                         OsString::from("CARGO_BUILD_BUILD_DIR"),
+                        OsString::from("ignored"),
+                    ),
+                    (
+                        OsString::from("CARGO_TRIM_PATHS_SCOPE"),
+                        OsString::from("ignored"),
+                    ),
+                    (
+                        OsString::from("CARGO_TRIM_PATHS_REMAP"),
                         OsString::from("ignored"),
                     ),
                 ]
