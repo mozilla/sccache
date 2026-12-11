@@ -1,3 +1,4 @@
+exclude = ["tests/test-crate/vendor/*/*.toml"]
 include = ["Cargo.toml", "**/*.toml"]
 
 [formatting]
