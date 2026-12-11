@@ -110,11 +110,11 @@ services:
       - azblob
 
   webdav:
-    image: docker.io/hacdias/webdav:latest
+    image: docker.io/hacdias/webdav:v6
     ports:
       - "8080:8080"
     volumes:
-      - webdav-data:/srv
+      - webdav-data:/data
       - ./webdav-config.yaml:/config.yaml:ro
     command: --config /config.yaml
     profiles:

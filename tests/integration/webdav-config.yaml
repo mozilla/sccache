@@ -4,5 +4,6 @@ prefix: /
 
 users:
   - username: bar
-    password: baz
+    # baz
+    password: "{bcrypt}$2a$10$kqtkycrMxuxz.Z7dgo1AUuPJ0RLZZBG23RRyjq.xpPDAuI4numeq2"
     permissions: CRUD
