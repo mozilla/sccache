@@ -657,10 +657,11 @@ fn test_rust_cargo_incremental_refused_by_default() -> Result<()> {
 /// Builds with `CARGO_INCREMENTAL=1` twice, each from a clean target, and returns whether
 /// rustc left an incremental session for the workspace lib after each build.
 fn build_incremental_twice(test_info: &SccacheTest, allow: &str) -> Result<[bool; 2]> {
-    let incremental_dir = test_info.tempdir.path().join("cargo/debug/incremental");
+    let target_dir = test_info.tempdir.path().join("cargo");
     let mut sessions = [false; 2];
     for session in &mut sessions {
         cargo_clean(test_info)?;
+
         Command::new(CARGO.as_os_str())
             .args(["build", "--color=never"])
             .envs(test_info.env.iter().cloned())
@@ -669,12 +670,35 @@ fn build_incremental_twice(test_info: &SccacheTest, allow: &str) -> Result<[bool
             .current_dir(&test_info.crate_dir)
             .assert()
             .try_success()?;
-        *session = std::fs::read_dir(&incremental_dir).is_ok_and(|dir| {
-            dir.filter_map(|e| e.ok())
-                .any(|e| e.file_name().to_string_lossy().starts_with("mylib"))
-        });
+
+        *session = has_incremental_session(&target_dir, "mylib");
     }
     Ok(sessions)
+}
+
+/// Whether rustc left an incremental session for the crate `name` anywhere under `dir`.
+/// Its location depends on the build target and cargo's build-dir layout.
+fn has_incremental_session(dir: &Path, name: &str) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+
+    entries.filter_map(|e| e.ok()).any(|entry| {
+        let path = entry.path();
+        if !path.is_dir() {
+            return false;
+        }
+
+        if path.file_name().is_some_and(|n| n == "incremental") {
+            fs::read_dir(&path).is_ok_and(|sessions| {
+                sessions
+                    .filter_map(|e| e.ok())
+                    .any(|e| e.file_name().to_string_lossy().starts_with(name))
+            })
+        } else {
+            has_incremental_session(&path, name)
+        }
+    })
 }
 
 /// Test that with `SCCACHE_ALLOW_INCREMENTAL` an incremental build succeeds and
