@@ -4597,6 +4597,14 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                         OsString::from("CARGO_BUILD_BUILD_DIR"),
                         OsString::from("ignored"),
                     ),
+                    (
+                        OsString::from("CARGO_TRIM_PATHS_SCOPE"),
+                        OsString::from("ignored"),
+                    ),
+                    (
+                        OsString::from("CARGO_TRIM_PATHS_REMAP"),
+                        OsString::from("ignored"),
+                    ),
                 ]
                 .to_vec(),
                 false,
@@ -4633,6 +4641,12 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
         OsStr::new("CARGO_PKG_NAME").hash(&mut HashToDigest { digest: &mut m });
         m.update(b"=");
         OsStr::new("foo").hash(&mut HashToDigest { digest: &mut m });
+        OsStr::new("CARGO_TRIM_PATHS_REMAP").hash(&mut HashToDigest { digest: &mut m });
+        m.update(b"=");
+        OsStr::new("ignored").hash(&mut HashToDigest { digest: &mut m });
+        OsStr::new("CARGO_TRIM_PATHS_SCOPE").hash(&mut HashToDigest { digest: &mut m });
+        m.update(b"=");
+        OsStr::new("ignored").hash(&mut HashToDigest { digest: &mut m });
         f.tempdir.path().hash(&mut HashToDigest { digest: &mut m });
         TEST_RUSTC_VERSION.hash(&mut HashToDigest { digest: &mut m });
         let digest = m.finish();
