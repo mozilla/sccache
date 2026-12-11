@@ -2280,11 +2280,14 @@ where
             // CARGO_TARGET_DIR and CARGO_BUILD_* configure Cargo. What they change for rustc
             // arrives as arguments, which are hashed. A crate that reads one with `env!` gets it
             // through dep-info, also hashed.
+            // CARGO_TRIM_PATHS_* are for build scripts to forward to the tools they run.
+            // rustc does not read them
             // CARGO_ENCODED_RUSTFLAGS is already cached in argument list
             if var == "CARGO_MAKEFLAGS"
                 || var.starts_with("CARGO_REGISTRIES_")
                 || var == "CARGO_TARGET_DIR"
                 || var.starts_with("CARGO_BUILD_")
+                || var.starts_with("CARGO_TRIM_PATHS_")
                 || var == "CARGO_ENCODED_RUSTFLAGS"
             {
                 continue;
@@ -4641,12 +4644,6 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
         OsStr::new("CARGO_PKG_NAME").hash(&mut HashToDigest { digest: &mut m });
         m.update(b"=");
         OsStr::new("foo").hash(&mut HashToDigest { digest: &mut m });
-        OsStr::new("CARGO_TRIM_PATHS_REMAP").hash(&mut HashToDigest { digest: &mut m });
-        m.update(b"=");
-        OsStr::new("ignored").hash(&mut HashToDigest { digest: &mut m });
-        OsStr::new("CARGO_TRIM_PATHS_SCOPE").hash(&mut HashToDigest { digest: &mut m });
-        m.update(b"=");
-        OsStr::new("ignored").hash(&mut HashToDigest { digest: &mut m });
         f.tempdir.path().hash(&mut HashToDigest { digest: &mut m });
         TEST_RUSTC_VERSION.hash(&mut HashToDigest { digest: &mut m });
         let digest = m.finish();
