@@ -1840,9 +1840,9 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "logforth-syslog"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cbd6f92e26e47e35b6d266cd80d4bd959ce9f1a38999357b834a25c3762ad667"
+checksum = "115cdb64d8449f59187031871f962d7e0c15203db29c7df2e1cca7ef01705b0f"
 dependencies = [
  "libc",
 ]

@@ -26,7 +26,7 @@ use std::{
 
 use anyhow::{anyhow, bail};
 use clap::{Arg, ArgGroup, Command as ClapCommand, ValueEnum};
-use logforth_syslog::{Facility, Sender, Severity, SyslogContext, UtcOffset, format_rfc3164};
+use logforth_syslog::{Facility, Sender, Severity, SyslogHeader, UtcOffset, format_rfc3164};
 use sccache::{config, dist::ServerId};
 
 use crate::cmdline::{AuthSubcommand, Command};
@@ -182,7 +182,7 @@ const UNIX_SYSLOG_PATHS: [&str; 2] = ["/dev/log", "/var/run/log"];
 
 struct SyslogLogger {
     sender: Mutex<Sender>,
-    context: SyslogContext,
+    header: SyslogHeader,
     level: log::LevelFilter,
 }
 
@@ -200,7 +200,7 @@ impl SyslogLogger {
             };
             return Ok(Self {
                 sender: Mutex::new(sender),
-                context: SyslogContext::empty()
+                header: SyslogHeader::empty()
                     .with_facility(Facility::Daemon)
                     .with_app_name(name)
                     .with_proc_id(std::process::id().to_string()),
@@ -240,7 +240,7 @@ impl log::Log for SyslogLogger {
         .unwrap_or(UtcOffset::UTC);
         if format_rfc3164(
             &mut buf,
-            &self.context,
+            &self.header,
             severity,
             now,
             offset,
