@@ -18,7 +18,7 @@ use fs_err as fs;
 use logforth::append::Testing;
 use logforth::bridge::log::LogBridge;
 use logforth::filter::rustlog::RustLogFilterBuilder;
-use logforth::layout::TextLayout;
+use logforth::layout::text::TextLayout;
 use std::collections::HashMap;
 use std::env;
 use std::ffi::OsString;
@@ -36,19 +36,15 @@ pub(crate) fn init_test_logging() {
     let filter = RustLogFilterBuilder::from_default_env()
         .unwrap_or_default()
         .build();
-    let appender = Testing::new().with_layout(TextLayout::new().utc().no_color());
-    let logger = logforth::builder()
-        .dispatch(|d| d.filter(filter).append(appender))
-        .build();
+    let appender = Testing::new().layout(TextLayout::new().utc());
+    let logger = logforth::builder().filter(filter).append(appender).build();
     let _ = LogBridge::new(logger).try_install();
 }
 
 pub(crate) fn init_test_logging_level(level: logforth::record::Level) {
-    let filter = logforth::record::LevelFilter::MoreSevereEqual(level);
-    let appender = Testing::new().with_layout(TextLayout::new().utc().no_color());
-    let logger = logforth::builder()
-        .dispatch(|d| d.filter(filter).append(appender))
-        .build();
+    let filter = logforth::filter::LevelFilter::MoreSevereEqual(level);
+    let appender = Testing::new().layout(TextLayout::new().utc());
+    let logger = logforth::builder().filter(filter).append(appender).build();
     let _ = LogBridge::new(logger).try_install();
 }
 

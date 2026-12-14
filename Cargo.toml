@@ -74,7 +74,7 @@ jwt = { package = "jsonwebtoken", version = "9", optional = true }
 libc = "0.2.153"
 linked-hash-map = "0.5"
 log = "0.4"
-logforth = { version = "0.31.0", features = ["bridge-log", "filter-rustlog", "layout-text"] }
+logforth = { version = "0.33.0", features = ["bridge-log", "filter-rustlog", "layout-text"] }
 memchr = "2"
 memmap2 = "0.9.4"
 mime = "0.3"

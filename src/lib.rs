@@ -54,14 +54,16 @@ pub mod util;
 #[doc(hidden)]
 pub use compiler::PreprocessorCacheEntry;
 
-use logforth::append::Stderr;
+use logforth::append::{Append, Stderr};
 use logforth::bridge::log::LogBridge;
+use logforth::context::Context;
+use logforth::error::{BlackHoleErrorSink, Error};
 use logforth::filter::rustlog::RustLogFilterBuilder;
-use logforth::layout::TextLayout;
-use logforth::{Diagnostic, Layout};
+use logforth::layout::Layout;
+use logforth::layout::text::{TextLayout, color};
 use std::env;
 use std::fs::File;
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 use std::sync::Mutex;
 
 /// VERSION is the pkg version of sccache.
@@ -135,28 +137,20 @@ struct FilePipe {
     layout: TextLayout,
 }
 
-impl logforth::Append for FilePipe {
+impl Append for FilePipe {
     fn append(
         &self,
         record: &logforth::record::Record<'_>,
-        diags: &dyn Diagnostic,
-    ) -> Result<(), logforth::Error> {
+        ctx: &dyn Context,
+    ) -> Result<(), Error> {
         let mut bytes = Vec::new();
-        self.layout.format(record, diags, &mut bytes)?;
+        self.layout.format(record, ctx, &mut bytes)?;
         bytes.push(b'\n');
         self.file
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .write_all(&bytes)
-            .map_err(|e| logforth::Error::new("failed to write error log").with_source(e))
-    }
-
-    fn flush(&self) -> Result<(), logforth::Error> {
-        self.file
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .flush()
-            .map_err(|e| logforth::Error::new("failed to flush error log").with_source(e))
+            .map_err(|e| Error::new("failed to write error log").with_source(e))
     }
 }
 
@@ -174,25 +168,20 @@ fn init_logging(command: &cmdline::Command) -> anyhow::Result<()> {
                 0
             });
 
-    let builder = logforth::builder();
+    let builder = logforth::builder().filter(filter);
     // Build tools such as libtool treat stderr from a compiler feature probe as a failure.
     let builder = if matches!(command, cmdline::Command::Compile { .. })
         && env::var("SCCACHE_ERROR_LOG").is_ok_and(|path| !path.is_empty())
     {
         let pipe = FilePipe {
             file: Mutex::new(commands::create_error_log()?.into()),
-            layout: layout.no_color(),
+            layout,
         };
         builder
-            .error_sink(logforth::error::BlackHoleErrorSink::default())
-            .dispatch(|d| d.filter(filter).append(pipe))
+            .error_sink(BlackHoleErrorSink::default())
+            .append(pipe)
     } else {
-        let layout = if std::io::stderr().is_terminal() {
-            layout
-        } else {
-            layout.no_color()
-        };
-        builder.dispatch(|d| d.filter(filter).append(Stderr::new().with_layout(layout)))
+        builder.append(Stderr::new().layout(layout.color(color::stderr())))
     };
 
     LogBridge::new(builder.build()).try_install()?;
@@ -209,11 +198,10 @@ mod tests {
             let file = tempfile::NamedTempFile::new().unwrap();
             let pipe = FilePipe {
                 file: Mutex::new(file.reopen().unwrap()),
-                layout: TextLayout::new().utc().precision(precision).no_color(),
+                layout: TextLayout::new().utc().precision(precision),
             };
-            let logger = logforth::builder().dispatch(|d| d.append(pipe)).build();
+            let logger = logforth::builder().append(pipe).build();
             logforth::info!(logger, "file record");
-            logger.flush();
             let line = std::fs::read_to_string(file.path()).unwrap();
             let pattern = format!(
                 r"^\d{{4}}-\d{{2}}-\d{{2}}T\d{{2}}:\d{{2}}:\d{{2}}{fraction}Z\s+INFO\s+.*file record\n$"

@@ -3,7 +3,7 @@ use log::trace;
 use logforth::append::Stderr;
 use logforth::bridge::log::LogBridge;
 use logforth::filter::rustlog::RustLogFilterBuilder;
-use logforth::layout::TextLayout;
+use logforth::layout::text::TextLayout;
 #[cfg(any(feature = "dist-client", feature = "dist-server"))]
 use sccache::config::HTTPUrl;
 use sccache::dist::{self, SchedulerStatusResult, ServerId};
@@ -59,10 +59,8 @@ pub fn init_test_logging() {
     let filter = RustLogFilterBuilder::from_default_env()
         .unwrap_or_default()
         .build();
-    let appender = Stderr::new().with_layout(TextLayout::new().utc().no_color());
-    let logger = logforth::builder()
-        .dispatch(|d| d.filter(filter).append(appender))
-        .build();
+    let appender = Stderr::new().layout(TextLayout::new().utc());
+    let logger = logforth::builder().filter(filter).append(appender).build();
     let _ = LogBridge::new(logger).try_install();
 }
 

@@ -3,14 +3,12 @@ extern crate log;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
-use logforth::append::Stderr;
-use logforth::append::syslog::{
-    Facility, Framing, SocketSyslogBuilder, SyslogContext, SyslogFormat,
-};
+use logforth::append::syslog::{Facility, SocketSyslogBuilder, SyslogHeader};
+use logforth::append::{Filtered, Stderr};
 use logforth::bridge::log::LogBridge;
+use logforth::filter::LevelFilter;
 use logforth::filter::rustlog::RustLogFilterBuilder;
-use logforth::layout::TextLayout;
-use logforth::record::LevelFilter;
+use logforth::layout::text::{TextLayout, color};
 use rand::{RngCore, rngs::OsRng};
 use sccache::config::{
     INSECURE_DIST_CLIENT_TOKEN, scheduler as scheduler_config, server as server_config,
@@ -26,7 +24,7 @@ use sccache::util::BASE64_URL_SAFE_ENGINE;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
 use std::env;
-use std::io::{self, IsTerminal};
+use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -362,13 +360,11 @@ fn build_logger(
     let mut builder = logforth::builder();
     if let Some(spec) = rustlog_spec {
         let filter = RustLogFilterBuilder::from_spec(spec)?.build();
-        let mut layout = TextLayout::new()
+        let layout = TextLayout::new()
             .utc()
-            .precision(if millis { 3 } else { 0 });
-        if !io::stderr().is_terminal() {
-            layout = layout.no_color();
-        }
-        builder = builder.dispatch(|d| d.filter(filter).append(Stderr::new().with_layout(layout)));
+            .precision(if millis { 3 } else { 0 })
+            .color(color::stderr());
+        builder = builder.append(Filtered::new(Stderr::new().layout(layout)).filter(filter));
     }
     if let Some(syslog) = syslog {
         let mut paths = syslog_paths.iter();
@@ -385,19 +381,15 @@ fn build_logger(
             }
         };
         let appender = socket
-            .format(SyslogFormat::Rfc3164)
-            .framing(Framing::Nul)
-            .context(
-                SyslogContext::empty()
+            .header(
+                SyslogHeader::empty()
                     .with_facility(Facility::Daemon)
                     .with_app_name(syslog.app_name)
                     .with_proc_id(std::process::id().to_string()),
             )
             .build();
-        builder = builder.dispatch(|d| {
-            d.filter(LevelFilter::MoreSevereEqual(syslog.level))
-                .append(appender)
-        });
+        builder = builder
+            .append(Filtered::new(appender).filter(LevelFilter::MoreSevereEqual(syslog.level)));
     }
     Ok(Some(builder.build()))
 }
@@ -1080,8 +1072,8 @@ mod tests {
         let logger = build_logger(Some("warn"), false, None, &[])
             .unwrap()
             .unwrap();
-        assert!(logger.enabled(Level::Warn));
-        assert!(!logger.enabled(Level::Info));
+        assert!(logger.level_mask().contains(Level::Warn));
+        assert!(!logger.level_mask().contains(Level::Info));
     }
 
     fn send_records(paths: &[&Path]) {
@@ -1092,7 +1084,7 @@ mod tests {
         let logger = build_logger(Some("debug"), false, Some(&syslog), paths)
             .unwrap()
             .unwrap();
-        assert!(logger.enabled(Level::Debug));
+        assert!(logger.level_mask().contains(Level::Debug));
         logforth::debug!(logger, "stderr only");
         logforth::warn!(logger, "scheduler warning");
     }

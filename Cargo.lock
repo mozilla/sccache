@@ -54,9 +54,9 @@ dependencies = [
 
 [[package]]
 name = "anstyle"
-version = "1.0.14"
+version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
+checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
 
 [[package]]
 name = "anstyle-parse"
@@ -1869,9 +1869,9 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "logforth"
-version = "0.31.0"
+version = "0.33.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "879c78625316b5de6318e2f7ec4d12dfc0187d873f44ecf8a087dce6169f1ed7"
+checksum = "58780be98afecc32c74afe3086c26bff832e3364681e08dab6f6982e2a37dd15"
 dependencies = [
  "logforth-append-syslog",
  "logforth-bridge-log",
@@ -1882,9 +1882,9 @@ dependencies = [
 
 [[package]]
 name = "logforth-append-syslog"
-version = "0.5.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca4955adfe97371b32ff7fce303f0f0f44e96ba34fefbe7b0f153a655f574500"
+checksum = "31114249fadbc3b5ca0eeb1fc038d90df56bdf090bbeaeb81a5dbf6e6b688733"
 dependencies = [
  "jiff 1.1.0",
  "logforth-core",
@@ -1893,9 +1893,9 @@ dependencies = [
 
 [[package]]
 name = "logforth-bridge-log"
-version = "0.5.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12290139df2c143362052f326a49878796a65ecf5cbbf1ae3c4102bd2c9be847"
+checksum = "9b1da12ebf4f6ce9762fe1580ca1acada456ad76a74aecfb044a7ec33fedfd0d"
 dependencies = [
  "log",
  "logforth-core",
@@ -1903,24 +1903,24 @@ dependencies = [
 
 [[package]]
 name = "logforth-core"
-version = "0.5.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02cef54e00faec5fd40ee3785074c53c7cd419824a1a5e7c37b78a20e5fc3659"
+checksum = "95cf3e6c05bd1d3a7ed847ca4142073725c2d1d7470812d57fc977a6822173a4"
 
 [[package]]
 name = "logforth-filter-rustlog"
-version = "0.5.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10389c30bcdc3053ab43ca1d78bb377389fc6b62dadc608cbfe75f3197ae53f6"
+checksum = "d4400b060f7d88c75dddbb510e49abc5c1d4e9f5656b2eab8e60e9188936c265"
 dependencies = [
  "logforth-core",
 ]
 
 [[package]]
 name = "logforth-layout-text"
-version = "0.5.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a81818f040fa17607a4129642da109027aaadb7c8c2c05ca5ad2116a66de0d92"
+checksum = "6e9d1fa574aeb323a00b1d79894a316a8d2eddd93fb0513c0b9864a0c9ef1f6f"
 dependencies = [
  "anstyle",
  "jiff 1.1.0",
@@ -1929,11 +1929,10 @@ dependencies = [
 
 [[package]]
 name = "logforth-syslog"
-version = "0.1.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6d47f6cc5086b287203dac87d25be221956eb926f88261bf09a95063d53ad9c"
+checksum = "115cdb64d8449f59187031871f962d7e0c15203db29c7df2e1cca7ef01705b0f"
 dependencies = [
- "jiff 1.1.0",
  "libc",
 ]
 

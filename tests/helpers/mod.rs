@@ -7,7 +7,7 @@ use log::trace;
 use logforth::append::Stderr;
 use logforth::bridge::log::LogBridge;
 use logforth::filter::rustlog::RustLogFilterBuilder;
-use logforth::layout::TextLayout;
+use logforth::layout::text::TextLayout;
 use std::convert::Infallible;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -27,10 +27,8 @@ static LOGGER: LazyLock<Result<(), Infallible>> = LazyLock::new(|| {
     let filter = RustLogFilterBuilder::from_default_env()
         .unwrap_or_default()
         .build();
-    let appender = Stderr::new().with_layout(TextLayout::new().utc().precision(3).no_color());
-    let logger = logforth::builder()
-        .dispatch(|d| d.filter(filter).append(appender))
-        .build();
+    let appender = Stderr::new().layout(TextLayout::new().utc().precision(3));
+    let logger = logforth::builder().filter(filter).append(appender).build();
     LogBridge::new(logger).install();
     Ok(())
 });
