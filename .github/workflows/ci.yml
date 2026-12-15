@@ -232,7 +232,9 @@ jobs:
           BIN_DIR="${CARGO_HOME:-$HOME/.cargo}/bin"
           mkdir -p "$BIN_DIR"
           if [[ "$EXT" == "zip" ]]; then
-            unzip -q "grcov.${EXT}" -d "$BIN_DIR"
+            # The windows-2022 images no longer ship unzip.
+            powershell -NoProfile -Command \
+              "Expand-Archive -Force -Path 'grcov.${EXT}' -DestinationPath '$(cygpath -w "$BIN_DIR")'"
           else
             tar -xjf "grcov.${EXT}" -C "$BIN_DIR"
           fi
@@ -490,6 +492,9 @@ jobs:
       - name: Prepare, build and test
         uses: vmactions/freebsd-vm@v1
         with:
+          # Pin the release: unpinned, the action follows the newest one,
+          # which pot may not know about yet ("15.2 is not a valid release").
+          release: "15.0"
           mem: 8192
           usesh: true
           sync: rsync
