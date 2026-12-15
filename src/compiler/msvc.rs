@@ -661,10 +661,15 @@ fn is_cl_env_var(key: &OsStr) -> bool {
 
 /// `cl` applies `CL` and `_CL_` itself, so drop them after they have been
 /// folded into the command line.
+///
+/// `VS_UNICODE_OUTPUT` is dropped too: MSBuild sets it to a handle of its own
+/// process, and `cl` writes its diagnostics to that handle instead of stdout.
+/// The handle is not valid in a compiler spawned by the sccache server, so the
+/// diagnostics would be lost.
 fn without_cl_env_vars(env_vars: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
     env_vars
         .iter()
-        .filter(|(key, _)| !is_cl_env_var(key))
+        .filter(|(key, _)| !is_cl_env_var(key) && !env_var_name_matches(key, "VS_UNICODE_OUTPUT"))
         .cloned()
         .collect()
 }
@@ -3986,6 +3991,62 @@ mod test {
                     .env_vars
                     .iter()
                     .any(|(key, value)| key == "INCLUDE" && value == "C:\\inc")
+            );
+        }
+        #[cfg(not(feature = "dist-client"))]
+        assert!(dist_command.is_none());
+    }
+
+    #[test]
+    fn test_compile_strips_vs_unicode_output() {
+        let msvc = Msvc {
+            includes_prefix: String::new(),
+            is_clang: false,
+            version: None,
+        };
+        let cwd = std::env::current_dir().unwrap();
+        let args = ovec!["-c", "foo.c", "-Fofoo.obj"];
+        let env = vec![
+            ("VS_UNICODE_OUTPUT".into(), "1956".into()),
+            ("INCLUDE".into(), "C:\\inc".into()),
+        ];
+        let parsed_args = match msvc.parse_arguments(&args, &cwd, &env) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        let f = TestFixture::new();
+        let compiler = &f.bins[0];
+        let mut path_transformer = dist::PathTransformer::new();
+        let (command, dist_command, _) = generate_compile_commands(
+            &mut path_transformer,
+            compiler,
+            &parsed_args,
+            f.tempdir.path(),
+            &env,
+        )
+        .unwrap();
+        assert!(
+            command
+                .env_vars
+                .iter()
+                .all(|(key, _)| key != "VS_UNICODE_OUTPUT"),
+            "VS_UNICODE_OUTPUT reached the compile command: {:?}",
+            command.env_vars
+        );
+        assert!(
+            command
+                .env_vars
+                .iter()
+                .any(|(key, value)| key == "INCLUDE" && value == "C:\\inc")
+        );
+        #[cfg(feature = "dist-client")]
+        {
+            let dist_command = dist_command.expect("dist command");
+            assert!(
+                dist_command
+                    .env_vars
+                    .iter()
+                    .all(|(key, _)| key != "VS_UNICODE_OUTPUT")
             );
         }
         #[cfg(not(feature = "dist-client"))]
