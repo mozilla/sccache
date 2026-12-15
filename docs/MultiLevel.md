@@ -148,6 +148,11 @@ best-effort. With `all`, every configured level must pass its startup check.
 A tolerated check failure is treated as potentially writable so a temporarily
 unavailable backend is not permanently disabled by the server's startup mode.
 
+Each level is checked once, at startup, and its mode is then reused for every
+write. For remote levels the check reads and writes a `.sccache_check` object, so
+repeating it on every write would add two requests per compilation and, on GCS,
+quickly hit the rate limit for writes to a single object.
+
 #### Write Error Policy Examples
 
 **Example 1: Default Behavior (l0 policy)**

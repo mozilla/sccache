@@ -1871,3 +1871,153 @@ fn test_multilevel_put_raw_writes_to_all_levels() {
         );
     });
 }
+
+/// Storage that counts its `check()` calls, to make sure the multi-level
+/// storage doesn't probe its levels on every write. For a remote level,
+/// each probe is a read and a write of `.sccache_check`.
+struct CheckCountingStorage {
+    /// `None` makes `check()` fail.
+    mode: Option<CacheMode>,
+    check_calls: std::sync::atomic::AtomicUsize,
+    puts: std::sync::atomic::AtomicUsize,
+}
+
+impl CheckCountingStorage {
+    fn new(mode: Option<CacheMode>) -> Self {
+        Self {
+            mode,
+            check_calls: Default::default(),
+            puts: Default::default(),
+        }
+    }
+
+    fn check_calls(&self) -> usize {
+        self.check_calls.load(Ordering::SeqCst)
+    }
+
+    fn puts(&self) -> usize {
+        self.puts.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl CacheStorage for CheckCountingStorage {
+    async fn get(&self, _key: &str) -> Result<Cache> {
+        Ok(Cache::Miss)
+    }
+
+    async fn put(&self, _key: &str, _entry: CacheWrite) -> Result<Duration> {
+        self.puts.fetch_add(1, Ordering::SeqCst);
+        Ok(Duration::ZERO)
+    }
+
+    async fn put_raw(&self, _key: &str, _data: Bytes) -> Result<Duration> {
+        self.puts.fetch_add(1, Ordering::SeqCst);
+        Ok(Duration::ZERO)
+    }
+
+    async fn check(&self) -> Result<CacheMode> {
+        self.check_calls.fetch_add(1, Ordering::SeqCst);
+        self.mode
+            .ok_or_else(|| anyhow!("intentional check failure"))
+    }
+
+    fn location(&self) -> String {
+        "CheckCountingStorage".to_owned()
+    }
+
+    async fn current_size(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    async fn max_size(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+}
+
+impl PreprocessorCacheStorage for CheckCountingStorage {}
+
+fn put_many_and_count_checks(
+    policy: WriteErrorPolicy,
+    modes: &[Option<CacheMode>],
+    check_first: bool,
+) -> Vec<Arc<CheckCountingStorage>> {
+    let runtime = RuntimeBuilder::new_multi_thread()
+        .enable_all()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+
+    let levels: Vec<_> = modes
+        .iter()
+        .map(|mode| Arc::new(CheckCountingStorage::new(*mode)))
+        .collect();
+    let storage = MultiLevelStorage::with_write_error_policy(
+        levels
+            .iter()
+            .map(|level| level.clone() as Arc<dyn Storage>)
+            .collect(),
+        policy,
+    );
+
+    runtime.block_on(async {
+        if check_first {
+            storage.check().await.unwrap();
+        }
+        let raw_bytes: Bytes = CacheWrite::default().finish().unwrap().into();
+        for i in 0..10 {
+            storage
+                .put_raw(&format!("key{i}"), raw_bytes.clone())
+                .await
+                .unwrap();
+        }
+        // Give background writes time to complete.
+        sleep(Duration::from_millis(50)).await;
+    });
+    levels
+}
+
+#[test]
+fn test_put_does_not_check_levels_on_every_write() {
+    let rw = Some(CacheMode::ReadWrite);
+    let ro = Some(CacheMode::ReadOnly);
+    for policy in [
+        WriteErrorPolicy::Ignore,
+        WriteErrorPolicy::L0,
+        WriteErrorPolicy::All,
+    ] {
+        for check_first in [true, false] {
+            let levels = put_many_and_count_checks(policy, &[rw, ro, rw], check_first);
+            for (idx, level) in levels.iter().enumerate() {
+                assert!(
+                    level.check_calls() <= 1,
+                    "{policy:?} (check first: {check_first}): level {idx} checked {} times",
+                    level.check_calls()
+                );
+            }
+            if check_first {
+                // The startup check already probed every level.
+                assert!(levels.iter().all(|level| level.check_calls() == 1));
+            }
+            // Read-only levels are still skipped, writable ones still written.
+            assert_eq!(levels[0].puts(), 10, "{policy:?}");
+            if policy != WriteErrorPolicy::All {
+                assert_eq!(levels[1].puts(), 0, "{policy:?}");
+            }
+            assert_eq!(levels[2].puts(), 10, "{policy:?}");
+        }
+    }
+}
+
+#[test]
+fn test_put_does_not_recheck_a_tolerated_failing_level() {
+    // A level whose check fails is treated as writable once, not probed again
+    // on each write.
+    let levels = put_many_and_count_checks(
+        WriteErrorPolicy::L0,
+        &[Some(CacheMode::ReadWrite), None],
+        true,
+    );
+    assert_eq!(levels[1].check_calls(), 1);
+    assert_eq!(levels[1].puts(), 10);
+}
