@@ -1100,7 +1100,14 @@ where
     arguments.extend_from_slice(&parsed_args.common_args);
     arguments.extend_from_slice(&parsed_args.arch_args);
 
-    if matches!(parsed_args.color_mode, ColorMode::On | ColorMode::Auto) {
+    // clang reports -fdiagnostics-color as unused on plain assembler input,
+    // which -Werror turns into an error, so only pass it there when asked to.
+    let wants_color = match parsed_args.color_mode {
+        ColorMode::On => true,
+        ColorMode::Auto => parsed_args.language != Language::Assembler,
+        ColorMode::Off => false,
+    };
+    if wants_color {
         arguments.push("-fdiagnostics-color=always".into());
     }
     if parsed_args.double_dash_input {
@@ -3379,6 +3386,71 @@ mod test {
             "foo.c"
         ];
         assert_eq!(command.get_arguments(), expected_args);
+    }
+
+    #[test]
+    fn test_compile_plain_assembler_no_color() {
+        fn compile_args(args: Vec<String>) -> Vec<OsString> {
+            let parsed_args = match parse_arguments_clang(args, false) {
+                CompilerArguments::Ok(args) => args,
+                o => panic!("Got unexpected parse result: {:?}", o),
+            };
+            let f = TestFixture::new();
+            let compiler = &f.bins[0];
+            let mut path_transformer = dist::PathTransformer::new();
+            let (command, _, _) = generate_compile_commands(
+                &mut path_transformer,
+                compiler,
+                &parsed_args,
+                f.tempdir.path(),
+                &[],
+                CCompilerKind::Clang,
+                false,
+                language_to_gcc_arg,
+            )
+            .unwrap();
+            command.get_arguments()
+        }
+        let color: OsString = "-fdiagnostics-color=always".into();
+
+        let args = compile_args(stringvec!["-c", "foo.s", "-o", "foo.o", "-Werror"]);
+        assert_eq!(
+            args,
+            ovec!["-x", "assembler", "-c", "-o", "foo.o", "-Werror", "foo.s"]
+        );
+        let args = compile_args(stringvec![
+            "-x",
+            "assembler",
+            "-c",
+            "foo.asm",
+            "-o",
+            "foo.o"
+        ]);
+        assert!(!args.contains(&color));
+
+        // An explicit request is still passed through, as the user wrote it.
+        let args = compile_args(stringvec![
+            "-c",
+            "foo.s",
+            "-o",
+            "foo.o",
+            "-fdiagnostics-color=always"
+        ]);
+        assert!(args.contains(&color));
+
+        // An explicit opt-out is honoured too.
+        let args = compile_args(stringvec![
+            "-c",
+            "foo.s",
+            "-o",
+            "foo.o",
+            "-fno-diagnostics-color"
+        ]);
+        assert!(!args.contains(&color));
+
+        // Assembler that goes through the preprocessor keeps the flag.
+        let args = compile_args(stringvec!["-c", "foo.S", "-o", "foo.o"]);
+        assert!(args.contains(&color));
     }
 
     #[test]
