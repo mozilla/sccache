@@ -168,8 +168,11 @@ mod client {
         // TODO: by this point the toolchain should be known to exist
         pub fn get_toolchain(&self, tc: &Toolchain) -> Result<Option<fs::File>> {
             // TODO: be more relaxed about path casing and slashes on Windows
-            let file = if let Some(custom_tc_archive) =
-                self.custom_toolchain_archives.lock().unwrap().get(tc)
+            let file = if let Some(custom_tc_archive) = self
+                .custom_toolchain_archives
+                .lock()
+                .expect("custom toolchain archives lock poisoned")
+                .get(tc)
             {
                 fs::File::open(custom_tc_archive).with_context(|| {
                     format!(
@@ -178,7 +181,7 @@ mod client {
                     )
                 })?
             } else {
-                match self.cache.lock().unwrap().get_file(tc) {
+                match self.cache.lock().expect("cache lock poisoned").get_file(tc) {
                     Ok(file) => file,
                     Err(LruError::FileNotInCache) => return Ok(None),
                     Err(e) => return Err(e).context("error while retrieving toolchain from cache"),
@@ -206,7 +209,7 @@ mod client {
             }
             // Only permit one toolchain creation at a time. Not an issue if there are multiple attempts
             // to create the same toolchain, just a waste of time
-            let mut cache = self.cache.lock().unwrap();
+            let mut cache = self.cache.lock().expect("cache lock poisoned");
             if let Some(archive_id) = self.weak_to_strong(weak_key) {
                 let tc = Toolchain { archive_id };
                 match cache.get_file(&tc) {
@@ -242,7 +245,7 @@ mod client {
             match self
                 .custom_toolchain_paths
                 .lock()
-                .unwrap()
+                .expect("custom toolchain paths lock poisoned")
                 .get_mut(compiler_path)
             {
                 Some((custom_tc, Some(tc))) => Some(Ok((
@@ -261,7 +264,7 @@ mod client {
                     if let Some(old_path) = self
                         .custom_toolchain_archives
                         .lock()
-                        .unwrap()
+                        .expect("custom toolchain archives lock poisoned")
                         .insert(tc.clone(), custom_tc.archive.clone())
                     {
                         // Log a warning if the user has identical toolchains at two different locations - it's
@@ -287,12 +290,12 @@ mod client {
         fn weak_to_strong(&self, weak_key: &str) -> Option<String> {
             self.weak_map
                 .lock()
-                .unwrap()
+                .expect("weak map lock poisoned")
                 .get(weak_key)
                 .map(String::to_owned)
         }
         fn record_weak(&self, weak_key: String, key: String) -> Result<()> {
-            let mut weak_map = self.weak_map.lock().unwrap();
+            let mut weak_map = self.weak_map.lock().expect("weak map lock poisoned");
             weak_map.insert(weak_key, key);
             let weak_map_path = self.cache_dir.join("weak_map.json");
             fs::File::create(weak_map_path)
