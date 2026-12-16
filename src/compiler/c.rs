@@ -1010,9 +1010,8 @@ fn process_preprocessor_line(
             // No entry API on hashmaps, so we need to query again
             normalized_include_paths
                 .get(include_path)
-                .unwrap()
-                .as_ref()
-                .unwrap()
+                .and_then(Option::as_ref)
+                .expect("inserted as Some just above")
         }
     };
 
@@ -1511,7 +1510,8 @@ impl pkg::ToolchainPackager for CToolchainPackager {
                 // Clang uses internal header files, so add them.
                 if let Some(limits_h) = named_file("file", "include/limits.h") {
                     info!("limits_h = {}", limits_h.display());
-                    package_builder.add_dir_contents(limits_h.parent().unwrap())?;
+                    package_builder
+                        .add_dir_contents(limits_h.parent().expect("a file path has a parent"))?;
                 }
             }
 

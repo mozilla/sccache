@@ -137,8 +137,8 @@ pub fn generate_compile_commands(
     if log_enabled!(log::Level::Trace) {
         trace!(
             "[{}]: {} command: {:?}",
-            out_file.file_name().unwrap().to_string_lossy(),
-            executable.file_name().unwrap().to_string_lossy(),
+            out_file.file_name().unwrap_or_default().to_string_lossy(),
+            executable.file_name().unwrap_or_default().to_string_lossy(),
             [
                 &[format!("cd {} &&", cwd.to_string_lossy()).to_string()],
                 &[executable.to_str().unwrap_or_default().to_string()][..],
@@ -170,7 +170,7 @@ pub fn generate_compile_commands(
             path_transformer.as_dist(&parsed_args.input)?,
         ]);
         Some(dist::CompileCommand {
-            executable: path_transformer.as_dist(executable.canonicalize().unwrap().as_path())?,
+            executable: path_transformer.as_dist(executable.canonicalize().ok()?.as_path())?,
             arguments,
             env_vars: dist::osstring_tuples_to_strings(env_vars)?,
             cwd: path_transformer.as_dist_abs(cwd)?,

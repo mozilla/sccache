@@ -708,14 +708,17 @@ where
     let mut outputs = HashMap::new();
     let output = match output_arg {
         // We can't cache compilation that doesn't go to a file
-        None => PathBuf::from(Path::new(&input).with_extension("o").file_name().unwrap()),
+        None => match Path::new(&input).with_extension("o").file_name() {
+            Some(name) => PathBuf::from(name),
+            None => cannot_cache!("input has no file name"),
+        },
         Some(o) => o,
     };
     if split_dwarf {
         let dwo = output.with_extension("dwo");
-        common_args.push(OsString::from(
-            "-D_gsplit_dwarf_path=".to_owned() + dwo.to_str().unwrap(),
-        ));
+        let mut define = OsString::from("-D_gsplit_dwarf_path=");
+        define.push(&dwo);
+        common_args.push(define);
         // -gsplit-dwarf doesn't guarantee .dwo file if no -g is specified
         outputs.insert(
             "dwo",
@@ -1574,6 +1577,37 @@ mod test {
                 && common_args.contains(&"-D_gsplit_dwarf_path=foo.dwo".into())
         );
         assert!(!msvc_show_includes);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_parse_arguments_split_dwarf_non_utf8_output() {
+        use std::os::unix::ffi::OsStringExt;
+        let output = OsString::from_vec(b"f\xffo.o".to_vec());
+        let args = vec![
+            OsString::from("-gsplit-dwarf"),
+            "-c".into(),
+            "foo.cpp".into(),
+            "-o".into(),
+            output,
+        ];
+        let common_args =
+            match parse_arguments(&args, ".".as_ref(), &ARGS[..], false, CCompilerKind::Gcc) {
+                CompilerArguments::Ok(args) => args.common_args,
+                o => panic!("Got unexpected parse result: {:?}", o),
+            };
+        let mut define = OsString::from("-D_gsplit_dwarf_path=");
+        define.push(OsString::from_vec(b"f\xffo.dwo".to_vec()));
+        assert!(common_args.contains(&define));
+    }
+
+    #[test]
+    fn test_parse_arguments_input_without_file_name() {
+        let args = stringvec!["-x", "c", "-c", ".."];
+        assert_eq!(
+            CompilerArguments::CannotCache("input has no file name", None),
+            parse_arguments_(args, false)
+        );
     }
 
     #[test]
