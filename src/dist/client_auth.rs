@@ -40,7 +40,7 @@ fn html_response(body: &'static str) -> Response<Full<Bytes>> {
         .header(CONTENT_TYPE, mime::TEXT_HTML.to_string())
         .header(CONTENT_LENGTH, body.len())
         .body(body.into())
-        .unwrap()
+        .expect("static headers are valid")
 }
 
 fn json_response<T: Serialize>(data: &T) -> Result<Response<Full<Bytes>>> {
@@ -49,8 +49,7 @@ fn json_response<T: Serialize>(data: &T) -> Result<Response<Full<Bytes>>> {
     Ok(Response::builder()
         .header(CONTENT_TYPE, mime::APPLICATION_JSON.to_string())
         .header(CONTENT_LENGTH, len)
-        .body(body.into())
-        .unwrap())
+        .body(body.into())?)
 }
 
 const REDIRECT_WITH_AUTH_JSON: &str = r##"<!doctype html>
@@ -203,8 +202,10 @@ mod code_grant_pkce {
     "##;
 
     pub fn serve(req: Request<hyper::body::Incoming>) -> Result<Response<Full<Bytes>>> {
-        let mut state = STATE.lock().unwrap();
-        let state = state.as_mut().unwrap();
+        let mut state = STATE.lock().expect("state lock poisoned");
+        let state = state
+            .as_mut()
+            .context("Auth server received a request before it was ready")?;
         debug!("Handling {} {}", req.method(), req.uri());
         let response = match (req.method(), req.uri().path()) {
             (&Method::GET, "/") => html_response(REDIRECT_WITH_AUTH_JSON),
@@ -216,9 +217,16 @@ mod code_grant_pkce {
                 if auth_state != state.auth_state_value {
                     return Err(anyhow!("Mismatched auth states after redirect"));
                 }
+                let shutdown_tx = state
+                    .shutdown_tx
+                    .take()
+                    .context("Authentication already completed")?;
                 // Deliberately in reverse order for a 'happens-before' relationship
-                state.code_tx.send(code).unwrap();
-                state.shutdown_tx.take().unwrap().send(()).unwrap();
+                state
+                    .code_tx
+                    .send(code)
+                    .context("Auth code receiver went away")?;
+                let _ = shutdown_tx.send(());
                 html_response(SUCCESS_AFTER_REDIRECT)
             }
             _ => {
@@ -380,8 +388,10 @@ mod implicit {
     "##;
 
     pub fn serve(req: Request<hyper::body::Incoming>) -> Result<Response<Full<Bytes>>> {
-        let mut state = STATE.lock().unwrap();
-        let state = state.as_mut().unwrap();
+        let mut state = STATE.lock().expect("state lock poisoned");
+        let state = state
+            .as_mut()
+            .context("Auth server received a request before it was ready")?;
         debug!("Handling {} {}", req.method(), req.uri());
         let response = match (req.method(), req.uri().path()) {
             (&Method::GET, "/") => html_response(REDIRECT_WITH_AUTH_JSON),
@@ -404,17 +414,23 @@ mod implicit {
                         MIN_TOKEN_VALIDITY_WARNING
                     );
                 }
+                let shutdown_tx = state
+                    .shutdown_tx
+                    .take()
+                    .context("Authentication already completed")?;
                 // Deliberately in reverse order for a 'happens-before' relationship
-                state.token_tx.send(token).unwrap();
-                state.shutdown_tx.take().unwrap().send(()).unwrap();
+                state
+                    .token_tx
+                    .send(token)
+                    .context("Auth token receiver went away")?;
+                let _ = shutdown_tx.send(());
                 json_response(&"")?
             }
             _ => {
                 warn!("Route not found");
                 Response::builder()
                     .status(StatusCode::NOT_FOUND)
-                    .body("".into())
-                    .unwrap()
+                    .body("".into())?
             }
         };
 
@@ -461,13 +477,15 @@ impl HyperBuilderWrap {
                     }),
                 );
                 tokio::pin!(conn);
-                conn.await.unwrap();
+                if let Err(e) = conn.await {
+                    warn!("Auth server connection failed: {}", e);
+                }
             });
         }
     }
 
-    pub fn local_addr(&self) -> SocketAddr {
-        self.listener.local_addr().unwrap()
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
     }
 }
 
@@ -487,7 +505,7 @@ where
         .header(CONTENT_TYPE, mime::TEXT_PLAIN.to_string())
         .header(CONTENT_LENGTH, len)
         .body(body.into())
-        .unwrap();
+        .expect("static headers are valid");
     Ok::<Response<Full<Bytes>>, hyper::Error>(res)
 }
 
@@ -539,11 +557,13 @@ pub fn get_token_oauth2_code_grant_pkce(
 ) -> Result<String> {
     let runtime = new_client_runtime()?;
     let mut server = runtime.block_on(async move { try_bind().await })?;
-    let port = server.local_addr().port();
+    let port = server.local_addr()?.port();
 
     let _guard = runtime.enter();
     let handle = runtime.spawn(async move {
-        server.serve(code_grant_pkce::serve).await.unwrap();
+        if let Err(e) = server.serve(code_grant_pkce::serve).await {
+            warn!("Auth server stopped accepting connections: {}", e);
+        }
     });
     let redirect_uri = format!("http://localhost:{}/redirect", port);
     let auth_state_value = Uuid::new_v4().as_simple().to_string();
@@ -569,7 +589,7 @@ pub fn get_token_oauth2_code_grant_pkce(
         code_tx,
         shutdown_tx: Some(shutdown_tx),
     };
-    *code_grant_pkce::STATE.lock().unwrap() = Some(state);
+    *code_grant_pkce::STATE.lock().expect("state lock poisoned") = Some(state);
 
     runtime.block_on(async move {
         if let Err(e) = shutdown_rx.await {
@@ -593,10 +613,12 @@ pub fn get_token_oauth2_code_grant_pkce(
 pub fn get_token_oauth2_implicit(client_id: &str, mut auth_url: Url) -> Result<String> {
     let runtime = new_client_runtime()?;
     let mut server = runtime.block_on(async move { try_bind().await })?;
-    let port = server.local_addr().port();
+    let port = server.local_addr()?.port();
     let _guard = runtime.enter();
     let handle = runtime.spawn(async move {
-        server.serve(implicit::serve).await.unwrap();
+        if let Err(e) = server.serve(implicit::serve).await {
+            warn!("Auth server stopped accepting connections: {}", e);
+        }
     });
 
     let redirect_uri = format!("http://localhost:{}/redirect", port);
@@ -616,7 +638,7 @@ pub fn get_token_oauth2_implicit(client_id: &str, mut auth_url: Url) -> Result<S
         token_tx,
         shutdown_tx: Some(shutdown_tx),
     };
-    *implicit::STATE.lock().unwrap() = Some(state);
+    *implicit::STATE.lock().expect("state lock poisoned") = Some(state);
 
     runtime.block_on(async move {
         if let Err(e) = shutdown_rx.await {
@@ -632,4 +654,34 @@ pub fn get_token_oauth2_implicit(client_id: &str, mut auth_url: Url) -> Result<S
     Ok(token_rx
         .try_recv()
         .expect("Hyper shutdown but token not available - internal error"))
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn request_before_state_is_set_gets_an_error_response() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mut server = HyperBuilderWrap::try_bind(([127, 0, 0, 1], 0).into())
+                .await
+                .unwrap();
+            let addr = server.local_addr().unwrap();
+            tokio::spawn(async move { server.serve(implicit::serve).await });
+
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            assert!(
+                response.starts_with("HTTP/1.1 500"),
+                "a request arriving before the auth flow set STATE must not kill the connection: {response:?}"
+            );
+        });
+    }
 }
