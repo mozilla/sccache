@@ -1571,7 +1571,7 @@ pub struct CachedConfig(());
 
 impl CachedConfig {
     pub fn load() -> Result<Self> {
-        let mut cached_file_config = CACHED_CONFIG.lock().unwrap();
+        let mut cached_file_config = CACHED_CONFIG.lock().expect("cached config lock poisoned");
 
         if cached_file_config.is_none() {
             let cfg = Self::load_file_config().context("Unable to initialise cached config")?;
@@ -1581,20 +1581,24 @@ impl CachedConfig {
     }
     pub fn reload() -> Result<Self> {
         {
-            let mut cached_file_config = CACHED_CONFIG.lock().unwrap();
+            let mut cached_file_config = CACHED_CONFIG.lock().expect("cached config lock poisoned");
             *cached_file_config = None;
         };
         Self::load()
     }
     pub fn with<F: FnOnce(&CachedFileConfig) -> T, T>(&self, f: F) -> T {
-        let cached_file_config = CACHED_CONFIG.lock().unwrap();
-        let cached_file_config = cached_file_config.as_ref().unwrap();
+        let cached_file_config = CACHED_CONFIG.lock().expect("cached config lock poisoned");
+        let cached_file_config = cached_file_config
+            .as_ref()
+            .expect("a CachedConfig only exists once load() has filled the cache");
 
         f(cached_file_config)
     }
     pub fn with_mut<F: FnOnce(&mut CachedFileConfig)>(&self, f: F) -> Result<()> {
-        let mut cached_file_config = CACHED_CONFIG.lock().unwrap();
-        let cached_file_config = cached_file_config.as_mut().unwrap();
+        let mut cached_file_config = CACHED_CONFIG.lock().expect("cached config lock poisoned");
+        let cached_file_config = cached_file_config
+            .as_mut()
+            .expect("a CachedConfig only exists once load() has filled the cache");
 
         let mut new_config = cached_file_config.clone();
         f(&mut new_config);
@@ -1631,8 +1635,8 @@ impl CachedConfig {
     fn save_file_config(c: &CachedFileConfig) -> Result<()> {
         let file_conf_path = &*CACHED_CONFIG_PATH;
         let mut file = File::create(file_conf_path).context("Could not open config for writing")?;
-        file.write_all(toml::to_string(c).unwrap().as_bytes())
-            .map_err(Into::into)
+        let content = toml::to_string(c).context("Could not serialize cached config")?;
+        file.write_all(content.as_bytes()).map_err(Into::into)
     }
 }
 
