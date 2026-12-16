@@ -141,6 +141,8 @@ fn redirect_stderr(f: File) {
     use libc::dup2;
     use std::os::unix::io::IntoRawFd;
     // Ignore errors here.
+    // SAFETY: `into_raw_fd` hands us ownership of a valid descriptor; dup2 only
+    // replaces fd 2.
     unsafe {
         dup2(f.into_raw_fd(), 2);
     }
@@ -151,6 +153,8 @@ fn redirect_stderr(f: File) {
     use std::os::windows::io::IntoRawHandle;
     use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, SetStdHandle};
     // Ignore errors here.
+    // SAFETY: `into_raw_handle` hands us ownership of a valid handle, which is
+    // kept open as the new stderr.
     unsafe {
         SetStdHandle(STD_ERROR_HANDLE, f.into_raw_handle() as _);
     }
@@ -249,8 +253,13 @@ fn run_server_process(startup_timeout: Option<Duration>) -> Result<ServerStartup
         dwProcessId: 0,
         dwThreadId: 0,
     };
+    // SAFETY: STARTUPINFOW is a plain C struct of integers and nullable
+    // pointers, for which all-zero is valid.
     let mut si: STARTUPINFOW = unsafe { mem::zeroed() };
     si.cb = mem::size_of::<STARTUPINFOW>() as _;
+    // SAFETY: `exe` and `workdir` are NUL-terminated UTF-16 and `envp` a
+    // double-NUL-terminated block, all alive for the call; `si` and `pi` are
+    // valid for reads and writes.
     if unsafe {
         CreateProcessW(
             exe.as_mut_ptr(),
@@ -265,6 +274,7 @@ fn run_server_process(startup_timeout: Option<Duration>) -> Result<ServerStartup
             &mut pi,
         ) != 0
     } {
+        // SAFETY: CreateProcessW succeeded, so both handles are open and ours.
         unsafe {
             CloseHandle(pi.hProcess);
             CloseHandle(pi.hThread);

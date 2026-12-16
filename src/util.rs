@@ -433,6 +433,10 @@ pub async fn hash_all_archives(
             let mut m = Digest::new();
             let archive_file = File::open(&path)
                 .with_context(|| format!("Failed to open file for hashing: {:?}", path))?;
+            // SAFETY: the mapping is private and read-only, so we never see our
+            // own writes. Truncating the file while it is mapped would raise
+            // SIGBUS; these are toolchain archives, not files rewritten while
+            // a compile that uses them is hashing them.
             let archive_mmap =
                 unsafe { memmap2::MmapOptions::new().map_copy_read_only(&archive_file)? };
 
@@ -830,6 +834,9 @@ pub fn wide_char_to_multi_byte(wide_char_str: &[u16]) -> std::io::Result<Vec<u8>
     if wide_char_str.is_empty() {
         return Ok(Vec::new());
     }
+    // SAFETY: the input pointer and length come from a live slice, the output
+    // buffer has the capacity the first call reported, and `set_len` only
+    // covers the bytes WideCharToMultiByte says it wrote.
     unsafe {
         // Get length of multibyte string
         let len = WideCharToMultiByte(
@@ -884,6 +891,9 @@ pub fn multi_byte_to_wide_char(
     if multi_byte_str.is_empty() {
         return Ok(vec![]);
     }
+    // SAFETY: the input pointer and length come from a live slice, the output
+    // buffer has the capacity the first call reported, and `set_len` only
+    // covers the characters MultiByteToWideChar says it wrote (0 on failure).
     unsafe {
         // Get length of UTF-16 string
         let len = MultiByteToWideChar(
@@ -1040,6 +1050,8 @@ fn close_inherited_fds(preserve: &[std::os::unix::io::RawFd]) {
     match victims {
         Some(fds) => {
             for fd in fds {
+                // SAFETY: called before anything else runs in the daemon, so no
+                // Rust object owns these inherited descriptors.
                 unsafe { libc::close(fd) };
             }
         }
@@ -1047,6 +1059,7 @@ fn close_inherited_fds(preserve: &[std::os::unix::io::RawFd]) {
         // range. Bounded by the soft limit rather than the hard one to keep
         // this from turning into a million syscalls.
         None => {
+            // SAFETY: sysconf has no preconditions.
             let max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
             let max = if max < 0 {
                 4096
@@ -1055,6 +1068,8 @@ fn close_inherited_fds(preserve: &[std::os::unix::io::RawFd]) {
             };
             for fd in (libc::STDERR_FILENO + 1)..max {
                 if !keep(fd) {
+                    // SAFETY: as above; closing an fd that isn't open is
+                    // harmless (EBADF).
                     unsafe { libc::close(fd) };
                 }
             }
@@ -1108,6 +1123,9 @@ pub fn daemonize_cleanup(preserve_fds: &[std::os::unix::io::RawFd]) -> Result<()
     // In order to assist with debugging crashes of the server we configure our
     // rlimit to allow runtime dumps and we also install a signal handler for
     // segfaults which at least prints out what just happened.
+    // SAFETY: this runs once, single-threaded, before the server starts, so
+    // nothing else touches the PREV_* statics; they are leaked so the handler
+    // can read them for the life of the process. A zeroed sigaction is valid.
     unsafe {
         match env::var("SCCACHE_ALLOW_CORE_DUMPS") {
             Ok(ref val) if val == "1" => {
@@ -1144,6 +1162,8 @@ pub fn daemonize_cleanup(preserve_fds: &[std::os::unix::io::RawFd]) -> Result<()
 
         impl Write for Stderr {
             fn write_str(&mut self, s: &str) -> Result {
+                // SAFETY: the pointer and length come from a live `&str`;
+                // write(2) is async-signal-safe.
                 unsafe {
                     let bytes = s.as_bytes();
                     libc::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len());
@@ -1152,6 +1172,8 @@ pub fn daemonize_cleanup(preserve_fds: &[std::os::unix::io::RawFd]) -> Result<()
             }
         }
 
+        // SAFETY: the PREV_* statics were set before the handler was installed
+        // and are never written again.
         unsafe {
             let _ = writeln!(Stderr, "signal {} received", signum);
 
