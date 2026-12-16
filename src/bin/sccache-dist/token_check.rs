@@ -111,7 +111,7 @@ impl ProxyTokenCheck {
         trace!("Validating token by forwarding to {}", self.url);
         // If the token is cached and not cache has not expired, return it
         if let Some(ref auth_cache) = self.maybe_auth_cache {
-            let mut auth_cache = auth_cache.lock().unwrap();
+            let mut auth_cache = auth_cache.lock().expect("auth cache lock poisoned");
             let (ref mut auth_cache, cache_duration) = *auth_cache;
             if let Some(cached_at) = auth_cache.get(token)
                 && cached_at.elapsed() < cache_duration
@@ -132,7 +132,7 @@ impl ProxyTokenCheck {
         }
         // Cache the token
         if let Some(ref auth_cache) = self.maybe_auth_cache {
-            let mut auth_cache = auth_cache.lock().unwrap();
+            let mut auth_cache = auth_cache.lock().expect("auth cache lock poisoned");
             let (ref mut auth_cache, _) = *auth_cache;
             auth_cache.insert(token.to_owned(), Instant::now());
         }
