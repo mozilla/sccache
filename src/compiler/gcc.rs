@@ -190,6 +190,9 @@ use self::ArgData::*;
 
 pub(crate) const ARCH_FLAG: &str = "-arch";
 
+/// Prefix of the define that puts the split-DWARF output path in the hash key.
+pub(crate) const SPLIT_DWARF_PATH_DEFINE: &str = "-D_gsplit_dwarf_path=";
+
 // Mostly taken from https://github.com/ccache/ccache/blob/master/src/ccache/compopt.cpp#L52-L183
 counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     flag!("-", TooHardFlag),
@@ -714,7 +717,7 @@ where
     if split_dwarf {
         let dwo = output.with_extension("dwo");
         common_args.push(OsString::from(
-            "-D_gsplit_dwarf_path=".to_owned() + dwo.to_str().unwrap(),
+            SPLIT_DWARF_PATH_DEFINE.to_owned() + dwo.to_str().unwrap(),
         ));
         // -gsplit-dwarf doesn't guarantee .dwo file if no -g is specified
         outputs.insert(
