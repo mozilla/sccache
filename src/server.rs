@@ -313,7 +313,9 @@ impl DistClientContainer {
                 warn!("State reset. Will recreate");
                 *state = DistClientState::RetryCreateAt(
                     cfg,
-                    Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
+                    Instant::now()
+                        .checked_sub(Duration::from_secs(1))
+                        .expect("the monotonic clock started more than a second ago"),
                 );
             }
             DistClientState::Disabled => (),
@@ -371,7 +373,9 @@ impl DistClientContainer {
             // re-create on our next attempt.
             *state = DistClientState::RetryCreateAt(
                 config,
-                Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
+                Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .expect("the monotonic clock started more than a second ago"),
             );
         }
         res
@@ -573,7 +577,8 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
                     cache_mode,
                 );
                 Ok((
-                    srv.local_addr().unwrap(),
+                    srv.local_addr()?
+                        .expect("a TCP listener always has an address"),
                     Box::new(move |f| srv.run(f)) as Box<dyn FnOnce(_) -> _>,
                 ))
             }
@@ -593,7 +598,8 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
                     cache_mode,
                 );
                 Ok((
-                    srv.local_addr().unwrap(),
+                    srv.local_addr()?
+                        .expect("a listener bound to a path reports that path"),
                     Box::new(move |f| srv.run(f)) as Box<dyn FnOnce(_) -> _>,
                 ))
             }
@@ -616,7 +622,7 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
                     cache_mode,
                 );
                 Ok((
-                    srv.local_addr()
+                    srv.local_addr()?
                         .unwrap_or_else(|| crate::net::SocketAddr::UnixAbstract(p.clone())),
                     Box::new(move |f| srv.run(f)) as Box<dyn FnOnce(_) -> _>,
                 ))
@@ -672,7 +678,9 @@ impl<C: CommandCreatorSync> SccacheServer<tokio::net::TcpListener, C> {
         cache_mode: CacheMode,
     ) -> Result<Self> {
         let addr = crate::net::SocketAddr::with_port(port);
-        let listener = runtime.block_on(tokio::net::TcpListener::bind(addr.as_net().unwrap()))?;
+        let listener = runtime.block_on(tokio::net::TcpListener::bind(
+            addr.as_net().expect("with_port builds a TCP address"),
+        ))?;
 
         Ok(Self::with_listener(
             listener,
@@ -738,8 +746,8 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
 
     /// Returns the port that this server is bound to
     #[allow(dead_code)]
-    pub fn local_addr(&self) -> Option<crate::net::SocketAddr> {
-        self.listener.local_addr().unwrap()
+    pub fn local_addr(&self) -> io::Result<Option<crate::net::SocketAddr>> {
+        self.listener.local_addr()
     }
 
     /// Runs this server to completion.
@@ -2148,8 +2156,8 @@ impl ServerStats {
             }
         }
 
-        let name_width = stats_vec.iter().map(|(n, _, _)| n.len()).max().unwrap();
-        let stat_width = stats_vec.iter().map(|(_, s, _)| s.len()).max().unwrap();
+        let name_width = stats_vec.iter().map(|(n, _, _)| n.len()).max().unwrap_or(0);
+        let stat_width = stats_vec.iter().map(|(_, s, _)| s.len()).max().unwrap_or(0);
         for (name, stat, suffix_len) in stats_vec {
             writer.write(&format!(
                 "{:<name_width$} {:>stat_width$}",

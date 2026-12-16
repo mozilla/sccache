@@ -68,7 +68,7 @@ impl Pool {
             .into_helper_thread(move |token| {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .build()
-                    .unwrap();
+                    .expect("a runtime without IO or time drivers has nothing to fail on");
                 rt.block_on(async {
                     if let Some(sender) = rx.next().await {
                         drop(sender.send(token));
@@ -147,7 +147,9 @@ impl Client {
         loop {
             let pool = current.borrow_and_update().clone();
             let (mytx, myrx) = oneshot::channel();
-            pool.tx.unbounded_send(mytx).unwrap();
+            pool.tx
+                .unbounded_send(mytx)
+                .expect("the pool's helper thread holds the receiver while the pool lives");
             pool.helper.request_token();
             tokio::select! {
                 acquired = myrx => {

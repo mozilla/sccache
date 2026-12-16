@@ -397,10 +397,13 @@ impl LruDiskCache {
             .iter()
             .position(|k| k == &key)
             .map(|i| self.pending.remove(i))
-            .unwrap();
+            .expect("prepare_add registered the entry as pending");
         self.pending_size -= size;
         let path = self.rel_to_abs_path(&key);
-        fs::create_dir_all(path.parent().unwrap())?;
+        fs::create_dir_all(
+            path.parent()
+                .expect("an entry path is under the cache root"),
+        )?;
         file.persist(path).map_err(|e| e.error)?;
         self.lru.insert(key, real_size);
         Ok(())

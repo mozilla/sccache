@@ -453,17 +453,17 @@ pub async fn hash_all_archives(
         })
     });
 
-    let mut hashes = futures::future::try_join_all(iter).await?;
-    if let Some(i) = hashes.iter().position(|res| res.is_err()) {
-        return Err(hashes.swap_remove(i).unwrap_err());
-    }
+    let hashes = futures::future::try_join_all(iter)
+        .await?
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
 
     trace!(
         "Hashed {} files in {}",
         count,
         fmt_duration_as_secs(&start.elapsed())
     );
-    Ok(hashes.into_iter().map(|res| res.unwrap()).collect())
+    Ok(hashes)
 }
 
 /// Calculate the digest of each `--extern` input in `files`. A dylib, which is how a proc-macro
@@ -1861,6 +1861,23 @@ mod tests {
             .unwrap();
         assert_eq!(hashes[0], hashes[1]);
         assert_ne!(hashes[0], hashes[2]);
+    }
+
+    #[test]
+    fn test_hash_all_archives_reports_unreadable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good.lib");
+        std::fs::write(&good, coff_archive(&[("foo.obj/", b"code")])).unwrap();
+        let missing = dir.path().join("missing.lib");
+
+        let runtime = single_threaded_runtime();
+        let err = runtime
+            .block_on(hash_all_archives(&[good, missing], runtime.handle()))
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("missing.lib"),
+            "the error should name the file that failed: {err:#}"
+        );
     }
 
     #[test]
