@@ -148,7 +148,10 @@ impl PotBuilder {
     // the way)
     fn get_container(&self, tc: &Toolchain, tccache: &Mutex<TcCache>) -> Result<String> {
         let container = {
-            let mut map = self.container_lists.lock().unwrap();
+            let mut map = self
+                .container_lists
+                .lock()
+                .expect("container lists lock poisoned");
             map.entry(tc.clone()).or_insert_with(Vec::new).pop()
         };
         match container {
@@ -157,7 +160,7 @@ impl PotBuilder {
                 // TODO: can improve parallelism (of creating multiple images at a time) by using another
                 // (more fine-grained) mutex around the entry value and checking if its empty a second time
                 let image = {
-                    let mut map = self.image_map.lock().unwrap();
+                    let mut map = self.image_map.lock().expect("image map lock poisoned");
                     match map.entry(tc.clone()) {
                         hash_map::Entry::Occupied(e) => e.get().clone(),
                         hash_map::Entry::Vacant(e) => {
@@ -218,7 +221,11 @@ impl PotBuilder {
         }
 
         // Good as new, add it back to the container list
-        if let Some(entry) = container_lists.lock().unwrap().get_mut(&tc) {
+        if let Some(entry) = container_lists
+            .lock()
+            .expect("container lists lock poisoned")
+            .get_mut(&tc)
+        {
             debug!("Reclaimed container {}", cid);
             entry.push(cid)
         } else {
@@ -249,7 +256,7 @@ impl PotBuilder {
             .check_run()
             .context("Failed to create pot container")?;
 
-        let mut tccache = tccache.lock().unwrap();
+        let mut tccache = tccache.lock().expect("tccache lock poisoned");
         let toolchain_rdr = match tccache.get(tc) {
             Ok(rdr) => rdr,
             Err(LruError::FileNotInCache) => {

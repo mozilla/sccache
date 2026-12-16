@@ -457,7 +457,7 @@ impl SchedulerIncoming for Scheduler {
     ) -> Result<AllocJobResult> {
         let (job_id, server_id, auth) = {
             // LOCKS
-            let mut servers = self.servers.lock().unwrap();
+            let mut servers = self.servers.lock().expect("servers lock poisoned");
 
             let res = {
                 let mut best = None;
@@ -551,7 +551,7 @@ impl SchedulerIncoming for Scheduler {
             .do_assign_job(server_id, job_id, tc, auth.clone())
             .with_context(|| {
                 // LOCKS
-                let mut servers = self.servers.lock().unwrap();
+                let mut servers = self.servers.lock().expect("servers lock poisoned");
                 if let Some(entry) = servers.get_mut(&server_id) {
                     entry.last_error = Some(Instant::now());
                     entry.jobs_unclaimed.remove(&job_id);
@@ -566,8 +566,8 @@ impl SchedulerIncoming for Scheduler {
             })?;
         {
             // LOCKS
-            let mut jobs = self.jobs.lock().unwrap();
-            let servers = self.servers.lock().unwrap();
+            let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
+            let servers = self.servers.lock().expect("servers lock poisoned");
 
             if !servers
                 .get(&server_id)
@@ -613,8 +613,8 @@ impl SchedulerIncoming for Scheduler {
         }
 
         // LOCKS
-        let mut jobs = self.jobs.lock().unwrap();
-        let mut servers = self.servers.lock().unwrap();
+        let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
+        let mut servers = self.servers.lock().expect("servers lock poisoned");
 
         self.prune_servers(&mut servers, &mut jobs);
 
@@ -717,8 +717,8 @@ impl SchedulerIncoming for Scheduler {
         job_state: JobState,
     ) -> Result<UpdateJobStateResult> {
         // LOCKS
-        let mut jobs = self.jobs.lock().unwrap();
-        let mut servers = self.servers.lock().unwrap();
+        let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
+        let mut servers = self.servers.lock().expect("servers lock poisoned");
 
         if let btree_map::Entry::Occupied(mut entry) = jobs.entry(job_id) {
             let job_detail = entry.get();
@@ -765,8 +765,8 @@ impl SchedulerIncoming for Scheduler {
 
     fn handle_status(&self) -> Result<SchedulerStatusResult> {
         // LOCKS
-        let mut jobs = self.jobs.lock().unwrap();
-        let mut servers = self.servers.lock().unwrap();
+        let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
+        let mut servers = self.servers.lock().expect("servers lock poisoned");
 
         self.prune_servers(&mut servers, &mut jobs);
 
@@ -802,11 +802,15 @@ impl Server {
 
 impl ServerIncoming for Server {
     fn handle_assign_job(&self, job_id: JobId, tc: Toolchain) -> Result<AssignJobResult> {
-        let need_toolchain = !self.cache.lock().unwrap().contains_toolchain(&tc);
+        let need_toolchain = !self
+            .cache
+            .lock()
+            .expect("cache lock poisoned")
+            .contains_toolchain(&tc);
         assert!(
             self.job_toolchains
                 .lock()
-                .unwrap()
+                .expect("job toolchains lock poisoned")
                 .insert(job_id, tc)
                 .is_none()
         );
@@ -832,11 +836,17 @@ impl ServerIncoming for Server {
             .context("Updating job state failed")?;
         // TODO: need to lock the toolchain until the container has started
         // TODO: can start prepping container
-        let tc = match self.job_toolchains.lock().unwrap().get(&job_id).cloned() {
+        let tc = match self
+            .job_toolchains
+            .lock()
+            .expect("job toolchains lock poisoned")
+            .get(&job_id)
+            .cloned()
+        {
             Some(tc) => tc,
             None => return Ok(SubmitToolchainResult::JobNotFound),
         };
-        let mut cache = self.cache.lock().unwrap();
+        let mut cache = self.cache.lock().expect("cache lock poisoned");
         // TODO: this returns before reading all the data, is that valid?
         if cache.contains_toolchain(&tc) {
             return Ok(SubmitToolchainResult::Success);
@@ -859,7 +869,11 @@ impl ServerIncoming for Server {
         requester
             .do_update_job_state(job_id, JobState::Started)
             .context("Updating job state failed")?;
-        let tc = self.job_toolchains.lock().unwrap().remove(&job_id);
+        let tc = self
+            .job_toolchains
+            .lock()
+            .expect("job toolchains lock poisoned")
+            .remove(&job_id);
         let res = match tc {
             None => Ok(RunJobResult::JobNotFound),
             Some(tc) => {
