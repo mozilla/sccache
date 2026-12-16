@@ -232,14 +232,11 @@ impl CCompilerImpl for Nvcc {
                     .collect::<Vec<_>>(),
             );
             if log_enabled!(Trace) {
-                let output_file_name = &parsed_args
+                let output_file_name = parsed_args
                     .outputs
                     .get("obj")
-                    .context("Missing object file output")
-                    .unwrap()
-                    .path
-                    .file_name()
-                    .unwrap();
+                    .and_then(|o| o.path.file_name())
+                    .unwrap_or_default();
 
                 trace!(
                     "[{}]: dependencies command: {:?}",
@@ -263,14 +260,11 @@ impl CCompilerImpl for Nvcc {
                 NvccHostCompiler::Gcc => "-Xcompiler=-P",
             });
             if log_enabled!(Trace) {
-                let output_file_name = &parsed_args
+                let output_file_name = parsed_args
                     .outputs
                     .get("obj")
-                    .context("Missing object file output")
-                    .unwrap()
-                    .path
-                    .file_name()
-                    .unwrap();
+                    .and_then(|o| o.path.file_name())
+                    .unwrap_or_default();
 
                 trace!(
                     "[{}]: preprocessor command: {:?}",
@@ -403,7 +397,7 @@ pub fn generate_compile_commands(
     let temp_dir = tempfile::Builder::new()
         .prefix("sccache_nvcc")
         .tempdir()
-        .unwrap()
+        .context("failed to create a temporary directory")?
         .keep();
 
     let mut arguments = vec![];
@@ -415,8 +409,7 @@ pub fn generate_compile_commands(
     let output = &parsed_args
         .outputs
         .get("obj")
-        .context("Missing object file output")
-        .unwrap()
+        .context("Missing object file output")?
         .path;
 
     arguments.extend(vec![
@@ -461,7 +454,10 @@ pub fn generate_compile_commands(
         (if parsed_args.input.is_absolute() {
             parsed_args.input.clone()
         } else {
-            cwd.join(&parsed_args.input).canonicalize().unwrap()
+            let input = cwd.join(&parsed_args.input);
+            input
+                .canonicalize()
+                .with_context(|| format!("failed to canonicalize {}", input.display()))?
         })
         .into(),
     );
@@ -477,7 +473,7 @@ pub fn generate_compile_commands(
         cwd: cwd.to_owned(),
         host_compiler: host_compiler.clone(),
         // Only here so we can include it in logs
-        output_file_name: output.file_name().unwrap().to_owned(),
+        output_file_name: output.file_name().unwrap_or_default().to_owned(),
     };
 
     Ok((
@@ -988,8 +984,8 @@ where
 
     let mut ext_counts = HashMap::<String, i32>::new();
     let mut old_to_new = HashMap::<String, String>::new();
-    let is_valid_line_re = Regex::new(r"^#\$ (.*)$").unwrap();
-    let is_envvar_line_re = Regex::new(r"^([_A-Z]+)=(.*)$").unwrap();
+    let is_valid_line_re = Regex::new(r"^#\$ (.*)$").expect("valid regex");
+    let is_envvar_line_re = Regex::new(r"^([_A-Z]+)=(.*)$").expect("valid regex");
 
     let mut dryrun_env_vars = Vec::<(OsString, OsString)>::new();
     let mut dryrun_env_vars_re_map = HashMap::<String, regex::Regex>::new();
@@ -1090,7 +1086,7 @@ fn fold_env_vars_or_split_into_exe_and_args(
                 regex::escape(&envvar_in_shell_format(var)) + r"[^\w]"
             }),
         )
-        .unwrap()
+        .expect("an escaped literal is a valid regex")
     }
 
     // Intercept the environment variable lines and add them to the env_vars list
@@ -1284,12 +1280,9 @@ where
                 "[{}]: run_commands_sequential cwd={:?}, cmd=\"{}\"",
                 output_file_name.to_string_lossy(),
                 cwd,
-                [
-                    vec![exe.clone().into_os_string().into_string().unwrap()],
-                    args.clone()
-                ]
-                .concat()
-                .join(" ")
+                [vec![exe.to_string_lossy().into_owned()], args.clone()]
+                    .concat()
+                    .join(" ")
             );
         }
 
@@ -1395,7 +1388,7 @@ fn compile_result_to_output(exe: &Path, res: protocol::CompileFinished) -> proce
             stderr: [
                 format!(
                     "{} terminated (signal: {})",
-                    exe.file_stem().unwrap().to_string_lossy(),
+                    exe.file_stem().unwrap_or_default().to_string_lossy(),
                     signal
                 )
                 .as_bytes(),
