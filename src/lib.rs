@@ -54,7 +54,17 @@ pub mod util;
 #[doc(hidden)]
 pub use compiler::PreprocessorCacheEntry;
 
+use logforth::append::{Append, Stderr};
+use logforth::bridge::log::LogBridge;
+use logforth::context::Context;
+use logforth::error::{BlackHoleErrorSink, Error};
+use logforth::filter::rustlog::RustLogFilterBuilder;
+use logforth::layout::Layout;
+use logforth::layout::text::{TextLayout, color};
 use std::env;
+use std::fs::File;
+use std::io::Write;
+use std::sync::Mutex;
 
 /// VERSION is the pkg version of sccache.
 ///
@@ -121,29 +131,86 @@ pub fn main() {
     });
 }
 
-fn init_logging(command: &cmdline::Command) -> anyhow::Result<()> {
-    if env::var(LOGGING_ENV).is_ok() {
-        let mut builder = env_logger::Builder::from_env(LOGGING_ENV);
+#[derive(Debug)]
+struct FilePipe {
+    file: Mutex<File>,
+    layout: TextLayout,
+}
 
-        // Enable millisecond precision timestamps if SCCACHE_LOG_MILLIS is set
-        if env::var("SCCACHE_LOG_MILLIS").is_ok() {
-            builder.format_timestamp_millis();
-        }
-
-        // A compiler wrapper (`sccache <compiler> ...`) shares stderr with the
-        // wrapped compiler, and build tools such as libtool treat anything on
-        // stderr from a feature probe as a failure. SCCACHE_ERROR_LOG moves the
-        // client's records to that file, as it already does for the server.
-        if matches!(command, cmdline::Command::Compile { .. })
-            && env::var("SCCACHE_ERROR_LOG").is_ok_and(|path| !path.is_empty())
-        {
-            let file = commands::create_error_log()?;
-            builder.target(env_logger::Target::Pipe(Box::new(file)));
-        }
-
-        builder
-            .try_init()
-            .map_err(|e| anyhow::anyhow!("Failed to initialize logging: {e:?}"))?;
+impl Append for FilePipe {
+    fn append(
+        &self,
+        record: &logforth::record::Record<'_>,
+        ctx: &dyn Context,
+    ) -> Result<(), Error> {
+        let mut bytes = Vec::new();
+        self.layout.format(record, ctx, &mut bytes)?;
+        bytes.push(b'\n');
+        self.file
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_all(&bytes)
+            .map_err(|e| Error::new("failed to write error log").with_source(e))
     }
+}
+
+fn init_logging(command: &cmdline::Command) -> anyhow::Result<()> {
+    if env::var_os(LOGGING_ENV).is_none() {
+        return Ok(());
+    }
+    let filter = RustLogFilterBuilder::from_env(LOGGING_ENV)?.build();
+    let layout =
+        TextLayout::new()
+            .utc()
+            .precision(if env::var_os("SCCACHE_LOG_MILLIS").is_some() {
+                3
+            } else {
+                0
+            });
+
+    let builder = logforth::builder().filter(filter);
+    // Build tools such as libtool treat stderr from a compiler feature probe as a failure.
+    let builder = if matches!(command, cmdline::Command::Compile { .. })
+        && env::var("SCCACHE_ERROR_LOG").is_ok_and(|path| !path.is_empty())
+    {
+        let pipe = FilePipe {
+            file: Mutex::new(commands::create_error_log()?.into()),
+            layout,
+        };
+        builder
+            .error_sink(BlackHoleErrorSink::default())
+            .append(pipe)
+    } else {
+        builder.append(Stderr::new().layout(layout.color(color::stderr())))
+    };
+
+    LogBridge::new(builder.build()).try_install()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_pipe_formats_utc_records() {
+        for (precision, fraction) in [(0, ""), (3, r"\.\d{3}")] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let pipe = FilePipe {
+                file: Mutex::new(file.reopen().unwrap()),
+                layout: TextLayout::new().utc().precision(precision),
+            };
+            let logger = logforth::builder().append(pipe).build();
+            logforth::info!(logger, "file record");
+            let line = std::fs::read_to_string(file.path()).unwrap();
+            let pattern = format!(
+                r"^\d{{4}}-\d{{2}}-\d{{2}}T\d{{2}}:\d{{2}}:\d{{2}}{fraction}Z\s+INFO\s+.*file record\n$"
+            );
+            assert!(
+                regex::Regex::new(&pattern).unwrap().is_match(&line),
+                "{line:?}"
+            );
+            assert!(!line.contains('\x1b'));
+        }
+    }
 }

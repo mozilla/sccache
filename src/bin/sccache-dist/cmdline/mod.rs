@@ -19,6 +19,18 @@ mod parse;
 
 pub use parse::try_parse_from;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyslogConfig {
+    pub app_name: &'static str,
+    pub level: logforth::record::Level,
+}
+
+#[derive(Debug)]
+pub struct ParsedCommand {
+    pub command: Command,
+    pub syslog: Option<SyslogConfig>,
+}
+
 #[derive(Debug)]
 pub enum Command {
     Auth(AuthSubcommand),

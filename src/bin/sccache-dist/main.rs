@@ -3,6 +3,12 @@ extern crate log;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
+use logforth::append::syslog::{Facility, SocketSyslogBuilder, SyslogHeader};
+use logforth::append::{Filtered, Stderr};
+use logforth::bridge::log::LogBridge;
+use logforth::filter::LevelFilter;
+use logforth::filter::rustlog::RustLogFilterBuilder;
+use logforth::layout::text::{TextLayout, color};
 use rand::{RngCore, rngs::OsRng};
 use sccache::config::{
     INSECURE_DIST_CLIENT_TOKEN, scheduler as scheduler_config, server as server_config,
@@ -51,8 +57,6 @@ fn main() {
     target_os = "freebsd"
 ))]
 fn main() {
-    init_logging();
-
     let incr_env_strs = ["CARGO_BUILD_INCREMENTAL", "CARGO_INCREMENTAL"];
     incr_env_strs
         .iter()
@@ -67,7 +71,7 @@ fn main() {
             _ => (),
         });
 
-    let command = match cmdline::try_parse_from(env::args()) {
+    let cmdline::ParsedCommand { command, syslog } = match cmdline::try_parse_from(env::args()) {
         Ok(cmd) => cmd,
         Err(e) => match e.downcast::<clap::error::Error>() {
             Ok(clap_err) => clap_err.exit(),
@@ -81,7 +85,7 @@ fn main() {
         },
     };
 
-    std::process::exit(match run(command) {
+    std::process::exit(match run(command, syslog.as_ref()) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("sccache-dist: error: {}", e);
@@ -144,7 +148,10 @@ fn check_jwt_server_token(
         .ok()
 }
 
-fn run(command: Command) -> Result<i32> {
+fn run(command: Command, syslog: Option<&cmdline::SyslogConfig>) -> Result<i32> {
+    if !matches!(command, Command::Scheduler(_)) {
+        init_logging(syslog)?;
+    }
     match command {
         Command::Auth(AuthSubcommand::Base64 { num_bytes }) => {
             let mut bytes = vec![0; num_bytes];
@@ -169,13 +176,23 @@ fn run(command: Command) -> Result<i32> {
             public_addr,
             client_auth,
             server_auth,
-        }) => {
-            if matches!(&server_auth, scheduler_config::ServerAuth::Insecure) {
-                warn!("Scheduler starting with DANGEROUSLY_INSECURE server authentication");
-            }
-            startup::run(|notifier| {
+        }) => startup::run(
+            {
+                let insecure_server_auth =
+                    matches!(&server_auth, scheduler_config::ServerAuth::Insecure);
+                move || {
+                    init_logging(None)?;
+                    if insecure_server_auth {
+                        warn!("Scheduler starting with DANGEROUSLY_INSECURE server authentication");
+                    }
+                    Ok(())
+                }
+            },
+            |notifier| {
+                init_logging(syslog)?;
                 let check_server_auth: dist::http::ServerAuthCheck = match server_auth {
                     scheduler_config::ServerAuth::Insecure => {
+                        warn!("Scheduler starting with DANGEROUSLY_INSECURE server authentication");
                         let token = INSECURE_DIST_SERVER_TOKEN;
                         Box::new(move |server_token| check_server_token(server_token, token))
                     }
@@ -231,8 +248,8 @@ fn run(command: Command) -> Result<i32> {
                     check_server_auth,
                 );
                 http_scheduler.start_with_ready(|| notifier.ready())
-            })
-        }
+            },
+        ),
 
         Command::Server(server_config::Config {
             builder,
@@ -314,20 +331,67 @@ fn run(command: Command) -> Result<i32> {
     }
 }
 
-fn init_logging() {
-    if env::var(sccache::LOGGING_ENV).is_ok() {
-        let mut builder = env_logger::Builder::from_env(sccache::LOGGING_ENV);
-
-        // Enable millisecond precision timestamps if SCCACHE_LOG_MILLIS is set
-        if env::var("SCCACHE_LOG_MILLIS").is_ok() {
-            builder.format_timestamp_millis();
-        }
-
-        match builder.try_init() {
-            Ok(_) => (),
-            Err(e) => panic!("Failed to initialize logging: {:?}", e),
-        }
+fn init_logging(syslog: Option<&cmdline::SyslogConfig>) -> Result<()> {
+    let spec = env::var_os(sccache::LOGGING_ENV)
+        .map(|_| env::var(sccache::LOGGING_ENV))
+        .transpose()?;
+    let millis = env::var_os("SCCACHE_LOG_MILLIS").is_some();
+    if let Some(logger) = build_logger(
+        spec.as_deref(),
+        millis,
+        syslog,
+        &[Path::new("/dev/log"), Path::new("/var/run/log")],
+    )? {
+        LogBridge::new(logger).try_install()?;
     }
+    Ok(())
+}
+
+fn build_logger(
+    rustlog_spec: Option<&str>,
+    millis: bool,
+    syslog: Option<&cmdline::SyslogConfig>,
+    syslog_paths: &[&Path],
+) -> Result<Option<logforth::Logger>> {
+    if rustlog_spec.is_none() && syslog.is_none() {
+        return Ok(None);
+    }
+
+    let mut builder = logforth::builder();
+    if let Some(spec) = rustlog_spec {
+        let filter = RustLogFilterBuilder::from_spec(spec)?.build();
+        let layout = TextLayout::new()
+            .utc()
+            .precision(if millis { 3 } else { 0 })
+            .color(color::stderr());
+        builder = builder.append(Filtered::new(Stderr::new().layout(layout)).filter(filter));
+    }
+    if let Some(syslog) = syslog {
+        let mut paths = syslog_paths.iter();
+        let socket = loop {
+            let path = paths.next().context("No syslog socket paths configured")?;
+            match SocketSyslogBuilder::unix(path) {
+                Ok(socket) => break socket,
+                Err(_) if paths.len() > 0 => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("Failed to connect to syslog at {}", path.display())
+                    });
+                }
+            }
+        };
+        let appender = socket
+            .header(
+                SyslogHeader::empty()
+                    .with_facility(Facility::Daemon)
+                    .with_app_name(syslog.app_name)
+                    .with_proc_id(std::process::id().to_string()),
+            )
+            .build();
+        builder = builder
+            .append(Filtered::new(appender).filter(LevelFilter::MoreSevereEqual(syslog.level)));
+    }
+    Ok(Some(builder.build()))
 }
 
 // Maximum number of jobs per core - only occurs for one core, usually less, see load_weight()
@@ -1002,5 +1066,79 @@ mod scheduler_tests {
         let details = servers.get(&server_id).unwrap();
         assert!(details.jobs_assigned.is_empty());
         assert!(details.jobs_unclaimed.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use logforth::record::Level;
+    use std::io::Read;
+    use std::os::unix::net::{UnixDatagram, UnixListener};
+
+    #[test]
+    fn no_logging_requested() {
+        assert!(build_logger(None, false, None, &[]).unwrap().is_none());
+    }
+
+    #[test]
+    fn stderr_level_filter() {
+        let logger = build_logger(Some("warn"), false, None, &[])
+            .unwrap()
+            .unwrap();
+        assert!(logger.level_mask().contains(Level::Warn));
+        assert!(!logger.level_mask().contains(Level::Info));
+    }
+
+    fn send_records(paths: &[&Path]) {
+        let syslog = cmdline::SyslogConfig {
+            app_name: "sccache-scheduler",
+            level: Level::Warn,
+        };
+        let logger = build_logger(Some("debug"), false, Some(&syslog), paths)
+            .unwrap()
+            .unwrap();
+        assert!(logger.level_mask().contains(Level::Debug));
+        logforth::debug!(logger, "stderr only");
+        logforth::warn!(logger, "scheduler warning");
+    }
+
+    fn assert_syslog_message(bytes: &[u8], terminator: &str) {
+        let pattern = format!(
+            r"^<28>[A-Z][a-z]{{2}} [ 0-9]\d \d{{2}}:\d{{2}}:\d{{2}} sccache-scheduler\[{}\]: scheduler warning{terminator}$",
+            std::process::id()
+        );
+        let message = std::str::from_utf8(bytes).unwrap();
+        assert!(
+            regex::Regex::new(&pattern).unwrap().is_match(message),
+            "{message:?}"
+        );
+    }
+
+    #[test]
+    fn syslog_uses_first_datagram_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("dev-log");
+        let second = dir.path().join("var-run-log");
+        let socket = UnixDatagram::bind(&first).unwrap();
+        let _fallback = UnixDatagram::bind(&second).unwrap();
+        send_records(&[&first, &second]);
+        socket.set_nonblocking(true).unwrap();
+        let mut bytes = [0; 256];
+        let len = socket.recv(&mut bytes).unwrap();
+        assert_syslog_message(&bytes[..len], "");
+    }
+
+    #[test]
+    fn syslog_falls_back_to_nul_framed_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("var-run-log");
+        let listener = UnixListener::bind(&path).unwrap();
+        send_records(&[&dir.path().join("dev-log"), &path]);
+        listener.set_nonblocking(true).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).unwrap();
+        assert_syslog_message(&bytes, "\0");
     }
 }
