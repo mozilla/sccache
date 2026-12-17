@@ -357,7 +357,7 @@ export SCCACHE_BASEDIRS="/home/user/project:/home/user/workspace"
 
 Path matching is **case-insensitive** on Windows and **case-sensitive** on other operating systems.
 
-In the preprocessed source, base directories are only stripped from the line markers, which name the files it was read from. A base directory anywhere else is part of the code and ends up in the object file, such as the string `__FILE__` expands to or a source path a generated header defines, so it still counts. To share entries for files that use `__FILE__`, add `-fmacro-prefix-map=/home/user/project=.` (or `-ffile-prefix-map`) to the compile, which makes the string the same in every checkout.
+In the preprocessed source, base directories are only stripped from the line markers, which name the files it was read from. A base directory anywhere else is part of the code and ends up in the object file, such as the string `__FILE__` expands to or a source path a generated header defines, so it still counts. The most common user of `__FILE__` is `assert()`, unless `NDEBUG` is defined, so builds with assertions enabled get fewer hits across checkouts. With GCC or Clang, add `-fmacro-prefix-map=/home/user/project=.` (or `-ffile-prefix-map`) to the compile, which makes the string the same in every checkout. MSVC has no documented equivalent, so with it these files do not share entries across checkouts that name them by absolute path.
 
 Base directories are also stripped from the compiler arguments. The arguments matter because a flag can name the tree it is building: `-ffile-prefix-map=/home/user/project=.` makes the object file independent of where the tree is checked out, but the flag itself is not, and it is hashed verbatim.
 
