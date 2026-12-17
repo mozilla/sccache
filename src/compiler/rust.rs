@@ -14,6 +14,7 @@
 
 use crate::cache::{FileObjectSource, Storage};
 use crate::compiler::args::*;
+use crate::compiler::basedirs::compile_basedirs;
 use crate::compiler::{
     CCompileCommand, Cacheable, ColorMode, Compilation, CompileCommand, CompileCommandImpl,
     Compiler, CompilerArguments, CompilerHasher, CompilerKind, CompilerProxy, DirectCacheType,
@@ -21,7 +22,6 @@ use crate::compiler::{
 };
 #[cfg(feature = "dist-client")]
 use crate::compiler::{DistPackagers, NoopOutputsRewriter};
-use crate::config::compile_basedirs;
 #[cfg(feature = "dist-client")]
 use crate::dist::pkg;
 use crate::lru_disk_cache::CACHEDIR_TAG_FILE_NAME;
