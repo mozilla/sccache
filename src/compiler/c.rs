@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::cache::{FileObjectSource, Storage};
+use crate::compiler::basedirs::compile_basedirs;
 use crate::compiler::preprocessor_cache::{
     compilation_tree_root, preprocessor_cache_entry_hash_key, time_macro_adjusted_digest,
 };
@@ -22,7 +23,7 @@ use crate::compiler::{
 };
 #[cfg(feature = "dist-client")]
 use crate::compiler::{DistPackagers, NoopOutputsRewriter};
-use crate::config::{PreprocessorCacheModeConfig, compile_basedirs};
+use crate::config::PreprocessorCacheModeConfig;
 use crate::dist;
 #[cfg(feature = "dist-client")]
 use crate::dist::pkg;

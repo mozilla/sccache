@@ -14,6 +14,7 @@
 
 #[macro_use]
 mod args;
+mod basedirs;
 mod c;
 mod cicc;
 mod clang;
