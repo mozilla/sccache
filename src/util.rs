@@ -17,6 +17,7 @@ use blake3::Hasher as blake3_Hasher;
 use byteorder::{BigEndian, ByteOrder};
 use fs::File;
 use fs_err as fs;
+use memchr::memmem;
 use object::read::archive::ArchiveFile;
 use object::read::macho::{FatArch, MachOFatFile32, MachOFatFile64};
 use object::{Object as _, ObjectSection as _};
@@ -30,6 +31,7 @@ use std::io::prelude::*;
 use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
 use std::str;
+use std::sync::LazyLock;
 use std::time::Duration;
 use std::time::{self, SystemTime};
 
@@ -190,6 +192,19 @@ const MAX_HAYSTACK_LEN: usize = b"__TIMESTAMP__".len();
 #[cfg(test)]
 pub const MAX_TIME_MACRO_HAYSTACK_LEN: usize = MAX_HAYSTACK_LEN;
 
+// Built once: building a finder costs about as much as searching a few
+// kilobytes, and the finders run on every chunk of every hashed file.
+static TIME_PREFIX_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"__TIME"));
+static TIME_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"__TIME__"));
+static TIMESTAMP_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"__TIMESTAMP__"));
+static DATE_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"__DATE__"));
+static EMBED_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"embed"));
+
 /// Used during the chunked hashing process to check for C preprocessor time
 /// macros (namely `__TIMESTAMP__`, `__DATE__`, `__DATETIME__`) and for
 /// `#embed`/`__has_embed` while reusing the same buffer as the hashing
@@ -332,17 +347,49 @@ impl TimeMacroFinder {
         // `ccache` reads the file twice, so we might actually already be
         // winning in most cases... though they have an inode cache.
         // In any case, let's only improve this if it ends up being slow.
-        if memchr::memmem::find(buffer, b"__TIMESTAMP__").is_some() {
-            self.found_timestamp.set(true);
-        }
-        if memchr::memmem::find(buffer, b"__TIME__").is_some() {
-            self.found_time.set(true);
-        }
-        if memchr::memmem::find(buffer, b"__DATE__").is_some() {
+        //
+        // Each pattern costs a full pass over `buffer`, so skip the patterns
+        // already found, and look for `__TIME__` and `__TIMESTAMP__` in a
+        // single pass over their common prefix.
+        self.find_time_and_timestamp(buffer);
+        if !self.found_date.get() && DATE_FINDER.find(buffer).is_some() {
             self.found_date.set(true);
         }
-        if contains_embed(buffer) {
+        if !self.found_embed.get() && contains_embed(buffer) {
             self.found_embed.set(true);
+        }
+    }
+
+    fn find_time_and_timestamp(&self, buffer: &[u8]) {
+        match (self.found_time.get(), self.found_timestamp.get()) {
+            (true, true) => {}
+            (true, false) => {
+                if TIMESTAMP_FINDER.find(buffer).is_some() {
+                    self.found_timestamp.set(true);
+                }
+            }
+            (false, true) => {
+                if TIME_FINDER.find(buffer).is_some() {
+                    self.found_time.set(true);
+                }
+            }
+            (false, false) => {
+                for pos in TIME_PREFIX_FINDER.find_iter(buffer) {
+                    let rest = &buffer[pos + b"__TIME".len()..];
+                    if rest.starts_with(b"__") {
+                        self.found_time.set(true);
+                    } else if rest.starts_with(b"STAMP__") {
+                        self.found_timestamp.set(true);
+                    } else {
+                        continue;
+                    }
+                    // One of the two is found: look for the other one in the
+                    // rest of the buffer, without going through every
+                    // occurrence of the one found.
+                    self.find_time_and_timestamp(rest);
+                    return;
+                }
+            }
         }
     }
 
@@ -392,7 +439,7 @@ pub fn contains_embed(buffer: &[u8]) -> bool {
     fn is_ident(c: u8) -> bool {
         c.is_ascii_alphanumeric() || c == b'_'
     }
-    memchr::memmem::find_iter(buffer, b"embed").any(|pos| {
+    EMBED_FINDER.find_iter(buffer).any(|pos| {
         if buffer.get(pos + 5).is_none_or(|&c| is_ident(c)) {
             return false;
         }
@@ -2193,6 +2240,23 @@ mod tests {
             .unwrap()
             .1;
         assert!(!finder.found_embed());
+    }
+
+    #[test]
+    fn test_time_and_timestamp_in_one_buffer() {
+        for (text, time, timestamp) in [
+            (&b"__TIMESIZE __TIME__"[..], true, false),
+            (b"__TIMESIZE __TIMESTAMP__", false, true),
+            (b"__TIME__ __TIME__ __TIMESTAMP__", true, true),
+            (b"__TIMESTAMP__ __TIMESTAMP__ __TIME__", true, true),
+            (b"__TIMESTAMP_ __TIME_", false, false),
+        ] {
+            let mut finder = TimeMacroFinder::new();
+            finder.find_time_macros(text);
+            let text = String::from_utf8_lossy(text);
+            assert_eq!(finder.found_time(), time, "{text}");
+            assert_eq!(finder.found_timestamp(), timestamp, "{text}");
+        }
     }
 
     #[test]
