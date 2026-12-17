@@ -38,7 +38,7 @@ use crate::{
     config::PreprocessorCacheModeConfig,
     util::{
         Digest, HashToDigest, MetadataCtimeExt, TimeMacroFinder, Timestamp, basedir_prefix_len,
-        decode_path, encode_path, strip_basedirs,
+        decode_path, encode_path,
     },
 };
 
@@ -494,8 +494,7 @@ pub fn preprocessor_cache_entry_hash_key(
     encode_path(&mut buf, input_file)?;
 
     // Strip basedirs from the input file path if configured
-    let buf_to_hash = strip_basedirs(&buf, basedirs);
-    m.update(&buf_to_hash);
+    m.update(&buf[basedir_prefix_len(&buf, basedirs).unwrap_or(0)..]);
     let (digest, finder) = file_digest(input_file, None)
         .with_context(|| format!("while hashing the input file '{}'", input_file.display()))?;
     if !config.ignore_time_macros && finder.found_time() {
@@ -1404,9 +1403,9 @@ mod test {
             .map(|dir| {
                 let bytes = dir.path().to_string_lossy().into_owned().into_bytes();
                 #[cfg(target_os = "windows")]
-                return normalize_win_path(&bytes);
-                #[cfg(not(target_os = "windows"))]
-                bytes
+                let bytes = normalize_win_path(&bytes);
+                // With the trailing slash Config adds
+                [bytes.as_slice(), b"/"].concat()
             })
             .collect::<Vec<_>>();
 
