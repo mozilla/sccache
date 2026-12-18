@@ -82,7 +82,8 @@ jobs:
           - os: ubuntu-22.04
             rustc: beta
           - os: ubuntu-22.04
-            rustc: nightly
+            # Pinned like S390X_MUSL_NIGHTLY below, for the same reason.
+            rustc: nightly-2026-12-17
             allow_failure: true
             extra_args: --features=unstable
           - os: ubuntu-22.04
@@ -109,7 +110,8 @@ jobs:
             extra_desc: cuda12.8
           - os: windows-2022
             cuda: "12.8"
-            rustc: nightly
+            # Pinned like S390X_MUSL_NIGHTLY below, for the same reason.
+            rustc: nightly-2026-12-17
             allow_failure: true
             extra_args: --features=unstable
             notest_cuda_compilers: clang++
