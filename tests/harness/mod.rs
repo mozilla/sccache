@@ -470,6 +470,8 @@ impl DistSystem {
             handler,
         )
         .unwrap();
+        // SAFETY: the child only starts the server and exits; it never returns
+        // into the test harness.
         let pid = match unsafe { nix::unistd::fork() }.unwrap() {
             ForkResult::Parent { child } => {
                 self.server_pids.push(child);

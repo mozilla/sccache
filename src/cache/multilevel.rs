@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use tokio::sync::OnceCell;
 
 use crate::cache::disk::DiskCache;
 use crate::cache::{Cache, CacheMode, CacheStorage, CacheWrite, Storage};
@@ -322,6 +323,10 @@ impl MultiLevelStats {
 pub struct MultiLevelStorage {
     levels: Vec<Arc<dyn Storage>>,
     write_error_policy: WriteErrorPolicy,
+    /// Cache mode of each level, resolved once and then reused. `check()` can
+    /// be expensive (a remote read plus a write of `.sccache_check`), so it
+    /// must not run on every cache write.
+    level_modes: Vec<OnceCell<CacheMode>>,
     /// Lock-free atomic statistics per level
     atomic_stats: Vec<Arc<AtomicLevelStats>>,
     /// Base directories for path normalization, propagated to compiler pipeline
@@ -357,10 +362,12 @@ impl MultiLevelStorage {
     ) -> Self {
         let atomic_stats = AtomicLevelStats::from_levels(&levels);
         let basedirs = Self::collect_basedirs(&levels);
+        let level_modes = levels.iter().map(|_| OnceCell::new()).collect();
 
         MultiLevelStorage {
             levels,
             write_error_policy,
+            level_modes,
             atomic_stats,
             basedirs,
         }
@@ -463,6 +470,26 @@ impl MultiLevelStorage {
         )))
     }
 
+    /// Cache mode of level `idx`, probing the level at most once.
+    ///
+    /// The result is reused for the lifetime of the storage, the same way the
+    /// single-backend path resolves its mode once at server startup. A level
+    /// whose check fails is treated as writable: the write itself then reports
+    /// the error and `write_error_policy` decides what to do with it.
+    async fn level_mode(&self, idx: usize) -> CacheMode {
+        *self.level_modes[idx]
+            .get_or_init(|| async {
+                match self.levels[idx].check().await {
+                    Ok(mode) => mode,
+                    Err(error) => {
+                        warn!("Cache level {} check failed: {}; trying writes", idx, error);
+                        CacheMode::ReadWrite
+                    }
+                }
+            })
+            .await
+    }
+
     /// Helper to write cache entry from raw bytes.
     ///
     /// Used during backfill operations to efficiently copy data between levels.
@@ -531,11 +558,17 @@ impl MultiLevelStorage {
         }
     }
 
+    /// Whether a check failure on level `idx` must fail the whole storage.
+    fn is_required_level(&self, idx: usize) -> bool {
+        self.write_error_policy == WriteErrorPolicy::All
+            || (idx == 0 && self.write_error_policy == WriteErrorPolicy::L0)
+    }
+
     /// Write to levels starting from `start_idx` asynchronously
     async fn write_remaining_levels_async(&self, key: &str, data: &Bytes, start_idx: usize) {
         for (idx, level) in self.levels.iter().enumerate().skip(start_idx) {
             // Check if level is read-only before spawning task
-            if matches!(level.check().await, Ok(CacheMode::ReadOnly)) {
+            if self.level_mode(idx).await == CacheMode::ReadOnly {
                 debug!("Level {} is read-only, skipping write", idx);
                 continue;
             }
@@ -675,7 +708,7 @@ impl CacheStorage for MultiLevelStorage {
                 // Fail only if L0 write fails (unless L0 is read-only)
                 if let Some(l0) = self.levels.first() {
                     // Check if L0 is read-only before attempting write
-                    if matches!(l0.check().await, Ok(CacheMode::ReadOnly)) {
+                    if self.level_mode(0).await == CacheMode::ReadOnly {
                         debug!("Level 0 is read-only, skipping L0 write");
                     } else {
                         // Attempt write and propagate errors
@@ -720,15 +753,15 @@ impl CacheStorage for MultiLevelStorage {
                         let start = Instant::now();
                         let result = Self::write_entry_from_bytes(&level, &key_str, &data).await;
                         let duration = start.elapsed();
-                        (idx, result, level, duration, stats_arc)
+                        (idx, result, duration, stats_arc)
                     };
 
                     if idx == 0 {
                         // L0 synchronous
-                        let (idx, result, level, duration, stats_arc) = write_task.await;
+                        let (idx, result, duration, stats_arc) = write_task.await;
                         if let Err(e) = result {
                             // Check if read-only before failing
-                            if !matches!(level.check().await, Ok(CacheMode::ReadOnly)) {
+                            if self.level_mode(idx).await != CacheMode::ReadOnly {
                                 inc_stat!(stats_arc.as_deref(), write_failures, 1);
                                 return Err(anyhow!(
                                     "Failed to write to cache level {}: {}",
@@ -755,10 +788,10 @@ impl CacheStorage for MultiLevelStorage {
                 drop(tx);
 
                 // Check async results
-                while let Some((idx, result, level, duration, stats_arc)) = rx.recv().await {
+                while let Some((idx, result, duration, stats_arc)) = rx.recv().await {
                     if let Err(e) = result {
                         // Check if read-only before failing
-                        if !matches!(level.check().await, Ok(CacheMode::ReadOnly)) {
+                        if self.level_mode(idx).await != CacheMode::ReadOnly {
                             inc_stat!(stats_arc.as_deref(), write_failures, 1);
                             return Err(anyhow!("Failed to write to cache level {}: {}", idx, e));
                         }
@@ -788,7 +821,23 @@ impl CacheStorage for MultiLevelStorage {
             return Ok(CacheMode::ReadWrite);
         }
         for (idx, level) in self.levels.iter().enumerate() {
-            match level.check().await {
+            let checked = match self.level_modes[idx].get() {
+                Some(mode) => Ok(*mode),
+                None => level.check().await,
+            };
+            // Remember the outcome so that writes don't probe the level again.
+            // A failed required level is not recorded: the error is returned
+            // and the next check() probes it again.
+            match &checked {
+                Ok(mode) => {
+                    let _ = self.level_modes[idx].set(*mode);
+                }
+                Err(_) if !self.is_required_level(idx) => {
+                    let _ = self.level_modes[idx].set(CacheMode::ReadWrite);
+                }
+                Err(_) => {}
+            }
+            match checked {
                 Ok(CacheMode::ReadOnly) => {
                     debug!("Cache level {} is read-only", idx);
                 }
@@ -796,10 +845,7 @@ impl CacheStorage for MultiLevelStorage {
                     result = CacheMode::ReadWrite;
                     trace!("Cache level {} is read-write", idx);
                 }
-                Err(error)
-                    if self.write_error_policy == WriteErrorPolicy::All
-                        || (idx == 0 && self.write_error_policy == WriteErrorPolicy::L0) =>
-                {
+                Err(error) if self.is_required_level(idx) => {
                     warn!("Error checking required cache level {}: {}", idx, error);
                     return Err(error);
                 }

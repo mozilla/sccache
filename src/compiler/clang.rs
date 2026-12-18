@@ -284,6 +284,7 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-include-pch", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
     flag!("-integrated-as", IntegratedAs),
     take_arg!("-ivfsoverlay", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
+    take_arg!("-iwithsysroot", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
     take_arg!("-load", PathBuf, Separated, ExtraHashFile),
     flag!("-mconstructor-aliases", PassThroughFlag),
     take_arg!("-meabi", OsString, Separated, PassThrough),
@@ -762,6 +763,50 @@ mod test {
         assert!(a.common_args.is_empty());
         assert_eq!(
             ovec!["-Xclang", "-ivfsoverlay", "-Xclang", "/some/overlay.yaml"],
+            a.preprocessor_args
+        );
+    }
+
+    #[test]
+    fn test_iwithsysroot() {
+        let a = parses!(
+            "-c",
+            "foo.c",
+            "-o",
+            "foo.o",
+            "-iwithsysroot",
+            "/include/fakesdl"
+        );
+        assert!(a.common_args.is_empty());
+        assert_eq!(
+            ovec!["-iwithsysroot", "/include/fakesdl"],
+            a.preprocessor_args
+        );
+
+        let a = parses!(
+            "-c",
+            "foo.c",
+            "-o",
+            "foo.o",
+            "-iwithsysroot/include/fakesdl"
+        );
+        assert!(a.common_args.is_empty());
+        assert_eq!(
+            ovec!["-iwithsysroot", "/include/fakesdl"],
+            a.preprocessor_args
+        );
+
+        let a = parses!(
+            "-c",
+            "foo.c",
+            "-o",
+            "foo.o",
+            "-Xclang",
+            "-iwithsysroot/include/fakesdl"
+        );
+        assert!(a.common_args.is_empty());
+        assert_eq!(
+            ovec!["-Xclang", "-iwithsysroot", "-Xclang", "/include/fakesdl"],
             a.preprocessor_args
         );
     }

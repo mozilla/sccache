@@ -199,7 +199,10 @@ impl OverlayBuilder {
             build_count: id,
             ctime: _,
         } = {
-            let mut toolchain_dir_map = self.toolchain_dir_map.lock().unwrap();
+            let mut toolchain_dir_map = self
+                .toolchain_dir_map
+                .lock()
+                .expect("toolchain dir map lock poisoned");
             // Create the toolchain dir (if necessary) while we have an exclusive lock
             let toolchain_dir = self.dir.join("toolchains").join(&tc.archive_id);
             if let Some(entry) = toolchain_dir_map.get_mut(tc)
@@ -211,7 +214,7 @@ impl OverlayBuilder {
                 trace!("Creating toolchain directory for {}", tc.archive_id);
                 fs::create_dir(&toolchain_dir)?;
 
-                let mut tccache = tccache.lock().unwrap();
+                let mut tccache = tccache.lock().expect("tccache lock poisoned");
                 let toolchain_rdr = match tccache.get(tc) {
                     Ok(rdr) => rdr,
                     Err(LruError::FileNotInCache) => {
@@ -605,7 +608,10 @@ impl DockerBuilder {
     // the way)
     fn get_container(&self, tc: &Toolchain, tccache: &Mutex<TcCache>) -> Result<String> {
         let container = {
-            let mut map = self.container_lists.lock().unwrap();
+            let mut map = self
+                .container_lists
+                .lock()
+                .expect("container lists lock poisoned");
             map.entry(tc.clone()).or_default().pop()
         };
         match container {
@@ -614,7 +620,7 @@ impl DockerBuilder {
                 // TODO: can improve parallelism (of creating multiple images at a time) by using another
                 // (more fine-grained) mutex around the entry value and checking if its empty a second time
                 let image = {
-                    let mut map = self.image_map.lock().unwrap();
+                    let mut map = self.image_map.lock().expect("image map lock poisoned");
                     match map.entry(tc.clone()) {
                         hash_map::Entry::Occupied(e) => e.get().clone(),
                         hash_map::Entry::Vacant(e) => {
@@ -710,7 +716,12 @@ impl DockerBuilder {
         }
 
         // Good as new, add it back to the container list
-        if let Some(entry) = self.container_lists.lock().unwrap().get_mut(tc) {
+        if let Some(entry) = self
+            .container_lists
+            .lock()
+            .expect("container lists lock poisoned")
+            .get_mut(tc)
+        {
             debug!("Reclaimed container {}", cid);
             entry.push(cid);
         } else {
@@ -730,7 +741,7 @@ impl DockerBuilder {
             .check_stdout_trim()
             .context("Failed to create docker container")?;
 
-        let mut tccache = tccache.lock().unwrap();
+        let mut tccache = tccache.lock().expect("tccache lock poisoned");
         let mut toolchain_rdr = match tccache.get(tc) {
             Ok(rdr) => rdr,
             Err(LruError::FileNotInCache) => bail!(

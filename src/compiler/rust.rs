@@ -3289,7 +3289,7 @@ impl RlibDepReader {
             .context("Unable to get rlib modified time")?;
 
         {
-            let mut cache = self.cache.lock().unwrap();
+            let mut cache = self.cache.lock().expect("cache lock poisoned");
             if let Some(deps_detail) = cache.get(rlib)
                 && rlib_mtime == deps_detail.mtime
             {
@@ -3329,7 +3329,7 @@ impl RlibDepReader {
         {
             // This will behave poorly if the rlib is changing under our feet, but in that case rustc
             // will also do the wrong thing, so the user has bigger issues to deal with.
-            let mut cache = self.cache.lock().unwrap();
+            let mut cache = self.cache.lock().expect("cache lock poisoned");
             cache.insert(
                 rlib.to_owned(),
                 RlibDepsDetail {

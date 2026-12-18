@@ -23,6 +23,12 @@ pkg-fmt = "zip"
 [package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
 pkg-fmt = "zip"
 
+# One package per binary, so `sccache-dist` is installed too. cargo-binstall
+# 1.29 and older don't support this and keep using the default above.
+[package.metadata.binstall.overrides.'cfg(binstall_version_at_least = "1.30")']
+bin-dir = "{ bin }-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-url = "{ repo }/releases/download/v{ version }/{ bin }-v{ version }-{ target }{ archive-suffix }"
+
 [[bin]]
 name = "sccache"
 
@@ -305,4 +311,5 @@ manual_string_new = "warn"
 ptr_as_ptr = "warn"
 ref_option = "warn"
 semicolon_if_nothing_returned = "warn"
+undocumented_unsafe_blocks = "warn"
 unnecessary_semicolon = "warn"
