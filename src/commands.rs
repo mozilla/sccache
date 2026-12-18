@@ -890,6 +890,11 @@ struct StatsOutput<'a> {
     effective_cache_mode: Option<CacheMode>,
 }
 
+/// Printed above the text stats when no server answered, so the counters
+/// can't be mistaken for those of a running server.
+const NO_SERVER_STATS_NOTE: &str = "sccache: no server responded, so these counters are empty \
+     and do not include any earlier compilations";
+
 fn empty_server_info(config: &Config) -> Result<ServerInfo> {
     let runtime = new_client_runtime()?;
     let storage = storage_from_config(config, runtime.handle()).ok();
@@ -906,18 +911,26 @@ pub fn run_command(cmd: Command) -> Result<i32> {
     match cmd {
         Command::ShowStats(fmt, advanced) => {
             trace!("Command::ShowStats({:?})", fmt);
-            let (stats, effective_cache_mode) = match connect_to_server(&get_addr()) {
-                Ok(srv) => {
-                    let (info, cache_mode) = request_stats_with_cache_mode(srv)
-                        .context("failed to get stats from server")?;
-                    (info, Some(cache_mode))
-                }
-                // If there is no server, spawning a new server would start with zero stats
-                // anyways, so we can just return (mostly) empty stats directly.
-                Err(_) => (empty_server_info(config)?, None),
-            };
+            let (stats, effective_cache_mode, server_responded) =
+                match connect_to_server(&get_addr()) {
+                    Ok(srv) => {
+                        let (info, cache_mode) = request_stats_with_cache_mode(srv)
+                            .context("failed to get stats from server")?;
+                        (info, Some(cache_mode), true)
+                    }
+                    // If there is no server, spawning a new server would start with zero stats
+                    // anyways, so we can just return (mostly) empty stats directly.
+                    Err(_) => (empty_server_info(config)?, None, false),
+                };
             match fmt {
-                StatsFormat::Text => stats.print(advanced, effective_cache_mode),
+                StatsFormat::Text => {
+                    // Without this, the zeros read like a live server that has
+                    // seen no compilations, e.g. after an idle shutdown.
+                    if !server_responded {
+                        println!("{NO_SERVER_STATS_NOTE}");
+                    }
+                    stats.print(advanced, effective_cache_mode);
+                }
                 StatsFormat::Json => serde_json::to_writer(
                     &mut io::stdout(),
                     &StatsOutput {
