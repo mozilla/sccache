@@ -17,6 +17,7 @@ use blake3::Hasher as blake3_Hasher;
 use byteorder::{BigEndian, ByteOrder};
 use fs::File;
 use fs_err as fs;
+use memchr::memmem;
 use object::read::archive::ArchiveFile;
 use object::read::macho::{FatArch, MachOFatFile32, MachOFatFile64};
 use object::{Object as _, ObjectSection as _};
@@ -30,6 +31,7 @@ use std::io::prelude::*;
 use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
 use std::str;
+use std::sync::LazyLock;
 use std::time::Duration;
 use std::time::{self, SystemTime};
 
@@ -323,20 +325,50 @@ impl TimeMacroFinder {
     }
 
     fn find_macros(&self, buffer: &[u8]) {
-        // TODO
-        // This could be made more efficient, either by using a regex for all
-        // three patterns, or by doing some SIMD trickery like `ccache` does.
-        //
-        // `ccache` reads the file twice, so we might actually already be
-        // winning in most cases... though they have an inode cache.
-        // In any case, let's only improve this if it ends up being slow.
-        if memchr::memmem::find(buffer, b"__TIMESTAMP__").is_some() {
-            self.found_timestamp.set(true);
+        // `__TIME` starts both `__TIME__` and `__TIMESTAMP__`, so one pass
+        // finds both. Headers are scanned on every compilation that misses
+        // the digest cache, and each pass costs about half as much as hashing.
+        // Once one of them is found, only the other is looked for, so that a
+        // file using one of them a lot does not stop at each use.
+        static TIME_PREFIX: LazyLock<memmem::Finder<'static>> =
+            LazyLock::new(|| memmem::Finder::new(b"__TIME"));
+        static TIME: LazyLock<memmem::Finder<'static>> =
+            LazyLock::new(|| memmem::Finder::new(b"__TIME__"));
+        static TIMESTAMP: LazyLock<memmem::Finder<'static>> =
+            LazyLock::new(|| memmem::Finder::new(b"__TIMESTAMP__"));
+        static DATE: LazyLock<memmem::Finder<'static>> =
+            LazyLock::new(|| memmem::Finder::new(b"__DATE__"));
+
+        let mut rest = buffer;
+        loop {
+            match (self.found_time.get(), self.found_timestamp.get()) {
+                (true, true) => break,
+                (true, false) => {
+                    if TIMESTAMP.find(rest).is_some() {
+                        self.found_timestamp.set(true);
+                    }
+                    break;
+                }
+                (false, true) => {
+                    if TIME.find(rest).is_some() {
+                        self.found_time.set(true);
+                    }
+                    break;
+                }
+                (false, false) => {
+                    let Some(pos) = TIME_PREFIX.find(rest) else {
+                        break;
+                    };
+                    rest = &rest[pos + b"__TIME".len()..];
+                    if rest.starts_with(b"__") {
+                        self.found_time.set(true);
+                    } else if rest.starts_with(b"STAMP__") {
+                        self.found_timestamp.set(true);
+                    }
+                }
+            }
         }
-        if memchr::memmem::find(buffer, b"__TIME__").is_some() {
-            self.found_time.set(true);
-        }
-        if memchr::memmem::find(buffer, b"__DATE__").is_some() {
+        if !self.found_date.get() && DATE.find(buffer).is_some() {
             self.found_date.set(true);
         }
     }
