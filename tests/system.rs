@@ -863,6 +863,10 @@ fn run_sccache_command_tests(compiler: Compiler, tempdir: &Path, preprocessor_ca
                 version_output
             ),
         };
+        // Clang 16 started loading `<driver>.cfg` from the config directories.
+        if !is_appleclang && major >= 16 {
+            test_clang_config_dir_not_cached(compiler.clone(), tempdir);
+        }
         test_clang_cache_whitespace_normalization(
             compiler,
             tempdir,
@@ -1840,6 +1844,41 @@ fn test_clang_multicall(compiler: Compiler, tempdir: &Path) {
         .envs(env_vars)
         .assert()
         .success();
+}
+
+fn test_clang_config_dir_not_cached(compiler: Compiler, tempdir: &Path) {
+    let Compiler {
+        name,
+        exe,
+        env_vars,
+    } = compiler;
+    println!("test_clang_config_dir_not_cached: {}", name);
+    copy_to_tempdir(&[INPUT], tempdir);
+    let cfg_dir = tempdir.join("clang-cfg");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    // clang loads `<driver>.cfg` from the directory; sccache can't see its
+    // contents, so the compile must not be cached.
+    fs::write(
+        cfg_dir.join(format!("{name}.cfg")),
+        "-fno-asynchronous-unwind-tables\n",
+    )
+    .unwrap();
+    let mut user_dir = OsString::from("--config-user-dir=");
+    user_dir.push(&cfg_dir);
+
+    zero_stats();
+    sccache_command()
+        .args(compile_cmdline(name, &exe, INPUT, OUTPUT, vec![user_dir]))
+        .current_dir(tempdir)
+        .envs(env_vars)
+        .assert()
+        .success();
+    get_stats(|info| {
+        assert_eq!(1, info.stats.compile_requests);
+        assert_eq!(0, info.stats.cache_hits.all());
+        assert_eq!(0, info.stats.cache_misses.all());
+        assert_eq!(Some(&1), info.stats.not_cached.get("--config-user-dir"));
+    });
 }
 
 fn test_clang_cache_whitespace_normalization(

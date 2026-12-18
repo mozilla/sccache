@@ -192,7 +192,14 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     flag!("--analyze", TooHardFlag),
     take_arg!("--analyzer-output", OsString, Separated, TooHard),
     // Config files can include other files; refuse rather than hashing one layer.
-    take_arg!("--config", OsString, CanBeSeparated(b'='), TooHard),
+    // `--config` and `--config=` are separate entries so the lookup still finds
+    // `--config-*-dir`, which sort between them.
+    take_arg!("--config", OsString, Separated, TooHard),
+    // These change where clang looks for its default config files, whose
+    // contents never reach the hash.
+    take_arg!("--config-system-dir", OsString, Concatenated(b'='), TooHard),
+    take_arg!("--config-user-dir", OsString, Concatenated(b'='), TooHard),
+    take_arg!("--config=", OsString, Concatenated, TooHard),
     take_arg!("--dependent-lib", OsString, Concatenated(b'='), PassThrough),
     take_arg!("--embed-dir", OsString, Concatenated(b'='), TooHard),
     take_arg!("--extract-api-ignores", PathBuf, Concatenated(b'='), ExtraHashFile),
@@ -1550,7 +1557,12 @@ mod test {
             (&["--analyze"][..], "--analyze"),
             (&["--analyzer-output", "html"], "--analyzer-output"),
             (&["--config", "clang.cfg"], "--config"),
-            (&["--config=clang.cfg"], "--config"),
+            (&["--config=clang.cfg"], "--config="),
+            (&["--config-system-dir=/etc/clang"], "--config-system-dir"),
+            (
+                &["--config-user-dir=/home/u/.config/clang"],
+                "--config-user-dir",
+            ),
             (&["--embed-dir=/tmp/embed"], "--embed-dir"),
             (&["--save-stats"], "--save-stats"),
             (&["--save-stats=obj"], "--save-stats"),
