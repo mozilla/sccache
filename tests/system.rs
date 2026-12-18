@@ -34,7 +34,7 @@ use std::collections::HashMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::{self, format};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::fs as unix_fs;
 use std::path::{Path, PathBuf};
@@ -51,6 +51,36 @@ struct Compiler {
     pub name: &'static str,
     pub exe: OsString,
     pub env_vars: Vec<(OsString, OsString)>,
+}
+
+impl Compiler {
+    // TODO: This will fail if gcc/clang is actually a ccache wrapper, as it is
+    // the default case on Fedora, e.g.
+    fn sccache(&self, dir: &Path) -> Command {
+        let mut cmd = sccache_command();
+        cmd.arg(&self.exe)
+            .current_dir(dir)
+            .envs(self.env_vars.iter().map(|(k, v)| (k, v)));
+        cmd
+    }
+
+    fn compile(&self, dir: &Path, input: &str, output: &str) -> Command {
+        let mut cmd = self.sccache(dir);
+        cmd.args(compile_args(self.name, input, output));
+        cmd
+    }
+
+    fn compile_cuda(&self, dir: &Path, compile_flag: &str, input: &str, output: &str) -> Command {
+        let mut cmd = self.sccache(dir);
+        cmd.args(compile_cuda_args(self.name, compile_flag, input, output));
+        cmd
+    }
+
+    fn compile_hip(&self, dir: &Path, input: &str, output: &str, archs: &[&str]) -> Command {
+        let mut cmd = self.sccache(dir);
+        cmd.args(compile_hip_args(self.name, input, output, archs));
+        cmd
+    }
 }
 
 // Test GCC + clang on non-OS X platforms.
@@ -91,44 +121,27 @@ macro_rules! vec_from {
     };
 }
 
-// TODO: This will fail if gcc/clang is actually a ccache wrapper, as it is the
-// default case on Fedora, e.g.
-fn compile_cmdline<T: AsRef<OsStr>>(
-    compiler: &str,
-    exe: T,
-    input: &str,
-    output: &str,
-    mut extra_args: Vec<OsString>,
-) -> Vec<OsString> {
-    let mut arg = match compiler {
+fn compile_args(compiler: &str, input: &str, output: &str) -> Vec<OsString> {
+    match compiler {
         "gcc" | "clang" | "clang++" | "nvc" | "nvc++" | "nvcc" => {
-            vec_from!(OsString, exe.as_ref(), "-c", input, "-o", output)
+            vec_from!(OsString, "-c", input, "-o", output)
         }
-        "cl.exe" => vec_from!(OsString, exe, "-c", input, format!("-Fo{}", output)),
+        "cl.exe" => vec_from!(OsString, "-c", input, format!("-Fo{}", output)),
         _ => panic!("Unsupported compiler: {}", compiler),
-    };
-    if !extra_args.is_empty() {
-        arg.append(&mut extra_args);
     }
-    arg
 }
 
-// TODO: This will fail if gcc/clang is actually a ccache wrapper, as it is the
-// default case on Fedora, e.g.
-fn compile_cuda_cmdline<T: AsRef<OsStr>>(
+fn compile_cuda_args(
     compiler: &str,
-    exe: T,
     compile_flag: &str,
     input: &str,
     output: &str,
-    mut extra_args: Vec<OsString>,
 ) -> Vec<OsString> {
-    let mut arg = match compiler {
-        "nvcc" => vec_from!(OsString, exe.as_ref(), compile_flag, input, "-o", output),
+    match compiler {
+        "nvcc" => vec_from!(OsString, compile_flag, input, "-o", output),
         "clang++" => {
             vec_from!(
                 OsString,
-                exe,
                 compile_flag,
                 input,
                 "--cuda-gpu-arch=sm_70",
@@ -147,36 +160,17 @@ fn compile_cuda_cmdline<T: AsRef<OsStr>>(
             )
         }
         _ => panic!("Unsupported compiler: {}", compiler),
-    };
-    if !extra_args.is_empty() {
-        arg.append(&mut extra_args);
     }
-    arg
 }
 
-// TODO: This will fail if gcc/clang is actually a ccache wrapper, as it is the
-// default case on Fedora, e.g.
-//
 // archs is a list of GPU architectures to compile for.
-fn compile_hip_cmdline<T: AsRef<OsStr>>(
-    compiler: &str,
-    exe: T,
-    input: &str,
-    output: &str,
-    archs: &Vec<String>,
-    mut extra_args: Vec<OsString>,
-) -> Vec<OsString> {
+fn compile_hip_args(compiler: &str, input: &str, output: &str, archs: &[&str]) -> Vec<OsString> {
     let mut arg = match compiler {
-        "clang" => {
-            vec_from!(OsString, exe, "-x", "hip", "-c", input, "-o", output)
-        }
+        "clang" => vec_from!(OsString, "-x", "hip", "-c", input, "-o", output),
         _ => panic!("Unsupported compiler: \"{}\"", compiler),
     };
     for arch in archs {
-        arg.push(format!("--offload-arch={}", arch).into());
-    }
-    if !extra_args.is_empty() {
-        arg.append(&mut extra_args);
+        arg.push(format!("--offload-arch={arch}").into());
     }
     arg
 }
@@ -221,23 +215,13 @@ fn copy_to_tempdir(inputs: &[&str], tempdir: &Path) {
 }
 
 fn test_basic_compile(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
-    println!("test_basic_compile: {}", name);
+    println!("test_basic_compile: {}", compiler.name);
     // Compile a source file.
     copy_to_tempdir(&[INPUT, INPUT_ERR], tempdir);
 
     let out_file = tempdir.join(OUTPUT);
     trace!("compile");
-    sccache_command()
-        .args(compile_cmdline(name, &exe, INPUT, OUTPUT, Vec::new()))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
+    compiler.compile(tempdir, INPUT, OUTPUT).assert().success();
     assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
     trace!("request stats");
     get_stats(|info| {
@@ -251,12 +235,7 @@ fn test_basic_compile(compiler: Compiler, tempdir: &Path) {
     });
     trace!("compile");
     fs::remove_file(&out_file).unwrap();
-    sccache_command()
-        .args(compile_cmdline(name, &exe, INPUT, OUTPUT, Vec::new()))
-        .current_dir(tempdir)
-        .envs(env_vars)
-        .assert()
-        .success();
+    compiler.compile(tempdir, INPUT, OUTPUT).assert().success();
     assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
     trace!("request stats");
     get_stats(|info| {
@@ -273,21 +252,14 @@ fn test_basic_compile(compiler: Compiler, tempdir: &Path) {
 }
 
 fn test_basic_compile_into_null(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
-    println!("test_basic_compile_into_dev_null: {}", name);
+    println!("test_basic_compile_into_dev_null: {}", compiler.name);
     zero_stats();
     // Compile a source file.
     copy_to_tempdir(&[INPUT, INPUT_ERR], tempdir);
 
     trace!("compile");
-    sccache_command()
-        .args(compile_cmdline(name, &exe, INPUT, NULL_PATH, Vec::new()))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
+    compiler
+        .compile(tempdir, INPUT, NULL_PATH)
         .assert()
         .success();
     trace!("request stats");
@@ -301,10 +273,8 @@ fn test_basic_compile_into_null(compiler: Compiler, tempdir: &Path) {
         assert!(info.stats.cache_misses.get_adv(&adv_key).is_none());
     });
     trace!("compile");
-    sccache_command()
-        .args(compile_cmdline(name, &exe, INPUT, NULL_PATH, Vec::new()))
-        .current_dir(tempdir)
-        .envs(env_vars)
+    compiler
+        .compile(tempdir, INPUT, NULL_PATH)
         .assert()
         .success();
     trace!("request stats");
@@ -323,21 +293,14 @@ fn test_basic_compile_into_null(compiler: Compiler, tempdir: &Path) {
 
 #[cfg(unix)]
 fn test_basic_compile_into_dev_stdout(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
-    println!("test_basic_compile_into_dev_stdout: {}", name);
+    println!("test_basic_compile_into_dev_stdout: {}", compiler.name);
     zero_stats();
     // Compile a source file.
     copy_to_tempdir(&[INPUT, INPUT_ERR], tempdir);
 
     trace!("compile");
-    sccache_command()
-        .args(compile_cmdline(name, &exe, INPUT, DEV_STDOUT, Vec::new()))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
+    compiler
+        .compile(tempdir, INPUT, DEV_STDOUT)
         .assert()
         .success();
     trace!("request stats");
@@ -351,10 +314,8 @@ fn test_basic_compile_into_dev_stdout(compiler: Compiler, tempdir: &Path) {
         assert!(info.stats.cache_misses.get_adv(&adv_key).is_none());
     });
     trace!("compile");
-    sccache_command()
-        .args(compile_cmdline(name, &exe, INPUT, DEV_STDOUT, Vec::new()))
-        .current_dir(tempdir)
-        .envs(env_vars)
+    compiler
+        .compile(tempdir, INPUT, DEV_STDOUT)
         .assert()
         .success();
     trace!("request stats");
@@ -377,21 +338,13 @@ fn test_basic_compile_into_dev_stdout(_: Compiler, _: &Path) {
 }
 
 fn test_noncacheable_stats(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
-    println!("test_noncacheable_stats: {}", name);
+    println!("test_noncacheable_stats: {}", compiler.name);
     copy_to_tempdir(&[INPUT], tempdir);
 
     trace!("compile");
-    sccache_command()
-        .arg(&exe)
-        .arg("-E")
-        .arg(INPUT)
-        .current_dir(tempdir)
-        .envs(env_vars)
+    compiler
+        .sccache(tempdir)
+        .args(["-E", INPUT])
         .assert()
         .success();
     trace!("request stats");
@@ -404,19 +357,11 @@ fn test_noncacheable_stats(compiler: Compiler, tempdir: &Path) {
 }
 
 fn test_msvc_deps(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
     // Check that -deps works.
     trace!("compile with /sourceDependencies");
-    let mut args = compile_cmdline(name, exe, INPUT, OUTPUT, Vec::new());
-    args.push("/sourceDependenciestest.o.json".into());
-    sccache_command()
-        .args(&args)
-        .current_dir(tempdir)
-        .envs(env_vars)
+    compiler
+        .compile(tempdir, INPUT, OUTPUT)
+        .arg("/sourceDependenciestest.o.json")
         .assert()
         .success();
     // Check the contents
@@ -435,12 +380,6 @@ fn test_msvc_deps(compiler: Compiler, tempdir: &Path) {
 }
 
 fn test_msvc_responsefile(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name: _,
-        exe,
-        env_vars,
-    } = compiler;
-
     let out_file = tempdir.join(OUTPUT);
     let cmd_file_name = "test_msvc.rsp";
     {
@@ -449,11 +388,9 @@ fn test_msvc_responsefile(compiler: Compiler, tempdir: &Path) {
         file.write_all(content.as_bytes()).unwrap();
     }
 
-    let args = vec_from!(OsString, exe, &format!("@{cmd_file_name}"));
-    sccache_command()
-        .args(&args)
-        .current_dir(tempdir)
-        .envs(env_vars)
+    compiler
+        .sccache(tempdir)
+        .arg(format!("@{cmd_file_name}"))
         .assert()
         .success();
 
@@ -466,11 +403,6 @@ fn test_msvc_show_includes_cache_hit(
     tempdir: &Path,
     preprocessor_cache_mode: bool,
 ) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
     zero_stats();
 
     let dirs = [
@@ -496,22 +428,10 @@ fn test_msvc_show_includes_cache_hit(
     };
 
     for (i, dir) in dirs.iter().enumerate() {
-        let inc_dir = dir.join("inc");
-        let args = compile_cmdline(
-            name,
-            &exe,
-            "src.c",
-            "src.obj",
-            vec_from!(
-                OsString,
-                "/showIncludes",
-                format!("/I{}", inc_dir.display())
-            ),
-        );
-        let output = sccache_command()
-            .args(&args)
-            .current_dir(dir)
-            .envs(env_vars.clone())
+        let output = compiler
+            .compile(dir, "src.c", "src.obj")
+            .arg("/showIncludes")
+            .arg(format!("/I{}", dir.join("inc").display()))
             .output()
             .unwrap();
         assert!(output.status.success());
@@ -532,21 +452,11 @@ fn test_msvc_show_includes_cache_hit(
 }
 
 fn test_gcc_mp_werror(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
     trace!("test -MP with -Werror");
-    let mut args = compile_cmdline(name, exe, INPUT_ERR, OUTPUT, Vec::new());
-    args.extend(vec_from!(
-        OsString, "-MD", "-MP", "-MF", "foo.pp", "-Werror"
-    ));
     // This should fail, but the error should be from the #error!
-    sccache_command()
-        .args(&args)
-        .current_dir(tempdir)
-        .envs(env_vars)
+    compiler
+        .compile(tempdir, INPUT_ERR, OUTPUT)
+        .args(["-MD", "-MP", "-MF", "foo.pp", "-Werror"])
         .assert()
         .failure()
         .stderr(
@@ -557,11 +467,6 @@ fn test_gcc_mp_werror(compiler: Compiler, tempdir: &Path) {
 }
 
 fn test_gcc_fprofile_generate_source_changes(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
     trace!("test -fprofile-generate with different source inputs");
     zero_stats();
     const SRC: &str = "source.c";
@@ -578,15 +483,15 @@ int main(int argc, char** argv) {
 }
 ",
     );
-    let mut args = compile_cmdline(name, exe, SRC, OUTPUT, Vec::new());
-    args.extend(vec_from!(OsString, "-fprofile-generate"));
+    let compile = || {
+        compiler
+            .compile(tempdir, SRC, OUTPUT)
+            .arg("-fprofile-generate")
+            .assert()
+            .success();
+    };
     trace!("compile source.c (1)");
-    sccache_command()
-        .args(&args)
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
+    compile();
     get_stats(|info| {
         assert_eq!(0, info.stats.cache_hits.all());
         assert_eq!(1, info.stats.cache_misses.all());
@@ -594,12 +499,7 @@ int main(int argc, char** argv) {
     });
     // Compile the same source again to ensure we can get a cache hit.
     trace!("compile source.c (2)");
-    sccache_command()
-        .args(&args)
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
+    compile();
     get_stats(|info| {
         assert_eq!(1, info.stats.cache_hits.all());
         assert_eq!(1, info.stats.cache_misses.all());
@@ -624,12 +524,7 @@ int main(int argc, char** argv) {
 ",
     );
     trace!("compile source.c (3)");
-    sccache_command()
-        .args(&args)
-        .current_dir(tempdir)
-        .envs(env_vars)
-        .assert()
-        .success();
+    compile();
     get_stats(|info| {
         assert_eq!(1, info.stats.cache_hits.all());
         assert_eq!(2, info.stats.cache_misses.all());
@@ -647,25 +542,19 @@ int main(int argc, char** argv) {
     strings test2.o |grep test2.dwo
 */
 fn test_split_dwarf_object_generate_output_dir_changes(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
     trace!("test -g -gsplit-dwarf with different output");
     zero_stats();
     const SRC: &str = "source.c";
     write_source(tempdir, SRC, "int test(){}");
-    let mut args = compile_cmdline(name, exe.clone(), SRC, "test1.o", Vec::new());
-    args.extend(vec_from!(OsString, "-g"));
-    args.extend(vec_from!(OsString, "-gsplit-dwarf"));
+    let compile = |output: &str| {
+        compiler
+            .compile(tempdir, SRC, output)
+            .args(["-g", "-gsplit-dwarf"])
+            .assert()
+            .success();
+    };
     trace!("compile source.c (1)");
-    sccache_command()
-        .args(&args)
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
+    compile("test1.o");
     get_stats(|info| {
         assert_eq!(0, info.stats.cache_hits.all());
         assert_eq!(1, info.stats.cache_misses.all());
@@ -673,12 +562,7 @@ fn test_split_dwarf_object_generate_output_dir_changes(compiler: Compiler, tempd
     });
     // Compile the same source again to ensure we can get a cache hit.
     trace!("compile source.c (2)");
-    sccache_command()
-        .args(&args)
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
+    compile("test1.o");
     get_stats(|info| {
         assert_eq!(1, info.stats.cache_hits.all());
         assert_eq!(1, info.stats.cache_misses.all());
@@ -687,16 +571,8 @@ fn test_split_dwarf_object_generate_output_dir_changes(compiler: Compiler, tempd
     });
     // Compile the same source again with different output
     // to ensure we can force generate new object file.
-    let mut args2 = compile_cmdline(name, exe, SRC, "test2.o", Vec::new());
-    args2.extend(vec_from!(OsString, "-g"));
-    args2.extend(vec_from!(OsString, "-gsplit-dwarf"));
-    trace!("compile source.c (2)");
-    sccache_command()
-        .args(&args2)
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
+    trace!("compile source.c (3)");
+    compile("test2.o");
     get_stats(|info| {
         assert_eq!(1, info.stats.cache_hits.all());
         assert_eq!(2, info.stats.cache_misses.all());
@@ -706,104 +582,54 @@ fn test_split_dwarf_object_generate_output_dir_changes(compiler: Compiler, tempd
 }
 
 fn test_gcc_clang_no_warnings_from_macro_expansion(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
-    println!("test_gcc_clang_no_warnings_from_macro_expansion: {}", name);
+    println!(
+        "test_gcc_clang_no_warnings_from_macro_expansion: {}",
+        compiler.name
+    );
     // Compile a source file.
     copy_to_tempdir(&[INPUT_MACRO_EXPANSION], tempdir);
 
     trace!("compile");
-    sccache_command()
-        .args(
-            [
-                &compile_cmdline(name, exe, INPUT_MACRO_EXPANSION, OUTPUT, Vec::new())[..],
-                &vec_from!(OsString, "-Wunreachable-code")[..],
-            ]
-            .concat(),
-        )
-        .current_dir(tempdir)
-        .envs(env_vars)
+    compiler
+        .compile(tempdir, INPUT_MACRO_EXPANSION, OUTPUT)
+        .arg("-Wunreachable-code")
         .assert()
         .success()
         .stderr(predicates::str::contains("warning:").from_utf8().not());
 }
 
 fn test_compile_with_define(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
-    println!("test_compile_with_define: {}", name);
+    println!("test_compile_with_define: {}", compiler.name);
     // Compile a source file.
     copy_to_tempdir(&[INPUT_WITH_DEFINE], tempdir);
 
     trace!("compile");
-    sccache_command()
-        .args(
-            [
-                &compile_cmdline(name, exe, INPUT_WITH_DEFINE, OUTPUT, Vec::new())[..],
-                &vec_from!(OsString, "-DSCCACHE_TEST_DEFINE")[..],
-            ]
-            .concat(),
-        )
-        .current_dir(tempdir)
-        .envs(env_vars)
+    compiler
+        .compile(tempdir, INPUT_WITH_DEFINE, OUTPUT)
+        .arg("-DSCCACHE_TEST_DEFINE")
         .assert()
         .success()
         .stderr(predicates::str::contains("warning:").from_utf8().not());
 }
 
 fn test_gcc_clang_depfile(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
-    println!("test_gcc_clang_depfile: {}", name);
+    println!("test_gcc_clang_depfile: {}", compiler.name);
     copy_to_tempdir(&[INPUT], tempdir);
     fs::copy(tempdir.join(INPUT), tempdir.join("same-content.c")).unwrap();
 
     trace!("compile");
-    sccache_command()
-        .args(compile_cmdline(
-            name,
-            exe.clone(),
-            INPUT,
-            OUTPUT,
-            Vec::new(),
-        ))
-        .args(vec_from!(OsString, "-MD", "-MF", "first.d"))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
+    compiler
+        .compile(tempdir, INPUT, OUTPUT)
+        .args(["-MD", "-MF", "first.d"])
         .assert()
         .success();
-    sccache_command()
-        .args(compile_cmdline(
-            name,
-            exe,
-            "same-content.c",
-            "same-content.o",
-            Vec::new(),
-        ))
-        .args(vec_from!(OsString, "-MD", "-MF", "second.d"))
-        .current_dir(tempdir)
-        .envs(env_vars)
+    compiler
+        .compile(tempdir, "same-content.c", "same-content.o")
+        .args(["-MD", "-MF", "second.d"])
         .assert()
         .success();
-    let mut first = String::new();
-    let mut second = String::new();
-    File::open(tempdir.join("first.d"))
-        .unwrap()
-        .read_to_string(&mut first)
-        .unwrap();
-    File::open(tempdir.join("second.d"))
-        .unwrap()
-        .read_to_string(&mut second)
-        .unwrap();
+    let first = fs::read_to_string(tempdir.join("first.d")).unwrap();
+    let second = fs::read_to_string(tempdir.join("second.d")).unwrap();
     assert_ne!(first, second);
 }
 
@@ -884,30 +710,21 @@ fn run_sccache_command_tests(compiler: Compiler, tempdir: &Path, preprocessor_ca
 }
 
 fn test_nvcc_cuda_compiles(compiler: &Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
-    println!("test_nvcc_cuda_compiles: {}", name);
+    println!("test_nvcc_cuda_compiles: {}", compiler.name);
     // Compile multiple source files.
     copy_to_tempdir(&[INPUT_FOR_CUDA_A, INPUT_FOR_CUDA_B], tempdir);
 
     let out_file = tempdir.join(OUTPUT);
     trace!("compile A");
-    sccache_command()
-        .args(compile_cuda_cmdline(
-            name,
-            exe,
+    compiler
+        .compile_cuda(
+            tempdir,
             "-c",
             // relative path for input
             INPUT_FOR_CUDA_A,
             // relative path for output
             out_file.file_name().unwrap().to_string_lossy().as_ref(),
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
+        )
         .assert()
         .success();
     assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
@@ -940,19 +757,15 @@ fn test_nvcc_cuda_compiles(compiler: &Compiler, tempdir: &Path) {
     });
 
     trace!("compile A");
-    sccache_command()
-        .args(compile_cuda_cmdline(
-            name,
-            exe,
+    compiler
+        .compile_cuda(
+            tempdir,
             "-c",
             // relative path for input
             INPUT_FOR_CUDA_A,
             // absolute path for output
             out_file.to_string_lossy().as_ref(),
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
+        )
         .assert()
         .success();
     assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
@@ -995,19 +808,15 @@ fn test_nvcc_cuda_compiles(compiler: &Compiler, tempdir: &Path) {
     // By compiling another input source we verify that the pre-processor
     // phase is correctly running and outputting text
     trace!("compile B");
-    sccache_command()
-        .args(compile_cuda_cmdline(
-            name,
-            exe,
+    compiler
+        .compile_cuda(
+            tempdir,
             "-c",
             // absolute path for input
             &tempdir.join(INPUT_FOR_CUDA_B).to_string_lossy(),
             // absolute path for output
             out_file.to_string_lossy().as_ref(),
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
+        )
         .assert()
         .success();
     assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
@@ -1049,18 +858,14 @@ fn test_nvcc_cuda_compiles(compiler: &Compiler, tempdir: &Path) {
 
     trace!("compile ptx");
     let out_file = tempdir.join("test.ptx");
-    sccache_command()
-        .args(compile_cuda_cmdline(
-            name,
-            exe,
+    compiler
+        .compile_cuda(
+            tempdir,
             "-ptx",
             INPUT_FOR_CUDA_A,
             // relative path for output
             out_file.file_name().unwrap().to_string_lossy().as_ref(),
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
+        )
         .assert()
         .success();
     assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
@@ -1102,18 +907,14 @@ fn test_nvcc_cuda_compiles(compiler: &Compiler, tempdir: &Path) {
 
     trace!("compile cubin");
     let out_file = tempdir.join("test.cubin");
-    sccache_command()
-        .args(compile_cuda_cmdline(
-            name,
-            exe,
+    compiler
+        .compile_cuda(
+            tempdir,
             "-cubin",
             INPUT_FOR_CUDA_A,
             // absolute path for output
             out_file.to_string_lossy().as_ref(),
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
+        )
         .assert()
         .success();
     assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
@@ -1175,10 +976,9 @@ int main(int argc, char** argv) {
 ";
     write_source(tempdir, test_2299_src_name, test_2299_cu_src_1);
     trace!("compile test_2299.cu (1)");
-    sccache_command()
-        .args(compile_cuda_cmdline(
-            name,
-            exe,
+    compiler
+        .compile_cuda(
+            tempdir,
             "-c",
             // relative path for input
             test_2299_src_name,
@@ -1188,10 +988,7 @@ int main(int argc, char** argv) {
                 .unwrap()
                 .to_string_lossy()
                 .as_ref(),
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
+        )
         .assert()
         .success();
     assert!(
@@ -1237,10 +1034,9 @@ int main(int argc, char** argv) {
 
     write_source(tempdir, test_2299_src_name, test_2299_cu_src_2);
     trace!("compile test_2299.cu (2)");
-    sccache_command()
-        .args(compile_cuda_cmdline(
-            name,
-            exe,
+    compiler
+        .compile_cuda(
+            tempdir,
             "-c",
             // relative path for input
             test_2299_src_name,
@@ -1250,10 +1046,7 @@ int main(int argc, char** argv) {
                 .unwrap()
                 .to_string_lossy()
                 .as_ref(),
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
+        )
         .assert()
         .success();
     assert!(
@@ -1300,10 +1093,9 @@ int main(int argc, char** argv) {
     // Recompile the original version again to ensure only cache hits
     write_source(tempdir, test_2299_src_name, test_2299_cu_src_1);
     trace!("compile test_2299.cu (3)");
-    sccache_command()
-        .args(compile_cuda_cmdline(
-            name,
-            exe,
+    compiler
+        .compile_cuda(
+            tempdir,
             "-c",
             // relative path for input
             test_2299_src_name,
@@ -1313,10 +1105,7 @@ int main(int argc, char** argv) {
                 .unwrap()
                 .to_string_lossy()
                 .as_ref(),
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
+        )
         .assert()
         .success();
     assert!(
@@ -1362,62 +1151,26 @@ int main(int argc, char** argv) {
 }
 
 fn test_nvcc_proper_lang_stat_tracking(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
     zero_stats();
 
-    println!("test_nvcc_proper_lang_stat_tracking: {}", name);
+    println!("test_nvcc_proper_lang_stat_tracking: {}", compiler.name);
     // Compile multiple source files.
     copy_to_tempdir(&[INPUT_FOR_CUDA_C, INPUT], tempdir);
 
     let out_file = tempdir.join(OUTPUT);
-    trace!("compile CUDA A");
-    sccache_command()
-        .args(compile_cmdline(
-            name,
-            &exe,
-            INPUT_FOR_CUDA_C,
-            OUTPUT,
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
-    fs::remove_file(&out_file).unwrap();
-    trace!("compile CUDA A");
-    sccache_command()
-        .args(compile_cmdline(
-            name,
-            &exe,
-            INPUT_FOR_CUDA_C,
-            OUTPUT,
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
-    fs::remove_file(&out_file).unwrap();
-    trace!("compile C++ A");
-    sccache_command()
-        .args(compile_cmdline(name, &exe, INPUT, OUTPUT, Vec::new()))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
-    fs::remove_file(&out_file).unwrap();
-    trace!("compile C++ A");
-    sccache_command()
-        .args(compile_cmdline(name, &exe, INPUT, OUTPUT, Vec::new()))
-        .current_dir(tempdir)
-        .envs(env_vars)
-        .assert()
-        .success();
-    fs::remove_file(&out_file).unwrap();
+    for _ in 0..2 {
+        trace!("compile CUDA A");
+        compiler
+            .compile(tempdir, INPUT_FOR_CUDA_C, OUTPUT)
+            .assert()
+            .success();
+        fs::remove_file(&out_file).unwrap();
+    }
+    for _ in 0..2 {
+        trace!("compile C++ A");
+        compiler.compile(tempdir, INPUT, OUTPUT).assert().success();
+        fs::remove_file(&out_file).unwrap();
+    }
 
     trace!("request stats");
     get_stats(|info| {
@@ -1445,28 +1198,14 @@ fn run_sccache_nvcc_cuda_command_tests(compiler: Compiler, tempdir: &Path) {
 }
 
 fn test_clang_cuda_compiles(compiler: &Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
-    println!("test_clang_cuda_compiles: {}", name);
+    println!("test_clang_cuda_compiles: {}", compiler.name);
     // Compile multiple source files.
     copy_to_tempdir(&[INPUT_FOR_CUDA_A, INPUT_FOR_CUDA_B], tempdir);
 
     let out_file = tempdir.join(OUTPUT);
     trace!("compile A");
-    sccache_command()
-        .args(compile_cuda_cmdline(
-            name,
-            exe,
-            "-c",
-            INPUT_FOR_CUDA_A,
-            OUTPUT,
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
+    compiler
+        .compile_cuda(tempdir, "-c", INPUT_FOR_CUDA_A, OUTPUT)
         .assert()
         .success();
     assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
@@ -1482,17 +1221,8 @@ fn test_clang_cuda_compiles(compiler: &Compiler, tempdir: &Path) {
     });
     trace!("compile A");
     fs::remove_file(&out_file).unwrap();
-    sccache_command()
-        .args(compile_cuda_cmdline(
-            name,
-            exe,
-            "-c",
-            INPUT_FOR_CUDA_A,
-            OUTPUT,
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
+    compiler
+        .compile_cuda(tempdir, "-c", INPUT_FOR_CUDA_A, OUTPUT)
         .assert()
         .success();
     assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
@@ -1511,17 +1241,8 @@ fn test_clang_cuda_compiles(compiler: &Compiler, tempdir: &Path) {
     // By compiling another input source we verify that the pre-processor
     // phase is correctly running and outputting text
     trace!("compile B");
-    sccache_command()
-        .args(compile_cuda_cmdline(
-            name,
-            exe,
-            "-c",
-            INPUT_FOR_CUDA_B,
-            OUTPUT,
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
+    compiler
+        .compile_cuda(tempdir, "-c", INPUT_FOR_CUDA_B, OUTPUT)
         .assert()
         .success();
     assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
@@ -1540,64 +1261,26 @@ fn test_clang_cuda_compiles(compiler: &Compiler, tempdir: &Path) {
 }
 
 fn test_clang_proper_lang_stat_tracking(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
     zero_stats();
 
-    println!("test_clang_proper_lang_stat_tracking: {}", name);
+    println!("test_clang_proper_lang_stat_tracking: {}", compiler.name);
     // Compile multiple source files.
     copy_to_tempdir(&[INPUT_FOR_CUDA_C, INPUT], tempdir);
 
     let out_file = tempdir.join(OUTPUT);
-    trace!("compile CUDA A");
-    sccache_command()
-        .args(compile_cuda_cmdline(
-            name,
-            &exe,
-            "-c",
-            INPUT_FOR_CUDA_C,
-            OUTPUT,
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
-    fs::remove_file(&out_file).unwrap();
-    trace!("compile CUDA A");
-    sccache_command()
-        .args(compile_cuda_cmdline(
-            name,
-            &exe,
-            "-c",
-            INPUT_FOR_CUDA_C,
-            OUTPUT,
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
-    fs::remove_file(&out_file).unwrap();
-    trace!("compile C++ A");
-    sccache_command()
-        .args(compile_cmdline(name, &exe, INPUT, OUTPUT, Vec::new()))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
-    fs::remove_file(&out_file).unwrap();
-    trace!("compile C++ A");
-    sccache_command()
-        .args(compile_cmdline(name, &exe, INPUT, OUTPUT, Vec::new()))
-        .current_dir(tempdir)
-        .envs(env_vars)
-        .assert()
-        .success();
-    fs::remove_file(&out_file).unwrap();
+    for _ in 0..2 {
+        trace!("compile CUDA A");
+        compiler
+            .compile_cuda(tempdir, "-c", INPUT_FOR_CUDA_C, OUTPUT)
+            .assert()
+            .success();
+        fs::remove_file(&out_file).unwrap();
+    }
+    for _ in 0..2 {
+        trace!("compile C++ A");
+        compiler.compile(tempdir, INPUT, OUTPUT).assert().success();
+        fs::remove_file(&out_file).unwrap();
+    }
 
     trace!("request stats");
     get_stats(|info| {
@@ -1618,30 +1301,16 @@ fn run_sccache_clang_cuda_command_tests(compiler: Compiler, tempdir: &Path) {
 }
 
 fn test_hip_compiles(compiler: &Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
-    println!("test_hip_compiles: {}", name);
+    println!("test_hip_compiles: {}", compiler.name);
     // Compile multiple source files.
     copy_to_tempdir(&[INPUT_FOR_HIP_A, INPUT_FOR_HIP_B], tempdir);
 
-    let target_arch = vec!["gfx900".to_string()];
+    let target_arch = ["gfx900"];
 
     let out_file = tempdir.join(OUTPUT);
     trace!("compile A");
-    sccache_command()
-        .args(compile_hip_cmdline(
-            name,
-            exe,
-            INPUT_FOR_HIP_A,
-            OUTPUT,
-            &target_arch,
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
+    compiler
+        .compile_hip(tempdir, INPUT_FOR_HIP_A, OUTPUT, &target_arch)
         .assert()
         .success();
     assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
@@ -1657,17 +1326,8 @@ fn test_hip_compiles(compiler: &Compiler, tempdir: &Path) {
     });
     trace!("compile A");
     fs::remove_file(&out_file).unwrap();
-    sccache_command()
-        .args(compile_hip_cmdline(
-            name,
-            exe,
-            INPUT_FOR_HIP_A,
-            OUTPUT,
-            &target_arch,
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
+    compiler
+        .compile_hip(tempdir, INPUT_FOR_HIP_A, OUTPUT, &target_arch)
         .assert()
         .success();
     assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
@@ -1686,17 +1346,8 @@ fn test_hip_compiles(compiler: &Compiler, tempdir: &Path) {
     // By compiling another input source we verify that the pre-processor
     // phase is correctly running and outputting text
     trace!("compile B");
-    sccache_command()
-        .args(compile_hip_cmdline(
-            name,
-            exe,
-            INPUT_FOR_HIP_B,
-            OUTPUT,
-            &target_arch,
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
+    compiler
+        .compile_hip(tempdir, INPUT_FOR_HIP_B, OUTPUT, &target_arch)
         .assert()
         .success();
     assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
@@ -1715,30 +1366,16 @@ fn test_hip_compiles(compiler: &Compiler, tempdir: &Path) {
 }
 
 fn test_hip_compiles_multi_targets(compiler: &Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
-    println!("test_hip_compiles_multi_targets: {}", name);
+    println!("test_hip_compiles_multi_targets: {}", compiler.name);
     // Compile multiple source files.
     copy_to_tempdir(&[INPUT_FOR_HIP_A, INPUT_FOR_HIP_B], tempdir);
 
-    let target_arches: Vec<String> = vec!["gfx900".to_string(), "gfx1030".to_string()];
+    let target_arches = ["gfx900", "gfx1030"];
 
     let out_file = tempdir.join(OUTPUT);
     trace!("compile A with gfx900 and gfx1030");
-    sccache_command()
-        .args(compile_hip_cmdline(
-            name,
-            exe,
-            INPUT_FOR_HIP_A,
-            OUTPUT,
-            &target_arches,
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
+    compiler
+        .compile_hip(tempdir, INPUT_FOR_HIP_A, OUTPUT, &target_arches)
         .assert()
         .success();
     assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
@@ -1755,17 +1392,8 @@ fn test_hip_compiles_multi_targets(compiler: &Compiler, tempdir: &Path) {
 
     trace!("compile A with with gfx900 and gfx1030 again");
     fs::remove_file(&out_file).unwrap();
-    sccache_command()
-        .args(compile_hip_cmdline(
-            name,
-            exe,
-            INPUT_FOR_HIP_A,
-            OUTPUT,
-            &target_arches,
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
+    compiler
+        .compile_hip(tempdir, INPUT_FOR_HIP_A, OUTPUT, &target_arches)
         .assert()
         .success();
     assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
@@ -1785,17 +1413,8 @@ fn test_hip_compiles_multi_targets(compiler: &Compiler, tempdir: &Path) {
     // By compiling another input source we verify that the pre-processor
     // phase is correctly running and outputting text
     trace!("compile B with gfx900 and gfx1030");
-    sccache_command()
-        .args(compile_hip_cmdline(
-            name,
-            exe,
-            INPUT_FOR_HIP_B,
-            OUTPUT,
-            &target_arches,
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
+    compiler
+        .compile_hip(tempdir, INPUT_FOR_HIP_B, OUTPUT, &target_arches)
         .assert()
         .success();
     assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
@@ -1822,44 +1441,26 @@ fn run_sccache_hip_command_tests(compiler: Compiler, tempdir: &Path) {
 }
 
 fn test_clang_multicall(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
-    println!("test_clang_multicall: {}", name);
+    println!("test_clang_multicall: {}", compiler.name);
     // Compile a source file.
     copy_to_tempdir(&[INPUT_CLANG_MULTICALL], tempdir);
 
     println!("compile clang_multicall");
-    sccache_command()
-        .args(compile_cmdline(
-            name,
-            exe,
-            INPUT_CLANG_MULTICALL,
-            OUTPUT,
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars)
+    compiler
+        .compile(tempdir, INPUT_CLANG_MULTICALL, OUTPUT)
         .assert()
         .success();
 }
 
 fn test_clang_config_dir_not_cached(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
-    println!("test_clang_config_dir_not_cached: {}", name);
+    println!("test_clang_config_dir_not_cached: {}", compiler.name);
     copy_to_tempdir(&[INPUT], tempdir);
     let cfg_dir = tempdir.join("clang-cfg");
     fs::create_dir_all(&cfg_dir).unwrap();
     // clang loads `<driver>.cfg` from the directory; sccache can't see its
     // contents, so the compile must not be cached.
     fs::write(
-        cfg_dir.join(format!("{name}.cfg")),
+        cfg_dir.join(format!("{}.cfg", compiler.name)),
         "-fno-asynchronous-unwind-tables\n",
     )
     .unwrap();
@@ -1867,10 +1468,9 @@ fn test_clang_config_dir_not_cached(compiler: Compiler, tempdir: &Path) {
     user_dir.push(&cfg_dir);
 
     zero_stats();
-    sccache_command()
-        .args(compile_cmdline(name, &exe, INPUT, OUTPUT, vec![user_dir]))
-        .current_dir(tempdir)
-        .envs(env_vars)
+    compiler
+        .compile(tempdir, INPUT, OUTPUT)
+        .arg(user_dir)
         .assert()
         .success();
     get_stats(|info| {
@@ -1887,30 +1487,23 @@ fn test_clang_cache_whitespace_normalization(
     hit: bool,
     preprocessor_cache_mode: bool,
 ) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
-    println!("test_clang_cache_whitespace_normalization: {}", name);
+    println!(
+        "test_clang_cache_whitespace_normalization: {}",
+        compiler.name
+    );
     debug!("expecting hit: {}", hit);
     // Compile a source file.
     copy_to_tempdir(&[INPUT_WITH_WHITESPACE, INPUT_WITH_WHITESPACE_ALT], tempdir);
     zero_stats();
 
+    let compile = || {
+        compiler
+            .compile(tempdir, INPUT_WITH_WHITESPACE, OUTPUT)
+            .assert()
+            .success();
+    };
     debug!("compile whitespace");
-    sccache_command()
-        .args(compile_cmdline(
-            name,
-            &exe,
-            INPUT_WITH_WHITESPACE,
-            OUTPUT,
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
+    compile();
     debug!("request stats");
     get_stats(|info| {
         assert_eq!(1, info.stats.compile_requests);
@@ -1926,18 +1519,7 @@ fn test_clang_cache_whitespace_normalization(
         tempdir.join(INPUT_WITH_WHITESPACE),
     )
     .unwrap();
-    sccache_command()
-        .args(compile_cmdline(
-            name,
-            &exe,
-            INPUT_WITH_WHITESPACE,
-            OUTPUT,
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars)
-        .assert()
-        .success();
+    compile();
     debug!("request stats (expecting cache hit)");
     if hit {
         get_stats(move |info| {
@@ -2214,15 +1796,8 @@ fn test_assembler_affects_cache(preprocessor_cache_mode: bool) {
         start_local_daemon(&tempdir.path().join("sccache-cfg.json"), &cached_cfg);
         zero_stats();
         fs::remove_file(tempdir.path().join(OUTPUT)).ok();
-        sccache_command()
-            .args(compile_cmdline(
-                compiler.name,
-                &compiler.exe,
-                INPUT,
-                OUTPUT,
-                Vec::new(),
-            ))
-            .current_dir(tempdir.path())
+        compiler
+            .compile(tempdir.path(), INPUT, OUTPUT)
             .env("PATH", path)
             .assert()
             .success();
@@ -2298,45 +1873,36 @@ fn test_clang_assembler_probed_on_demand(preprocessor_cache_mode: bool) {
     let cached_cfg = tempdir.path().join("sccache-cached-cfg");
 
     // Clang looks next to itself before PATH, but COMPILER_PATH comes first.
-    let compile = |wrapped: bool, extra_args: Vec<OsString>, expected_hits: u64| {
+    let compile = |wrapped: bool, extra_args: &[&str], expected_hits: u64| {
         zero_stats();
         fs::remove_file(tempdir.path().join(OUTPUT)).ok();
-        let mut cmd = sccache_command();
+        let mut cmd = compiler.compile(tempdir.path(), INPUT, OUTPUT);
         if wrapped {
             cmd.env("COMPILER_PATH", &bindir);
         }
-        cmd.args(compile_cmdline(
-            compiler.name,
-            &compiler.exe,
-            INPUT,
-            OUTPUT,
-            extra_args,
-        ))
-        .current_dir(tempdir.path())
-        .assert()
-        .success();
+        cmd.args(extra_args).assert().success();
         get_stats(move |info| {
             assert_eq!(expected_hits, info.stats.cache_hits.all());
             assert_eq!(1 - expected_hits, info.stats.cache_misses.all());
         });
     };
-    let external = || vec![OsString::from("-fno-integrated-as")];
+    let external = &["-fno-integrated-as"];
 
     stop_local_daemon();
     start_local_daemon(&tempdir.path().join("sccache-cfg.json"), &cached_cfg);
     // The integrated assembler is the default, and it needs no probing.
-    compile(true, Vec::new(), 0);
+    compile(true, &[], 0);
     assert_eq!(0, probe_count());
-    compile(true, external(), 0);
+    compile(true, external, 0);
     assert_eq!(1, probe_count());
     // The server keeps what it found for the next compilations.
-    compile(true, external(), 1);
+    compile(true, external, 1);
     assert_eq!(1, probe_count());
 
     // A different assembler still makes a different key.
     stop_local_daemon();
     start_local_daemon(&tempdir.path().join("sccache-cfg.json"), &cached_cfg);
-    compile(false, external(), 0);
+    compile(false, external, 0);
     stop_local_daemon();
 }
 
@@ -2502,15 +2068,15 @@ fn write_past_source(tempdir: &Path, filename: &str, contents: &str) {
 fn compile_multiarch(
     tempdir: &Path,
     compiler: &Compiler,
-    args: &[OsString],
+    src: &str,
+    extra_args: &[&str],
     expected_hits: u64,
     expected_misses: u64,
 ) {
     fs::remove_file(tempdir.join(OUTPUT)).ok();
-    sccache_command()
-        .args(args)
-        .current_dir(tempdir)
-        .envs(compiler.env_vars.clone())
+    compiler
+        .compile(tempdir, src, OUTPUT)
+        .args(extra_args)
         .assert()
         .success();
     get_stats(move |info| {
@@ -2572,19 +2138,13 @@ fn test_multiarch_slice_specific_code_affects_cache(
             write_past_source(tempdir.path(), SRC, &source);
         }
     };
-    let args = compile_cmdline(
-        compiler.name,
-        &compiler.exe,
-        SRC,
-        OUTPUT,
-        vec_from!(OsString, "-arch", "x86_64", "-arch", "arm64"),
-    );
     let compile = |sse2_symbol: &str, neon_symbol: &str, expected_hits, expected_misses| {
         write_slices(sse2_symbol, neon_symbol);
         compile_multiarch(
             tempdir.path(),
             &compiler,
-            &args,
+            SRC,
+            &["-arch", "x86_64", "-arch", "arm64"],
             expected_hits,
             expected_misses,
         );
@@ -2628,17 +2188,10 @@ fn test_multiarch_depfile_matches_compiler(preprocessor_cache_mode: bool) {
     zero_stats();
     let mut expected_misses = 0;
     for archs in [["x86_64", "arm64"], ["arm64", "x86_64"]] {
-        let args = compile_cmdline(
-            compiler.name,
-            &compiler.exe,
-            SRC,
-            OUTPUT,
-            vec_from!(
-                OsString, "-arch", archs[0], "-arch", archs[1], "-MD", "-MF", DEPFILE
-            ),
-        );
-        let status = Command::new(&args[0])
-            .args(&args[1..])
+        let args = ["-arch", archs[0], "-arch", archs[1], "-MD", "-MF", DEPFILE];
+        let status = Command::new(&compiler.exe)
+            .args(compile_args(compiler.name, SRC, OUTPUT))
+            .args(args)
             .current_dir(tempdir.path())
             .envs(compiler.env_vars.clone())
             .status()
@@ -2657,6 +2210,7 @@ fn test_multiarch_depfile_matches_compiler(preprocessor_cache_mode: bool) {
             compile_multiarch(
                 tempdir.path(),
                 &compiler,
+                SRC,
                 &args,
                 expected_hits,
                 expected_misses,
@@ -2716,16 +2270,8 @@ fn test_unreadable_preprocessor_cache_entry_is_a_miss() {
     let compile = |expected_hits: u64| {
         zero_stats();
         fs::remove_file(tempdir.path().join(OUTPUT)).ok();
-        sccache_command()
-            .args(compile_cmdline(
-                compiler.name,
-                &compiler.exe,
-                INPUT,
-                OUTPUT,
-                Vec::new(),
-            ))
-            .current_dir(tempdir.path())
-            .envs(compiler.env_vars.clone())
+        compiler
+            .compile(tempdir.path(), INPUT, OUTPUT)
             .assert()
             .success();
         get_stats(move |info| {
@@ -2810,16 +2356,9 @@ fn test_basedirs_preprocessor_cache_checks_own_tree() {
     zero_stats();
 
     let compile = |tree: &Path| {
-        sccache_command()
-            .args(compile_cmdline(
-                compiler.name,
-                &compiler.exe,
-                "main.c",
-                "main.o",
-                vec![OsString::from(format!("-I{}", tree.join("inc").display()))],
-            ))
-            .current_dir(tree)
-            .envs(compiler.env_vars.clone())
+        compiler
+            .compile(tree, "main.c", "main.o")
+            .arg(format!("-I{}", tree.join("inc").display()))
             .assert()
             .success();
         fs::read(tree.join("main.o")).unwrap()
@@ -2868,21 +2407,10 @@ fn write_backdated(path: &Path, contents: &str) {
 /// Compiles `dir/main.c` with `-MD` and returns the dependency file.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn compile_with_depfile(compiler: &Compiler, dir: &Path, include: &Path) -> String {
-    sccache_command()
-        .args(compile_cmdline(
-            compiler.name,
-            &compiler.exe,
-            "main.c",
-            "main.o",
-            vec![
-                OsString::from(format!("-I{}", include.display())),
-                "-MD".into(),
-                "-MF".into(),
-                "main.d".into(),
-            ],
-        ))
-        .current_dir(dir)
-        .envs(compiler.env_vars.clone())
+    compiler
+        .compile(dir, "main.c", "main.o")
+        .arg(format!("-I{}", include.display()))
+        .args(["-MD", "-MF", "main.d"])
         .assert()
         .success();
     fs::read_to_string(dir.join("main.d")).unwrap()
@@ -3045,16 +2573,9 @@ fn test_basedirs_preprocessor_cache_checks_header_in_other_basedir() {
 
     let object = src.join("main.o");
     let compile = || {
-        sccache_command()
-            .args(compile_cmdline(
-                compiler.name,
-                &compiler.exe,
-                source.to_str().unwrap(),
-                object.to_str().unwrap(),
-                vec![OsString::from(format!("-I{}", build.display()))],
-            ))
-            .current_dir(&src)
-            .envs(compiler.env_vars.clone())
+        compiler
+            .compile(&src, source.to_str().unwrap(), object.to_str().unwrap())
+            .arg(format!("-I{}", build.display()))
             .assert()
             .success();
         fs::read(&object).unwrap()
@@ -3128,24 +2649,12 @@ fn test_basedirs_from_compile_env(preprocessor_cache_mode: bool) {
     zero_stats();
 
     let compile = |tree: &Path, basedirs: Option<&Path>, hits: u64, misses: u64| {
-        let mut cmd = sccache_command();
-        cmd.args(compile_cmdline(
-            compiler.name,
-            &compiler.exe,
-            tree.join("main.c").to_str().unwrap(),
-            "main.o",
-            vec![
-                OsString::from(format!("-I{}", tree.join("inc").display())),
-                // Without the preprocessor cache only arguments like this one
-                // carry the tree into the key.
-                OsString::from(format!(
-                    "-fdebug-prefix-map={}=.",
-                    tree.join("inc").display()
-                )),
-            ],
-        ))
-        .current_dir(tree)
-        .envs(compiler.env_vars.clone());
+        let include = tree.join("inc");
+        let mut cmd = compiler.compile(tree, tree.join("main.c").to_str().unwrap(), "main.o");
+        cmd.arg(format!("-I{}", include.display()))
+            // Without the preprocessor cache only arguments like this one
+            // carry the tree into the key.
+            .arg(format!("-fdebug-prefix-map={}=.", include.display()));
         if let Some(basedirs) = basedirs {
             cmd.env("SCCACHE_BASEDIRS", basedirs);
         }
@@ -3191,20 +2700,11 @@ fn test_basedirs_git_root() {
 
     let compile_with = |checkout: &str, git_root: &str| {
         let dir = root.join(checkout);
-        sccache_command()
-            .args(compile_cmdline(
-                compiler.name,
-                &compiler.exe,
-                dir.join("main.c").to_str().unwrap(),
-                "main.o",
-                vec![
-                    OsString::from(format!("-I{}", dir.join("inc").display())),
-                    "-MD".into(),
-                    "-MF".into(),
-                    dir.join("main.d").into(),
-                ],
-            ))
-            .current_dir(&root)
+        compiler
+            .compile(&root, dir.join("main.c").to_str().unwrap(), "main.o")
+            .arg(format!("-I{}", dir.join("inc").display()))
+            .args(["-MD", "-MF"])
+            .arg(dir.join("main.d"))
             .env("SCCACHE_CONF", root.join("sccache-cfg.json"))
             .env("SCCACHE_BASEDIRS_GIT_ROOT", git_root)
             .assert()
@@ -3432,12 +2932,6 @@ fn test_symlinked_exe() {
 }
 
 fn test_direct_mode_stats(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
-
     copy_to_tempdir(&[INPUT_FOR_DIRECT_MODE_STATS], tempdir);
     zero_stats();
 
@@ -3453,16 +2947,8 @@ fn test_direct_mode_stats(compiler: Compiler, tempdir: &Path) {
             .collect()
     };
     let compile = || {
-        sccache_command()
-            .args(compile_cmdline(
-                name,
-                &exe,
-                INPUT_FOR_DIRECT_MODE_STATS,
-                OUTPUT,
-                Vec::new(),
-            ))
-            .current_dir(tempdir)
-            .envs(env_vars.clone())
+        compiler
+            .compile(tempdir, INPUT_FOR_DIRECT_MODE_STATS, OUTPUT)
             .assert()
             .success();
     };
