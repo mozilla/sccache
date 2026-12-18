@@ -21,6 +21,7 @@ jobs:
     name: Run ${{ matrix.mode }} benchmarks (CodSpeed)
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         mode:
           - simulation
@@ -41,6 +42,11 @@ jobs:
       - name: Build benchmarks
         shell: bash
         run: cargo codspeed build
+        env:
+          # Each bench binary gets its own LTO link, run in parallel. Fat LTO
+          # peaked at about 18GB locally with 4 jobs, over what the runner
+          # has, and got the job killed; thin LTO peaked at about 11GB.
+          CARGO_PROFILE_BENCH_LTO: thin
 
       - name: Run benchmarks
         uses: CodSpeedHQ/action@v5
