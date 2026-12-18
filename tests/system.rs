@@ -2686,6 +2686,9 @@ fn test_basedirs_git_root() {
     let tempdir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(tempdir.path()).unwrap();
     restart_local_daemon_with(&root, &sccache_client_cfg(&root, true));
+    // a is reached through a symlink here to test the symlink stripping functionality
+    fs::create_dir(root.join("a-real")).unwrap();
+    std::os::unix::fs::symlink(root.join("a-real"), root.join("a")).unwrap();
     for checkout in ["a", "b", "c"] {
         let dir = root.join(checkout);
         fs::create_dir_all(dir.join(".git")).unwrap();

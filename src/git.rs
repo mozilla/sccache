@@ -25,6 +25,14 @@ pub fn worktree_root(dir: &Path) -> Option<String> {
     toplevel.to_str().map(str::to_owned)
 }
 
+/// `root`, the working tree root of `dir`, as spelled in `dir`, which may go through a symlink.
+pub fn worktree_root_via(dir: &Path, root: &str) -> Option<String> {
+    dir.ancestors()
+        .find(|via| real_path(via).is_some_and(|real| real == Path::new(root)))?
+        .to_str()
+        .map(str::to_owned)
+}
+
 /// The nearest of `real` and its parents that `holds_git`, but not a file system root: as a
 /// basedir that would strip the leading `/` of every path, also of ones that aren't in the tree.
 fn find_toplevel(real: &Path, holds_git: impl Fn(&Path) -> bool) -> Option<&Path> {
@@ -33,7 +41,7 @@ fn find_toplevel(real: &Path, holds_git: impl Fn(&Path) -> bool) -> Option<&Path
         .find(|dir| holds_git(dir))
 }
 
-fn real_path(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn real_path(dir: &Path) -> Option<PathBuf> {
     let real = dir.canonicalize().ok()?;
     // `canonicalize` returns `\\?\C:\...`, which the paths in a compile never use.
     #[cfg(windows)]
@@ -74,9 +82,31 @@ mod test {
 
         #[cfg(unix)]
         {
+            use super::worktree_root_via;
             let link = tmp.join("link");
             std::os::unix::fs::symlink(&a, &link).unwrap();
             assert_eq!(worktree_root(&link.join("src")).as_deref(), a.to_str());
+
+            let a = a.to_str().unwrap();
+            assert_eq!(
+                worktree_root_via(&link.join("src"), a).as_deref(),
+                link.to_str()
+            );
+            assert_eq!(worktree_root_via(&src, a).as_deref(), Some(a));
+            let into = tmp.join("into");
+            std::os::unix::fs::symlink(&src, &into).unwrap();
+            assert_eq!(worktree_root_via(&into.join("deep"), a), None);
+            fs::create_dir(tmp.join("other")).unwrap();
+            let same_name = tmp.join("other").join("src");
+            std::os::unix::fs::symlink(&src, &same_name).unwrap();
+            assert_eq!(worktree_root_via(&same_name.join("deep"), a), None);
+            fs::create_dir_all(Path::new(a).join("x/y/deep")).unwrap();
+            std::os::unix::fs::symlink(Path::new(a).join("x/y"), Path::new(a).join("short"))
+                .unwrap();
+            assert_eq!(
+                worktree_root_via(&link.join("short/deep"), a).as_deref(),
+                link.to_str()
+            );
         }
     }
 
