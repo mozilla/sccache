@@ -41,6 +41,10 @@ jobs:
 
       - name: Build benchmarks
         shell: bash
+        # With LTO, four of sccache's targets built at once need more than the 16 GB
+        # the runner has.
+        env:
+          CARGO_BUILD_JOBS: 2
         run: cargo codspeed build
         env:
           # Each bench binary gets its own LTO link, run in parallel. Fat LTO
