@@ -295,6 +295,11 @@ harness = false
 name = "preprocessor_cache_bench"
 test = false
 
+[[bench]]
+harness = false
+name = "time_macro_bench"
+test = false
+
 [lints]
 workspace = true
 
