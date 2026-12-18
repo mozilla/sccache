@@ -3249,10 +3249,39 @@ fn test_stats_no_server() {
     // Ensure there's no existing sccache server running.
     stop_local_daemon();
     get_stats(|_| {});
+    // The text output says the zeros come from no server, not a live one.
+    sccache_command()
+        .arg("--show-stats")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("no server responded"));
     assert!(
         !stop_local_daemon(),
         "Server shouldn't be running after --show-stats"
     );
+}
+
+#[test]
+fn test_stats_text_live_server_with_no_requests() {
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache_system_test")
+        .tempdir()
+        .unwrap();
+    stop_local_daemon();
+    let sccache_cfg = sccache_client_cfg(tempdir.path(), false);
+    write_json_cfg(tempdir.path(), "sccache-cfg.json", &sccache_cfg);
+    start_local_daemon(
+        &tempdir.path().join("sccache-cfg.json"),
+        &tempdir.path().join("sccache-cached-cfg"),
+    );
+    // A running server with zero requests is reported without the note.
+    sccache_command()
+        .arg("--show-stats")
+        .assert()
+        .success()
+        .stdout(predicate::str::is_match(r"Compile requests\s+0\n").unwrap())
+        .stdout(predicate::str::contains("no server responded").not());
+    stop_local_daemon();
 }
 
 #[test_case(true ; "with preprocessor cache")]
