@@ -3254,7 +3254,8 @@ fn test_stats_no_server() {
         .arg("--show-stats")
         .assert()
         .success()
-        .stdout(predicate::str::contains("no server responded"));
+        .stderr(predicate::str::contains("no server responded"))
+        .stdout(predicate::str::contains("no server responded").not());
     assert!(
         !stop_local_daemon(),
         "Server shouldn't be running after --show-stats"
@@ -3280,7 +3281,7 @@ fn test_stats_text_live_server_with_no_requests() {
         .assert()
         .success()
         .stdout(predicate::str::is_match(r"Compile requests\s+0\n").unwrap())
-        .stdout(predicate::str::contains("no server responded").not());
+        .stderr(predicate::str::contains("no server responded").not());
     stop_local_daemon();
 }
 

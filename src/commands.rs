@@ -890,8 +890,8 @@ struct StatsOutput<'a> {
     effective_cache_mode: Option<CacheMode>,
 }
 
-/// Printed above the text stats when no server answered, so the counters
-/// can't be mistaken for those of a running server.
+/// Printed to stderr with the text stats when no server answered, so the
+/// counters can't be mistaken for those of a running server.
 const NO_SERVER_STATS_NOTE: &str = "sccache: no server responded, so these counters are empty \
      and do not include any earlier compilations";
 
@@ -911,23 +911,20 @@ pub fn run_command(cmd: Command) -> Result<i32> {
     match cmd {
         Command::ShowStats(fmt, advanced) => {
             trace!("Command::ShowStats({:?})", fmt);
-            let (stats, effective_cache_mode, server_responded) =
-                match connect_to_server(&get_addr()) {
-                    Ok(srv) => {
-                        let (info, cache_mode) = request_stats_with_cache_mode(srv)
-                            .context("failed to get stats from server")?;
-                        (info, Some(cache_mode), true)
-                    }
-                    // If there is no server, spawning a new server would start with zero stats
-                    // anyways, so we can just return (mostly) empty stats directly.
-                    Err(_) => (empty_server_info(config)?, None, false),
-                };
+            let (stats, effective_cache_mode) = match connect_to_server(&get_addr()) {
+                Ok(srv) => {
+                    let (info, cache_mode) = request_stats_with_cache_mode(srv)
+                        .context("failed to get stats from server")?;
+                    (info, Some(cache_mode))
+                }
+                // If there is no server, spawning a new server would start with zero stats
+                // anyways, so we can just return (mostly) empty stats directly.
+                Err(_) => (empty_server_info(config)?, None),
+            };
             match fmt {
                 StatsFormat::Text => {
-                    // Without this, the zeros read like a live server that has
-                    // seen no compilations, e.g. after an idle shutdown.
-                    if !server_responded {
-                        println!("{NO_SERVER_STATS_NOTE}");
+                    if effective_cache_mode.is_none() {
+                        eprintln!("{NO_SERVER_STATS_NOTE}");
                     }
                     stats.print(advanced, effective_cache_mode);
                 }
