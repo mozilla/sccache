@@ -998,3 +998,27 @@ mod scheduler_tests {
     }
 }
 
+#[cfg(test)]
+mod jwt_tests {
+    use super::*;
+
+    #[test]
+    fn jwt_server_token_round_trip() {
+        let server_id: ServerId = "127.0.0.1:10501".parse().unwrap();
+        let header = jwt::Header::new(jwt::Algorithm::HS256);
+        let token = create_jwt_server_token(server_id, &header, b"key").unwrap();
+        let validation = jwt_server_token_validation();
+
+        assert_eq!(
+            check_jwt_server_token(&token, b"key", &validation),
+            Some(server_id)
+        );
+        assert_eq!(check_jwt_server_token(&token, b"other", &validation), None);
+        let tampered = token_check::tamper_jwt_signature(&token);
+        assert_eq!(check_jwt_server_token(&tampered, b"key", &validation), None);
+        assert_eq!(
+            dangerous_insecure_extract_jwt_server_token(&tampered).unwrap(),
+            server_id
+        );
+    }
+}
