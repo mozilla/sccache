@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use crate::cache::CacheMode;
-use crate::util::env_var_name_matches;
 #[cfg(target_os = "windows")]
 use crate::util::normalize_win_path;
 use directories::ProjectDirs;
@@ -29,7 +28,6 @@ use serde::{
 use serial_test::serial;
 use std::borrow::Cow;
 use std::env;
-use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -957,12 +955,19 @@ where
         .into()
 }
 
+pub(crate) fn parse_bool(value: &str) -> Option<bool> {
+    match value.to_lowercase().as_str() {
+        "true" | "on" | "1" => Some(true),
+        "false" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 fn bool_from_env_var(env_var_name: &str) -> Result<Option<bool>> {
     string_from_env_var(env_var_name)
-        .map(|value| match value.to_lowercase().as_str() {
-            "true" | "on" | "1" => Ok(true),
-            "false" | "off" | "0" => Ok(false),
-            _ => bail!(
+        .map(|value| match parse_bool(&value) {
+            Some(value) => Ok(value),
+            None => bail!(
                 "{} must be 'true', 'on', '1', 'false', 'off' or '0'.",
                 env_var_name
             ),
@@ -1386,7 +1391,7 @@ fn config_from_env() -> Result<EnvConfig> {
 }
 
 /// Split a `SCCACHE_BASEDIRS` value on `;` on Windows and `:` elsewhere, like `PATH`.
-fn split_basedirs(value: &str) -> Vec<String> {
+pub(crate) fn split_basedirs(value: &str) -> Vec<String> {
     #[cfg(target_os = "windows")]
     let split_symbol = ';';
     #[cfg(not(target_os = "windows"))]
@@ -1401,7 +1406,7 @@ fn split_basedirs(value: &str) -> Vec<String> {
 /// Normalize basedirs into the form `strip_basedirs` matches against: absolute,
 /// without `.` and `..`, with a trailing `/`, and on Windows with forward slashes
 /// and lowercase.
-fn normalize_basedirs(raw: Vec<String>) -> Result<Vec<Vec<u8>>> {
+pub(crate) fn normalize_basedirs(raw: Vec<String>) -> Result<Vec<Vec<u8>>> {
     let mut basedirs = Vec::with_capacity(raw.len());
     for d in raw {
         let p = Utf8TypedPathBuf::from(d);
@@ -1420,42 +1425,14 @@ fn normalize_basedirs(raw: Vec<String>) -> Result<Vec<Vec<u8>>> {
     Ok(basedirs)
 }
 
-fn basedirs_display(basedirs: &[Vec<u8>]) -> Vec<Cow<'_, str>> {
+pub(crate) fn basedirs_display(basedirs: &[Vec<u8>]) -> Vec<Cow<'_, str>> {
     basedirs
         .iter()
         .map(|b| String::from_utf8_lossy(b))
         .collect()
 }
 
-/// The basedirs for one compile: `SCCACHE_BASEDIRS` from its environment when set,
-/// else the configured ones. An invalid value is ignored.
-pub fn compile_basedirs<'a>(
-    env_vars: &[(OsString, OsString)],
-    configured: &'a [Vec<u8>],
-) -> Cow<'a, [Vec<u8>]> {
-    const VAR: &str = "SCCACHE_BASEDIRS";
-    let Some((_, value)) = env_vars.iter().find(|(k, _)| env_var_name_matches(k, VAR)) else {
-        return Cow::Borrowed(configured);
-    };
-    let Some(value) = value.to_str() else {
-        warn!("Ignoring {VAR}: not valid UTF-8: {value:?}");
-        return Cow::Borrowed(configured);
-    };
-    match normalize_basedirs(split_basedirs(value)) {
-        Ok(basedirs) if basedirs == configured => Cow::Borrowed(configured),
-        Ok(basedirs) => {
-            debug!(
-                "Using basedirs from the compile environment: {:?}",
-                basedirs_display(&basedirs)
-            );
-            Cow::Owned(basedirs)
-        }
-        Err(e) => {
-            warn!("Ignoring {VAR}={value:?}: {e}");
-            Cow::Borrowed(configured)
-        }
-    }
-}
+pub const BASEDIRS_GIT_ROOT_VAR: &str = "SCCACHE_BASEDIRS_GIT_ROOT";
 
 // The directories crate changed the location of `config_dir` on macos in version 3,
 // so we also check the config in `preference_dir` (new in that version), which
@@ -2288,61 +2265,6 @@ fn test_cache_mode_from_env_var() {
 
         assert_eq!(cache_mode, info.expected_cache_mode);
     }
-}
-
-#[test]
-fn test_compile_basedirs() {
-    #[cfg(not(target_os = "windows"))]
-    let (value, expected, relative) = (
-        "/env/a:/env/./b/:/env/a",
-        vec![b"/env/a/".to_vec(), b"/env/b/".to_vec()],
-        "/env/a:relative",
-    );
-    #[cfg(target_os = "windows")]
-    let (value, expected, relative) = (
-        "C:\\Env\\A;c:/env/./b/;c:/env/a",
-        vec![b"c:/env/a/".to_vec(), b"c:/env/b/".to_vec()],
-        "c:/env/a;relative",
-    );
-    let configured = normalize_basedirs(split_basedirs(if cfg!(windows) {
-        "c:/conf"
-    } else {
-        "/conf"
-    }))
-    .unwrap();
-    let env = |k: &str, v: &str| vec![(OsString::from(k), OsString::from(v))];
-
-    assert_eq!(compile_basedirs(&[], &configured), configured.as_slice());
-    assert_eq!(
-        compile_basedirs(&env("SCCACHE_BASEDIRS", value), &configured),
-        expected.as_slice()
-    );
-    assert!(compile_basedirs(&env("SCCACHE_BASEDIRS", ""), &configured).is_empty());
-    assert_eq!(
-        compile_basedirs(&env("SCCACHE_BASEDIRS", relative), &configured),
-        configured.as_slice()
-    );
-
-    let lowercase = compile_basedirs(&env("sccache_basedirs", value), &configured);
-    #[cfg(windows)]
-    assert_eq!(lowercase, expected.as_slice());
-    #[cfg(not(windows))]
-    assert_eq!(lowercase, configured.as_slice());
-
-    #[cfg(unix)]
-    let invalid = {
-        use std::os::unix::ffi::OsStringExt;
-        OsString::from_vec(vec![0xff])
-    };
-    #[cfg(windows)]
-    let invalid = {
-        use std::os::windows::ffi::OsStringExt;
-        OsString::from_wide(&[0xd800])
-    };
-    assert_eq!(
-        compile_basedirs(&[("SCCACHE_BASEDIRS".into(), invalid)], &configured),
-        configured.as_slice()
-    );
 }
 
 #[test]
