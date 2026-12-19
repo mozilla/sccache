@@ -954,6 +954,26 @@ mod test {
     }
 
     #[test]
+    fn test_find_time_macros_time_prefix_without_macro() {
+        let buf = b"__TIMEZONE__ __TIMESTAMP_ __TIME_ __DATE_ __TIME";
+        let finder = Digest::reader_sync_time_macros(buf.as_slice()).unwrap().1;
+        assert!(!finder.found_time_macros());
+
+        // The macros are still found after such near misses.
+        let buf = b"__TIMEZONE__ __TIMESTAMP_ __TIMESTAMP__ __TIME_ __TIME__";
+        let finder = Digest::reader_sync_time_macros(buf.as_slice()).unwrap().1;
+        assert!(finder.found_time());
+        assert!(finder.found_timestamp());
+        assert!(!finder.found_date());
+
+        for buf in [&b"__TIME__TIMESTAMP__"[..], b"__TIMESTAMP__TIME__"] {
+            let finder = Digest::reader_sync_time_macros(buf).unwrap().1;
+            assert!(finder.found_time());
+            assert!(finder.found_timestamp());
+        }
+    }
+
+    #[test]
     fn test_find_time_macros_large_file_no_match() {
         let buf = vec![0; HASH_BUFFER_SIZE * 2];
         let finder = Digest::reader_sync_time_macros(buf.as_slice()).unwrap().1;
