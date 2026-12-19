@@ -2548,6 +2548,126 @@ fn restart_local_daemon_with(dir: &Path, cfg: &sccache::config::FileConfig) {
     );
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test_case(false; "default_mapper")]
+#[test_case(true; "mapper_file_and_module_only")]
+fn test_gcc_named_modules(file_mapper: bool) {
+    let Ok(gxx) = which("g++") else {
+        eprintln!("Skipping GCC modules test: g++ not found");
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let source = |value| format!("export module base;\nexport constexpr int value = {value};\n");
+
+    write_source(dir, "base.cppm", &source(42));
+    write_source(
+        dir,
+        "bridge.cppm",
+        "export module bridge;\nexport import base;\n",
+    );
+    write_source(
+        dir,
+        "use.cpp",
+        "import bridge;\nint use() { return value; }\n",
+    );
+
+    let repo = if file_mapper { "custom" } else { "gcm.cache" };
+    write_source(
+        dir,
+        "bridge.map",
+        "$root custom\nbase base.gcm\nbridge bridge.gcm\n",
+    );
+
+    write_source(
+        dir,
+        "use.map",
+        "$root custom\nbridge bridge.gcm\nbase nonexistent.gcm\n",
+    );
+
+    let flags = ["-std=c++20", "-fmodules-ts", "-x", "c++"];
+    let scan = Command::new(&gxx)
+        .current_dir(dir)
+        .args(flags)
+        .args([
+            "-E",
+            "base.cppm",
+            "-MD",
+            "-MF",
+            "probe.d",
+            "-fdeps-format=p1689r5",
+            "-fdeps-file=probe.json",
+            "-fdeps-target=base.o",
+        ])
+        .output()
+        .unwrap();
+    if !scan.status.success() || !dir.join("probe.json").is_file() {
+        eprintln!("Skipping GCC modules test: g++ does not support P1689 scanning");
+        return;
+    }
+
+    restart_local_daemon_with(dir, &sccache_client_cfg(dir, true));
+    let compile = |input: &str, stem: &str, expected_hit: bool| {
+        zero_stats();
+        let mut cmd = sccache_command();
+        cmd.arg(&gxx).current_dir(dir).args(flags).args([
+            "-c",
+            input,
+            "-o",
+            &format!("{stem}.o"),
+            "-MD",
+            "-MF",
+            &format!("{stem}.d"),
+        ]);
+        if file_mapper {
+            if stem == "use" {
+                cmd.arg("-fmodule-mapper=use.map");
+            } else {
+                cmd.arg("-fmodule-mapper=bridge.map").arg("-fmodule-only");
+            }
+        }
+        cmd.assert().success();
+        get_stats(move |info| {
+            assert_eq!(info.stats.cache_hits.all(), u64::from(expected_hit));
+            assert_eq!(info.stats.cache_misses.all(), u64::from(!expected_hit));
+        });
+    };
+
+    compile("base.cppm", "base", false);
+    let base = dir.join(repo).join("base.gcm");
+    let cmi = fs::read(&base).unwrap();
+    let depfile = fs::read(dir.join("base.d")).unwrap();
+    fs::remove_dir_all(dir.join(repo)).unwrap();
+    fs::remove_file(dir.join("base.d")).unwrap();
+    if !file_mapper {
+        fs::remove_file(dir.join("base.o")).unwrap();
+    }
+    compile("base.cppm", "base", true);
+    assert_eq!(fs::read(&base).unwrap(), cmi);
+    assert_eq!(fs::read(dir.join("base.d")).unwrap(), depfile);
+    assert_eq!(dir.join("base.o").is_file(), !file_mapper);
+
+    compile("bridge.cppm", "bridge", false);
+    compile("use.cpp", "use", false);
+    fs::remove_file(dir.join("use.o")).unwrap();
+    compile("use.cpp", "use", true);
+
+    write_source(dir, "base.cppm", &source(17));
+    compile("base.cppm", "base", false);
+    let mut cmd = sccache_command();
+    cmd.arg(&gxx)
+        .current_dir(dir)
+        .args(flags)
+        .args(["-c", "use.cpp", "-o", "use.o"]);
+    if file_mapper {
+        cmd.arg("-fmodule-mapper=use.map");
+    }
+    cmd.args(["-MD", "-MF", "use.d"]).assert().failure();
+    compile("bridge.cppm", "bridge", false);
+    compile("use.cpp", "use", false);
+    stop_local_daemon();
+}
+
 /// A preprocessor cache entry sccache cannot read, whether truncated or in a
 /// format it does not know, must not fail the compilation.
 #[test]

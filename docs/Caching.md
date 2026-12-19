@@ -18,7 +18,7 @@ In parallel, we also take into account in the hash:
 * digests of all the shared libraries in rustc's $sysroot/lib
 * A shared, caching reader for rlib dependencies (for dist-client)
 * Parsed arguments from the rustc invocation
-  
+
 See https://github.com/mozilla/sccache/blob/8567bbe2ba493153e76177c1f9a6f98cc7ba419f/src/compiler/rust.rs#L122 for the full list
 
 ### C/C++ compiler
@@ -67,5 +67,8 @@ a hit if every one of them is still on disk with the contents it had.
 For how that list is checked when [`basedirs`](Configuration.md) is set, and
 what it cannot detect, see [the local doc](Local.md).
 
-Note that some compiler options can disable preprocessor cache mode. As of this
-writing, only `-Xpreprocessor` and `-Wp,*` do.
+Some compiler options disable preprocessor cache mode, including
+`-Xpreprocessor`, `-Wp,*`, and GCC's named-module options.
+
+GCC's module scan must run before cache lookup to identify the compiled module
+interfaces to hash and restore.
