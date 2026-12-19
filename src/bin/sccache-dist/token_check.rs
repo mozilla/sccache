@@ -207,3 +207,66 @@ impl ValidJWTCheck {
         Ok(())
     }
 }
+
+#[cfg(test)]
+pub(crate) fn tamper_jwt_signature(token: &str) -> String {
+    let (header_payload, sig) = token.rsplit_once('.').unwrap();
+    let mut sig_bytes = BASE64_URL_SAFE_ENGINE.decode(sig).unwrap();
+    sig_bytes[0] ^= 0xff;
+    format!(
+        "{header_payload}.{}",
+        BASE64_URL_SAFE_ENGINE.encode(sig_bytes)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_jwt_check_verifies_rs256_token_against_jwk() {
+        let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
+        let jwk = Jwk {
+            kid: "key".to_owned(),
+            kty: "RSA".to_owned(),
+            n: BASE64_URL_SAFE_ENGINE.encode(rsa.n().to_vec()),
+            e: BASE64_URL_SAFE_ENGINE.encode(rsa.e().to_vec()),
+        };
+        let check = ValidJWTCheck {
+            audience: "aud".to_owned(),
+            issuer: "iss".to_owned(),
+            kid_to_pkcs1: HashMap::from([(jwk.kid.clone(), jwk.to_der_pkcs1().unwrap())]),
+        };
+        let mut header = jwt::Header::new(jwt::Algorithm::RS256);
+        header.kid = Some(jwk.kid);
+        let key = jwt::EncodingKey::from_rsa_der(&rsa.private_key_to_der().unwrap());
+        let exp = jwt::get_current_timestamp() + 3600;
+        let sign = |aud: &str| {
+            let claims = serde_json::json!({ "aud": aud, "iss": "iss", "exp": exp });
+            jwt::encode(&header, &claims, &key).unwrap()
+        };
+
+        let jwt_err_kind = |token: &str| {
+            check
+                .check_jwt_validity(token)
+                .unwrap_err()
+                .downcast_ref::<jwt::errors::Error>()
+                .unwrap()
+                .kind()
+                .clone()
+        };
+
+        let valid_token = sign("aud");
+        check.check_jwt_validity(&valid_token).unwrap();
+        assert_eq!(
+            jwt_err_kind(&sign("other")),
+            jwt::errors::ErrorKind::InvalidAudience
+        );
+
+        let tampered = tamper_jwt_signature(&valid_token);
+        assert_eq!(
+            jwt_err_kind(&tampered),
+            jwt::errors::ErrorKind::InvalidSignature
+        );
+    }
+}
