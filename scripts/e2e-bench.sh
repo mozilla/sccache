@@ -174,6 +174,8 @@ if [ -n "$large_entries" ]; then
     check_warm "candidate client-side, frame limit $SMALL_FRAME_LENGTH" "$(sum "$hits")" "$(sum "$misses")" compiles_candidate
 fi
 
+# Smaller differences than this are run-to-run noise on shared CI runners.
+noise=3
 median() { sort -n | awk '{a[NR]=$1} END {print (NR % 2) ? a[(NR + 1) / 2] : (a[NR / 2] + a[NR / 2 + 1]) / 2}'; }
 median_time() { awk -F'\t' -v n=$1 -v m=$2 -v st=$3 '$1==n && $2==m && $3==st {print $5}' "$results" | median; }
 
@@ -187,12 +189,19 @@ report() {
             b=$(median_time baseline $mode $state) c=$(median_time candidate $mode $state)
             r=$(echo "scale=3; $c / $b" | bc)
             pct=$(echo "scale=3; ($c - $b) * 100 / $b" | bc)
-            printf '| %s | %s | %.2f | %.2f | %.2f | %+.1f%% |\n' "$mode" "$state" "$b" "$c" "$r" "$pct"
+            if [ "$(echo "$pct < $noise && $pct > -$noise" | bc)" = 1 ]; then
+                change='-'
+            else
+                change=$(printf '%+.1f%%' "$pct")
+            fi
+            printf '| %s | %s | %.2f | %.2f | %.2f | %s |\n' "$mode" "$state" "$b" "$c" "$r" "$change"
             if [ "$(echo "scale=3; $r > 1 + $max_regression / 100" | bc)" = 1 ]; then
                 fail "candidate $mode $state is ${r}x the baseline, over the ${max_regression}% allowed"
             fi
         done
     done
+    echo
+    echo "Changes under ${noise}% are within run-to-run noise and shown as -."
     echo
     for name in baseline candidate; do
         for state in cold warm; do
