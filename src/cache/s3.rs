@@ -227,4 +227,21 @@ mod test {
 
         Ok(())
     }
+
+    #[test]
+    fn test_build_signs_requests() {
+        let query = crate::cache::utils::presign_read_query_with_env(
+            &[
+                ("AWS_ACCESS_KEY_ID", Some("test-access-key")),
+                ("AWS_SECRET_ACCESS_KEY", Some("test-secret-key")),
+                ("AWS_SESSION_TOKEN", None),
+            ],
+            || {
+                S3Cache::new("test-bucket".to_owned(), "prefix".to_owned(), false)
+                    .with_region(Some("us-east-1".to_owned()))
+                    .build()
+            },
+        );
+        assert!(query.contains("X-Amz-Signature="), "{query}");
+    }
 }

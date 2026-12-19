@@ -205,6 +205,8 @@ fn resolve_blob_endpoint(endpoint: Option<&str>, storage_account: Option<&str>) 
 mod test {
     use super::*;
 
+    const TEST_CONNECTION_STRING: &str = "DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=dGVzdGtleQ==;EndpointSuffix=core.windows.net";
+
     #[test]
     fn test_resolve_blob_endpoint_from_account() -> Result<()> {
         assert_eq!(
@@ -301,10 +303,37 @@ mod test {
     #[test]
     fn test_build_connection_string_path_builds_operator() {
         // AccountKey must be valid base64 (opendal validates it at build time).
-        let conn = "DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=dGVzdGtleQ==;EndpointSuffix=core.windows.net";
-        let op = AzureBlobCache::build(Some(conn), "container", "prefix", None, None).unwrap();
+        let op = AzureBlobCache::build(
+            Some(TEST_CONNECTION_STRING),
+            "container",
+            "prefix",
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(op.info().scheme(), "azblob");
         assert_eq!(op.info().name(), "container");
+    }
+
+    #[tokio::test]
+    async fn test_build_connection_string_path_signs_requests() {
+        let op = AzureBlobCache::build(
+            Some(TEST_CONNECTION_STRING),
+            "container",
+            "prefix",
+            None,
+            None,
+        )
+        .unwrap();
+        let req = op
+            .presign_read("key", std::time::Duration::from_secs(60))
+            .await
+            .unwrap();
+        let query = req
+            .uri()
+            .query()
+            .unwrap_or_else(|| panic!("expected query parameters in {}", req.uri()));
+        assert!(query.contains("sig="), "{}", req.uri());
     }
 
     #[test]
@@ -423,9 +452,15 @@ mod test {
     fn test_build_blank_entra_fields_do_not_conflict_with_connection_string() {
         // Blank storage_account/endpoint from a file config must not trip the
         // mutual-exclusivity guard when a real connection string is set.
-        let conn = "DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=dGVzdGtleQ==;EndpointSuffix=core.windows.net";
         assert!(
-            AzureBlobCache::build(Some(conn), "container", "prefix", Some(""), Some("")).is_ok()
+            AzureBlobCache::build(
+                Some(TEST_CONNECTION_STRING),
+                "container",
+                "prefix",
+                Some(""),
+                Some("")
+            )
+            .is_ok()
         );
     }
 }
