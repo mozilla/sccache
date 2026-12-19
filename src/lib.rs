@@ -112,6 +112,9 @@ pub fn main() {
         exit(2);
     }
 
+    #[cfg(feature = "redis")]
+    init_rustls_provider();
+
     exit(match commands::run_command(command) {
         Ok(s) => s,
         Err(e) => {
@@ -122,6 +125,13 @@ pub fn main() {
             2
         }
     });
+}
+
+/// Installs `aws_lc_rs` as the default `rustls` provider for `redis`, which
+/// calls `ClientConfig::builder()` and panics if zero or multiple are enabled.
+#[cfg(feature = "redis")]
+pub(crate) fn init_rustls_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 fn init_logging(command: &cmdline::Command) -> anyhow::Result<()> {

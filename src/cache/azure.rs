@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
+
 use opendal::Operator;
 
 use opendal::OperationContext;
@@ -109,16 +111,18 @@ impl AzureBlobCache {
 /// how `azure_config_from_connection_string` reads them.
 fn connection_string_has_credentials(connection_string: &str) -> bool {
     let normalized = connection_string.replace('\n', "");
-    let fields: Vec<(&str, &str)> = normalized
+    // Match opendal: later duplicate keys win, and empty (or `?`-only SAS) values are dropped.
+    let fields: HashMap<&str, &str> = normalized
         .split(';')
         .filter(|field| !field.is_empty())
         .filter_map(|field| field.trim().split_once('='))
         .collect();
-    let has = |name: &str| fields.iter().any(|(key, _)| *key == name);
-    let development = fields
-        .iter()
-        .any(|(key, value)| *key == "UseDevelopmentStorage" && *value == "true");
-    development || has("SharedAccessSignature") || (has("AccountName") && has("AccountKey"))
+    let has_non_empty = |name: &str| fields.get(name).is_some_and(|value| !value.is_empty());
+    let has_sas = fields
+        .get("SharedAccessSignature")
+        .is_some_and(|value| !value.trim_start_matches('?').is_empty());
+    let development = fields.get("UseDevelopmentStorage") == Some(&"true");
+    development || has_sas || (has_non_empty("AccountName") && has_non_empty("AccountKey"))
 }
 
 /// Resolve the Azure Blob endpoint for the Entra ID (passwordless) path.
@@ -319,6 +323,25 @@ mod test {
         ));
         assert!(!connection_string_has_credentials(
             "DefaultEndpointsProtocol=http;AccountName=acct;BlobEndpoint=http://x.example:10000/acct"
+        ));
+        // Empty placeholders and `?`-only SAS tokens are dropped by opendal,
+        // including when a later duplicate key clears an earlier value.
+        for empty in [
+            "BlobEndpoint=http://x.example:10000/acct;SharedAccessSignature=",
+            "BlobEndpoint=http://x.example:10000/acct;SharedAccessSignature=?",
+            "BlobEndpoint=http://x.example:10000/acct;SharedAccessSignature=??",
+            "BlobEndpoint=http://x.example:10000/acct;SharedAccessSignature=sv=2022&sig=x;SharedAccessSignature=",
+            "BlobEndpoint=http://x.example:10000/acct;AccountName=acct;AccountKey=",
+            "BlobEndpoint=http://x.example:10000/acct;AccountName=;AccountKey=dGVzdGtleQ==",
+            "BlobEndpoint=http://x.example:10000/acct;UseDevelopmentStorage=true;UseDevelopmentStorage=false",
+        ] {
+            assert!(!connection_string_has_credentials(empty), "{empty}");
+        }
+        assert!(connection_string_has_credentials(
+            "BlobEndpoint=http://x.example:10000/acct;AccountName=acct;AccountKey=dGVzdGtleQ==;SharedAccessSignature="
+        ));
+        assert!(connection_string_has_credentials(
+            "BlobEndpoint=https://acct.blob.core.windows.net;SharedAccessSignature=?sv=2022&sig=x"
         ));
     }
 
