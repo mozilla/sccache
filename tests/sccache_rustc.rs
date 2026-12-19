@@ -145,7 +145,7 @@ fn create_mock_rustc(dir: PathBuf) {
     let rustc = bin.join("rustc");
     write!(
         File::create(&rustc).unwrap(),
-        r#"#!/usr/bin/env sh
+        r#"#!/bin/sh
 
 set -e
 build=0

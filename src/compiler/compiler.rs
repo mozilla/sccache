@@ -4175,7 +4175,7 @@ LLVM version: 6.0",
         let client = crate::jobserver::Client::new_num(1);
         let creator = <ProcessCommandCreator as CommandCreator>::new(&client);
         let cmd = SingleCompileCommand {
-            executable: "/usr/bin/env".into(),
+            executable: which::which("env").expect("`env` not found on PATH"),
             arguments: vec![],
             env_vars: vec![("SCCACHE_TEST_ONLY".into(), "1".into())],
             cwd: std::env::temp_dir(),
