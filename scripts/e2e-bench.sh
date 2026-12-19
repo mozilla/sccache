@@ -180,13 +180,14 @@ median_time() { awk -F'\t' -v n=$1 -v m=$2 -v st=$3 '$1==n && $2==m && $3==st {p
 report() {
     echo "### sccache end-to-end: FFmpeg $FFMPEG_VERSION, make -j$jobs, $reps runs"
     echo
-    echo "| mode | cache | baseline (s) | candidate (s) | candidate / baseline |"
-    echo "|---|---|---|---|---|"
+    echo "| mode | cache | baseline (s) | candidate (s) | candidate / baseline | change |"
+    echo "|---|---|---|---|---|---|"
     for mode in server client; do
         for state in cold warm; do
             b=$(median_time baseline $mode $state) c=$(median_time candidate $mode $state)
             r=$(echo "scale=3; $c / $b" | bc)
-            printf '| %s | %s | %.2f | %.2f | %.2f |\n' "$mode" "$state" "$b" "$c" "$r"
+            pct=$(echo "scale=3; ($c - $b) * 100 / $b" | bc)
+            printf '| %s | %s | %.2f | %.2f | %.2f | %+.1f%% |\n' "$mode" "$state" "$b" "$c" "$r" "$pct"
             if [ "$(echo "scale=3; $r > 1 + $max_regression / 100" | bc)" = 1 ]; then
                 fail "candidate $mode $state is ${r}x the baseline, over the ${max_regression}% allowed"
             fi
