@@ -53,7 +53,14 @@ impl CCompilerImpl for Gcc {
     fn version(&self) -> Option<String> {
         self.version.clone()
     }
-    fn assembler_digest(&self) -> Option<String> {
+    async fn assembler_digest<T>(
+        &self,
+        _creator: &T,
+        _pool: &tokio::runtime::Handle,
+    ) -> Option<String>
+    where
+        T: CommandCreatorSync,
+    {
         self.assembler_digest.clone()
     }
     fn parse_arguments(

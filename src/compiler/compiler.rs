@@ -1954,6 +1954,64 @@ where
     Some(m.finish())
 }
 
+/// The assembler of a compiler that only runs one when told to, identified the
+/// first time a compilation needs it. Identifying it starts the compiler twice,
+/// which client-side mode, detecting the compiler in every process, would
+/// otherwise pay on every compilation. Clones share the result.
+#[derive(Clone)]
+pub struct AssemblerProbe {
+    executable: PathBuf,
+    extra_args: &'static [&'static str],
+    cwd: PathBuf,
+    env: Vec<(OsString, OsString)>,
+    digest: Arc<tokio::sync::OnceCell<Option<String>>>,
+}
+
+impl fmt::Debug for AssemblerProbe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AssemblerProbe")
+            .field("executable", &self.executable)
+            .field("digest", &self.digest.get())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AssemblerProbe {
+    pub fn new(
+        executable: &Path,
+        extra_args: &'static [&'static str],
+        cwd: &Path,
+        env: &[(OsString, OsString)],
+    ) -> Self {
+        AssemblerProbe {
+            executable: executable.to_owned(),
+            extra_args,
+            cwd: cwd.to_owned(),
+            env: env.to_owned(),
+            digest: Default::default(),
+        }
+    }
+
+    pub async fn digest<T>(&self, creator: &T, pool: &tokio::runtime::Handle) -> Option<String>
+    where
+        T: CommandCreatorSync,
+    {
+        self.digest
+            .get_or_init(|| {
+                detect_assembler(
+                    creator,
+                    &self.executable,
+                    self.extra_args,
+                    &self.cwd,
+                    &self.env,
+                    pool,
+                )
+            })
+            .await
+            .clone()
+    }
+}
+
 async fn detect_c_compiler<T, P>(
     creator: T,
     executable: P,
@@ -2068,21 +2126,14 @@ compiler_version=__VERSION__
         match kind {
             "clang" | "clang++" | "apple-clang" | "apple-clang++" => {
                 debug!("Found {}", kind);
-                let assembler_digest = detect_assembler(
-                    &creator,
-                    &executable,
-                    &["-fno-integrated-as"],
-                    cwd,
-                    &env,
-                    &pool,
-                )
-                .await;
+                let assembler =
+                    AssemblerProbe::new(&executable, &["-fno-integrated-as"], cwd, &env);
                 return CCompiler::new(
                     Clang {
                         clangplusplus: kind.ends_with("++"),
                         is_appleclang: kind.starts_with("apple-"),
                         version: version.clone(),
-                        assembler_digest,
+                        assembler: Some(assembler),
                     },
                     executable,
                     &pool,
@@ -2497,7 +2548,6 @@ mod test {
             &creator,
             Ok(MockChild::new(exit_status(0), "compiler_id=clang\n", "")),
         );
-        next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
         let c = detect_compiler(creator, &f.bins[0], f.tempdir.path(), &[], &[], pool, None)
             .wait()
             .unwrap()
@@ -2505,12 +2555,37 @@ mod test {
         assert_eq!(CompilerKind::C(CCompilerKind::Clang), c.kind());
     }
 
+    fn queue_assembler_probes(
+        creator: &Arc<std::sync::Mutex<MockCommandCreator>>,
+        integrated_as: bool,
+    ) {
+        for (probe, output) in [
+            ("-Wa,--version", "GNU assembler (GNU Binutils) 2.42"),
+            ("-print-prog-name=as", "as"),
+        ] {
+            next_command_calls(creator, move |args| {
+                assert!(args.iter().any(|arg| arg == probe), "{:?}", args);
+                // Clang answers for its own integrated assembler unless that
+                // one is turned off; gcc has none to turn off.
+                assert_eq!(
+                    integrated_as,
+                    args.iter().any(|arg| arg == "-fno-integrated-as"),
+                    "{:?}",
+                    args
+                );
+                Ok(MockChild::new(exit_status(0), output, ""))
+            });
+        }
+    }
+
     #[test]
     fn test_detect_compiler_assembler_probes() {
         let f = TestFixture::new();
         let runtime = single_threaded_runtime();
         let pool = runtime.handle();
-        for (kind, integrated_as) in [("gcc", false), ("clang", true)] {
+        // The mock creator panics on a command it has no answer for, so clang
+        // detection, which leaves the probes for later, must not run them.
+        for kind in ["gcc", "clang"] {
             let compiler = f.mk_bin(kind).unwrap();
             let creator = new_creator();
             next_command(
@@ -2521,27 +2596,28 @@ mod test {
                     "",
                 )),
             );
-            for (probe, output) in [
-                ("-Wa,--version", "GNU assembler (GNU Binutils) 2.42"),
-                ("-print-prog-name=as", "as"),
-            ] {
-                next_command_calls(&creator, move |args| {
-                    assert!(args.iter().any(|arg| arg == probe), "{:?}", args);
-                    // Clang answers for its own integrated assembler unless that
-                    // one is turned off; gcc has none to turn off.
-                    assert_eq!(
-                        integrated_as,
-                        args.iter().any(|arg| arg == "-fno-integrated-as"),
-                        "{:?}",
-                        args
-                    );
-                    Ok(MockChild::new(exit_status(0), output, ""))
-                });
+            if kind == "gcc" {
+                queue_assembler_probes(&creator, false);
             }
             detect_compiler(creator, &compiler, f.tempdir.path(), &[], &[], pool, None)
                 .wait()
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn test_assembler_probe_runs_once() {
+        let f = TestFixture::new();
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle();
+        let clang = f.mk_bin("clang").unwrap();
+        let creator = new_creator();
+        queue_assembler_probes(&creator, true);
+        let probe = AssemblerProbe::new(&clang, &["-fno-integrated-as"], f.tempdir.path(), &[]);
+        let clone = probe.clone();
+        let first = runtime.block_on(probe.digest(&creator, pool));
+        assert!(first.is_some());
+        assert_eq!(first, runtime.block_on(clone.digest(&creator, pool)));
     }
 
     #[test]
@@ -2575,7 +2651,6 @@ mod test {
             &creator,
             Ok(MockChild::new(exit_status(0), "compiler_id=clang\n", "")),
         );
-        next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
         let c = detect_compiler(creator, &clang, f.tempdir.path(), &[], &[], pool, None)
             .wait()
             .unwrap()
@@ -2597,7 +2672,6 @@ mod test {
             &creator,
             Ok(MockChild::new(exit_status(0), "compiler_id=clang\n", "")),
         );
-        next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
         let c = detect_compiler(creator, &f.bins[0], f.tempdir.path(), &[], &[], pool, None)
             .wait()
             .unwrap()
@@ -2897,7 +2971,6 @@ LLVM version: 6.0",
             .map(|version| {
                 let output = format!("compiler_id=clang\ncompiler_version=\"{}.0.0\"", version);
                 next_command(&creator, Ok(MockChild::new(exit_status(0), output, "")));
-                next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
                 let c = detect_compiler(
                     creator.clone(),
                     &clang,
@@ -2958,7 +3031,6 @@ LLVM version: 6.0",
                     "",
                 )),
             );
-            next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
             let c = detect_compiler(
                 creator.clone(),
                 &clang,
@@ -3046,7 +3118,6 @@ LLVM version: 6.0",
                     "",
                 )),
             );
-            next_assembler(&creator, version, path);
             let c = detect_compiler(
                 creator.clone(),
                 &clang,
@@ -3059,6 +3130,9 @@ LLVM version: 6.0",
             .wait()
             .unwrap()
             .0;
+            if arguments.iter().any(|a| a == "-fno-integrated-as") {
+                next_assembler(&creator, version, path);
+            }
             next_command(
                 &creator,
                 Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
@@ -3143,7 +3217,6 @@ LLVM version: 6.0",
                     )),
                 );
                 next_command(&creator, Ok(MockChild::new(exit_status(0), output, "")));
-                next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
                 let c = detect_compiler(
                     creator.clone(),
                     &f.bins[0],
@@ -3206,7 +3279,6 @@ LLVM version: 6.0",
                 std::fs::write(f.tempdir.path().join(file), "int foo(void) { return 0; }").unwrap();
 
                 next_command(&creator, Ok(MockChild::new(exit_status(0), output, "")));
-                next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
                 let c = detect_compiler(
                     creator.clone(),
                     &clang,

@@ -2239,6 +2239,107 @@ fn test_assembler_affects_cache(preprocessor_cache_mode: bool) {
     stop_local_daemon();
 }
 
+#[test_case(true ; "with preprocessor cache")]
+#[test_case(false ; "without preprocessor cache")]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn test_clang_assembler_probed_on_demand(preprocessor_cache_mode: bool) {
+    use fs_err::os::unix::fs::OpenOptionsExt;
+
+    let _ = env_logger::try_init();
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache_system_test")
+        .tempdir()
+        .unwrap();
+
+    let compiler = match find_compilers().into_iter().find(|c| c.name == "clang") {
+        Some(compiler) => compiler,
+        None => {
+            warn!("No clang found, skipping test");
+            return;
+        }
+    };
+    let assembler = match which("as") {
+        Ok(assembler) => assembler,
+        Err(_) => {
+            warn!("No assembler found, skipping test");
+            return;
+        }
+    };
+
+    // An assembler that notes every time it is asked for its version, which
+    // only the probe does.
+    let bindir = tempdir.path().join("bin");
+    let probes = tempdir.path().join("probes");
+    fs::create_dir_all(&bindir).unwrap();
+    let mut wrapper = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o777)
+        .open(bindir.join("as"))
+        .unwrap();
+    writeln!(
+        wrapper,
+        "#!/bin/sh\nfor arg in \"$@\"; do [ \"$arg\" = --version ] && echo >> '{}'; done\nexec {} \"$@\"",
+        probes.display(),
+        assembler.display()
+    )
+    .unwrap();
+    drop(wrapper);
+    let probe_count = || {
+        fs::read_to_string(&probes)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+
+    copy_to_tempdir(&[INPUT], tempdir.path());
+    let sccache_cfg = sccache_client_cfg(tempdir.path(), preprocessor_cache_mode);
+    write_json_cfg(tempdir.path(), "sccache-cfg.json", &sccache_cfg);
+    let cached_cfg = tempdir.path().join("sccache-cached-cfg");
+
+    // Clang looks next to itself before PATH, but COMPILER_PATH comes first.
+    let compile = |wrapped: bool, extra_args: Vec<OsString>, expected_hits: u64| {
+        zero_stats();
+        fs::remove_file(tempdir.path().join(OUTPUT)).ok();
+        let mut cmd = sccache_command();
+        if wrapped {
+            cmd.env("COMPILER_PATH", &bindir);
+        }
+        cmd.args(compile_cmdline(
+            compiler.name,
+            &compiler.exe,
+            INPUT,
+            OUTPUT,
+            extra_args,
+        ))
+        .current_dir(tempdir.path())
+        .assert()
+        .success();
+        get_stats(move |info| {
+            assert_eq!(expected_hits, info.stats.cache_hits.all());
+            assert_eq!(1 - expected_hits, info.stats.cache_misses.all());
+        });
+    };
+    let external = || vec![OsString::from("-fno-integrated-as")];
+
+    stop_local_daemon();
+    start_local_daemon(&tempdir.path().join("sccache-cfg.json"), &cached_cfg);
+    // The integrated assembler is the default, and it needs no probing.
+    compile(true, Vec::new(), 0);
+    assert_eq!(0, probe_count());
+    compile(true, external(), 0);
+    assert_eq!(1, probe_count());
+    // The server keeps what it found for the next compilations.
+    compile(true, external(), 1);
+    assert_eq!(1, probe_count());
+
+    // A different assembler still makes a different key.
+    stop_local_daemon();
+    start_local_daemon(&tempdir.path().join("sccache-cfg.json"), &cached_cfg);
+    compile(false, external(), 0);
+    stop_local_daemon();
+}
+
 /// clang and an ld.lld of the same LLVM release that can hand ThinLTO backend
 /// jobs to a distributor. The clang is
 /// `$DTLTO_CLANG_PATH/clang` if that is set, so the `clang` on PATH, which the
