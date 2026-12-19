@@ -18,7 +18,8 @@ use crate::compiler::args::*;
 use crate::compiler::c::{ArtifactDescriptor, CCompilerImpl, CCompilerKind, ParsedArguments};
 use crate::compiler::gcc::ArgData::*;
 use crate::compiler::{
-    CCompileCommand, Cacheable, CompileCommand, CompilerArguments, Language, gcc, write_temp_file,
+    AssemblerProbe, CCompileCommand, Cacheable, CompileCommand, CompilerArguments, Language, gcc,
+    write_temp_file,
 };
 use crate::mock_command::{CommandCreator, CommandCreatorSync, RunCommand};
 use crate::util::{OsStrExt, run_input_output};
@@ -44,8 +45,8 @@ pub struct Clang {
     pub is_appleclang: bool,
     /// String from __VERSION__ macro.
     pub version: Option<String>,
-    /// Identity of the assembler used with -fno-integrated-as.
-    pub assembler_digest: Option<String>,
+    /// The assembler used with -fno-integrated-as.
+    pub assembler: Option<AssemblerProbe>,
 }
 
 impl Clang {
@@ -92,8 +93,15 @@ impl CCompilerImpl for Clang {
     fn version(&self) -> Option<String> {
         self.version.clone()
     }
-    fn assembler_digest(&self) -> Option<String> {
-        self.assembler_digest.clone()
+    async fn assembler_digest<T>(
+        &self,
+        creator: &T,
+        pool: &tokio::runtime::Handle,
+    ) -> Option<String>
+    where
+        T: CommandCreatorSync,
+    {
+        self.assembler.as_ref()?.digest(creator, pool).await
     }
     fn parse_arguments(
         &self,
@@ -347,7 +355,7 @@ mod test {
             clangplusplus: false,
             is_appleclang: false,
             version: None,
-            assembler_digest: None,
+            assembler: None,
         }
         .parse_arguments(&arguments, &std::env::current_dir().unwrap(), &[])
     }
@@ -368,7 +376,7 @@ mod test {
                 clangplusplus: false,
                 is_appleclang: false,
                 version: Some("\"Ubuntu Clang 14.0.0\"".to_string()),
-                assembler_digest: None,
+                assembler: None,
             }
             .is_minversion(14)
         );
@@ -377,7 +385,7 @@ mod test {
                 clangplusplus: false,
                 is_appleclang: false,
                 version: Some("\"Ubuntu Clang 13.0.0\"".to_string()),
-                assembler_digest: None,
+                assembler: None,
             }
             .is_minversion(14)
         );
@@ -385,20 +393,20 @@ mod test {
             clangplusplus: false,
             is_appleclang: false,
             version: Some("\"FreeBSD Clang 14.0.5 (https://github.com/llvm/llvm-project.git llvmorg-14.0.5-0-gc12386ae247c)\"".to_string()),
-            assembler_digest: None,
+            assembler: None,
         }.is_minversion(14));
         assert!(!Clang {
             clangplusplus: false,
             is_appleclang: false,
             version: Some("\"FreeBSD Clang 13.0.0 (git@github.com:llvm/llvm-project.git llvmorg-13.0.0-0-gd7b669b3a303)\"".to_string()),
-            assembler_digest: None,
+            assembler: None,
         }.is_minversion(14));
 
         assert!(!Clang {
             clangplusplus: false,
             is_appleclang: true,
             version: Some("\"FreeBSD Clang 14.0.5 (https://github.com/llvm/llvm-project.git llvmorg-14.0.5-0-gc12386ae247c)\"".to_string()),
-            assembler_digest: None,
+            assembler: None,
         }.is_minversion(14)); // is_appleclang wins
     }
 

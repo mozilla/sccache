@@ -205,7 +205,14 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
     fn version(&self) -> Option<String>;
     /// Return the identity of the assembler the compiler would run, when it
     /// runs one at all.
-    fn assembler_digest(&self) -> Option<String> {
+    async fn assembler_digest<T>(
+        &self,
+        _creator: &T,
+        _pool: &tokio::runtime::Handle,
+    ) -> Option<String>
+    where
+        T: CommandCreatorSync,
+    {
         None
     }
     /// Adjust the stdout replayed from a cache hit.
@@ -422,7 +429,7 @@ where
         // The assembler that turns the compiler's output into the object file is
         // as much a part of the result as the compiler itself.
         let assembler_digest = if self.parsed_args.uses_external_assembler {
-            self.compiler.assembler_digest()
+            self.compiler.assembler_digest(creator, pool).await
         } else {
             None
         };
