@@ -376,6 +376,8 @@ pub struct ParsedArguments {
     has_json: bool,
     /// A `--target` parameter that specifies a path to a JSON file.
     target_json: Option<PathBuf>,
+    /// The linker of a proc-macro crate, whose contents are hashed.
+    linker: Option<PathBuf>,
 }
 
 /// A struct on which to hang a `Compilation` impl.
@@ -416,6 +418,7 @@ pub struct RustCompilation {
 pub struct CrateTypes {
     rlib: bool,
     staticlib: bool,
+    proc_macro: bool,
 }
 
 /// Emit types that we will cache.
@@ -966,7 +969,7 @@ where
         cwd: &Path,
         env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<Box<dyn CompilerHasher<T> + 'static>> {
-        match parse_arguments(arguments, cwd, env_vars) {
+        match parse_arguments(arguments, cwd, env_vars, &self.host) {
             CompilerArguments::Ok(args) => CompilerArguments::Ok(Box::new(RustHasher {
                 executable: self.executable.clone(), // if rustup exists, this must already contain the true resolved compiler path
                 host: self.host.clone(),
@@ -1360,28 +1363,39 @@ impl IntoArg for ArgUnstable {
 #[derive(Clone, Debug, PartialEq)]
 struct ArgExtern {
     name: String,
-    path: PathBuf,
+    /// `None` for `proc_macro`, which comes from the sysroot.
+    path: Option<PathBuf>,
 }
 impl FromArg for ArgExtern {
     fn process(arg: OsString) -> ArgParseResult<Self> {
-        if let (name, Some(path)) = split_os_string_arg(arg, "=")? {
-            Ok(ArgExtern {
+        match split_os_string_arg(arg, "=")? {
+            (name, Some(path)) => Ok(ArgExtern {
                 name,
-                path: path.into(),
-            })
-        } else {
-            Err(ArgParseError::Other("no path for extern"))
+                path: Some(path.into()),
+            }),
+            (name, None) if name == "proc_macro" => Ok(ArgExtern { name, path: None }),
+            _ => Err(ArgParseError::Other("no path for extern")),
         }
     }
 }
 impl IntoArg for ArgExtern {
     fn into_arg_os_string(self) -> OsString {
-        let ArgExtern { name, path } = self;
-        make_os_string!(name, "=", path)
+        match self {
+            ArgExtern {
+                name,
+                path: Some(path),
+            } => make_os_string!(name, "=", path),
+            ArgExtern { name, path: None } => name.into(),
+        }
     }
     fn into_arg_string(self, transformer: PathTransformerFn<'_>) -> ArgToStringResult {
-        let ArgExtern { name, path } = self;
-        Ok(format!("{}={}", name, path.into_arg_string(transformer)?))
+        Ok(match self {
+            ArgExtern {
+                name,
+                path: Some(path),
+            } => format!("{}={}", name, path.into_arg_string(transformer)?),
+            ArgExtern { name, path: None } => name,
+        })
     }
 }
 
@@ -1661,6 +1675,24 @@ fn is_incremental_arg(arg: &Argument<ArgData>) -> bool {
     matches!(arg.get_data(), Some(CodeGen(ArgCodegen { opt, .. })) if opt == "incremental")
 }
 
+/// `SCCACHE_CACHE_PROC_MACROS=1`: proc-macro crates are cached, though rustc links them.
+fn cache_proc_macros(env_vars: &[(OsString, OsString)]) -> bool {
+    env_vars
+        .iter()
+        .any(|(k, v)| env_var_name_matches(k, "SCCACHE_CACHE_PROC_MACROS") && v == "1")
+}
+
+/// The linker rustc runs for a proc-macro, built for its `host`, when `-C linker` isn't
+/// passed. With MSVC, rustc finds `link.exe` in the Visual Studio installation rather
+/// than on `PATH`, so there is none.
+fn default_linker(host: &str) -> Option<&'static str> {
+    if host.ends_with("-msvc") {
+        None
+    } else {
+        Some("cc")
+    }
+}
+
 /// `SCCACHE_ALLOW_INCREMENTAL=cache`; with `1` incremental compiles only go uncached.
 fn cache_incremental(env_vars: &[(OsString, OsString)]) -> bool {
     env_vars
@@ -1668,10 +1700,12 @@ fn cache_incremental(env_vars: &[(OsString, OsString)]) -> bool {
         .any(|(k, v)| env_var_name_matches(k, "SCCACHE_ALLOW_INCREMENTAL") && v == "cache")
 }
 
+/// `host` is rustc's host triple.
 fn parse_arguments(
     arguments: &[OsString],
     cwd: &Path,
     env_vars: &[(OsString, OsString)],
+    host: &str,
 ) -> CompilerArguments<ParsedArguments> {
     let mut args = vec![];
 
@@ -1682,8 +1716,12 @@ fn parse_arguments(
     let mut crate_types = CrateTypes {
         rlib: false,
         staticlib: false,
+        proc_macro: false,
     };
     let mut extra_filename = None;
+    let mut linker = None;
+    let mut unbundled_library = None;
+    let mut link_arg = None;
     let mut externs = vec![];
     let mut crate_link_paths = vec![];
     let mut static_lib_names = vec![];
@@ -1718,6 +1756,8 @@ fn parse_arguments(
                 });
                 if bundled_static {
                     static_lib_names.push(name.to_owned());
+                } else {
+                    unbundled_library = Some(name.to_owned());
                 }
             }
             Some(LinkPath(ArgLinkPath { kind, path })) => {
@@ -1744,7 +1784,11 @@ fn parse_arguments(
             })) => {
                 // We can't cache non-rlib/staticlib crates, because rustc invokes the
                 // system linker to link them, and we don't know about all the linker inputs.
-                if !others.is_empty() {
+                // Proc-macros are the exception, when opted in: they only run in rustc.
+                if others.len() == 1 && others.contains("proc-macro") && cache_proc_macros(env_vars)
+                {
+                    crate_types.proc_macro = true;
+                } else if !others.is_empty() {
                     let mut others: Vec<&str> = others.iter().map(String::as_str).collect();
                     others.sort_unstable();
                     let others_string = others.join(",");
@@ -1755,11 +1799,13 @@ fn parse_arguments(
             }
             Some(CrateName(value)) => crate_name = Some(value.clone()),
             Some(OutDir(value)) => output_dir = Some(value.clone()),
-            Some(Extern(ArgExtern { path, .. })) => externs.push(path.clone()),
+            Some(Extern(ArgExtern { path, .. })) => externs.extend(path.clone()),
             Some(CodeGen(ArgCodegen { opt, value })) => {
                 match (opt.as_ref(), value) {
                     ("extra-filename", Some(value)) => extra_filename = Some(value.to_owned()),
                     ("extra-filename", None) => cannot_cache!("extra-filename"),
+                    ("linker", Some(value)) => linker = Some(value.to_owned()),
+                    ("link-arg" | "link-args", value) => link_arg = value.clone(),
                     // Not cached by default: rustc reusing the incremental directory is
                     // likely faster than a cache hit. See #236.
                     ("incremental", Some(_)) if cache_incremental(env_vars) => {}
@@ -1851,10 +1897,34 @@ fn parse_arguments(
     if let CrateTypes {
         rlib: false,
         staticlib: false,
+        proc_macro: false,
     } = crate_types
     {
         cannot_cache!("crate-type", NO_CRATE_TYPE_PASSED.to_owned())
     }
+    let linker = if crate_types.proc_macro {
+        // The linker finds a native library itself, so its contents aren't hashed.
+        if let Some(name) = unbundled_library {
+            cannot_cache!("proc-macro native library", name)
+        }
+        // What the linker reads from them isn't hashed either.
+        if let Some(arg) = link_arg {
+            cannot_cache!("proc-macro link-arg", arg)
+        }
+        let Some(linker) = linker.or_else(|| default_linker(host).map(str::to_owned)) else {
+            cannot_cache!("proc-macro linker", "default".to_owned())
+        };
+        let path = env_vars
+            .iter()
+            .find(|(k, _)| env_var_name_matches(k, "PATH"))
+            .map(|(_, v)| v.clone());
+        match which::which_in(&linker, path, cwd) {
+            Ok(path) => Some(path),
+            Err(_) => cannot_cache!("proc-macro linker", linker),
+        }
+    } else {
+        None
+    };
     // We won't cache invocations that are outputting anything but
     // linker output and dep-info.
     if emit.iter().any(|e| !ALLOWED_EMIT.contains(e.as_str())) {
@@ -1925,6 +1995,7 @@ fn parse_arguments(
         color_mode,
         has_json,
         target_json,
+        linker,
     })
 }
 
@@ -2161,6 +2232,10 @@ where
                 }
             };
         let (extern_hashes, staticlib_hashes, target_json_hash) = inputs;
+        let linker_hash = match &self.parsed_args.linker {
+            Some(linker) => hash_all(std::slice::from_ref(linker), pool).await?.pop(),
+            None => None,
+        };
 
         // If you change any of the inputs to the hash, you should change `CACHE_VERSION`.
         let mut m = Digest::new();
@@ -2299,6 +2374,11 @@ where
             .hash(&mut HashToDigest { digest: &mut m });
         // 10. The version of the compiler.
         self.version.hash(&mut HashToDigest { digest: &mut m });
+        // 11. The linker of a proc-macro.
+        if let Some(h) = linker_hash {
+            m.delimiter(b"linker");
+            m.update(h.as_bytes());
+        }
 
         // metadata / dep-info don't ever generate binaries, but
         // rustc still makes them appear in the --print
@@ -2392,6 +2472,30 @@ where
                 )
             })
             .collect::<HashMap<_, _>>();
+        // An MSVC proc-macro also has an import library, an export file and a PDB.
+        if self.parsed_args.crate_types.proc_macro {
+            let dlls: Vec<_> = outputs
+                .keys()
+                .filter_map(|o| o.strip_suffix(".dll"))
+                .map(str::to_owned)
+                .collect();
+            for stem in dlls {
+                for extra in [
+                    format!("{stem}.dll.lib"),
+                    format!("{stem}.dll.exp"),
+                    format!("{stem}.pdb"),
+                ] {
+                    let path = self.parsed_args.output_dir.join(&extra);
+                    outputs.insert(
+                        extra,
+                        ArtifactDescriptor {
+                            path,
+                            optional: true,
+                        },
+                    );
+                }
+            }
+        }
         if let Some(gcno) = &self.parsed_args.gcno {
             let p = self.parsed_args.output_dir.join(gcno);
             outputs.insert(
@@ -2477,6 +2581,7 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             ref env_vars,
             ref host,
             ref sysroot,
+            ref crate_types,
             ..
         } = *self;
 
@@ -2486,6 +2591,7 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             let _ = path_transformer;
             let _ = host;
             let _ = sysroot;
+            let _ = crate_types;
         }
 
         trace!("[{}]: compile", crate_name);
@@ -2527,6 +2633,10 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
 
             // The incremental directory is local state.
             if arguments.iter().any(is_incremental_arg) {
+                return None;
+            }
+            // The linker is local.
+            if crate_types.proc_macro {
                 return None;
             }
 
@@ -3023,6 +3133,7 @@ impl pkg::InputsPackager for RustInputsPackager {
             CrateTypes {
                 rlib: true,
                 staticlib: false,
+                proc_macro: false,
             }
         );
 
@@ -3472,7 +3583,7 @@ mod test {
 
     fn _parse_arguments(arguments: &[String]) -> CompilerArguments<ParsedArguments> {
         let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
-        parse_arguments(&arguments, ".".as_ref(), &[])
+        parse_arguments(&arguments, ".".as_ref(), &[], TEST_HOST)
     }
 
     /// A lib compile, with `-C incremental=<dir>` when `dir` is given.
@@ -3714,11 +3825,181 @@ LLVM version: 15.0.2
         );
     }
 
+    const TEST_HOST: &str = "x86_64-unknown-linux-gnu";
+
+    /// The arguments cargo passes to rustc for a crate of `crate_type`.
+    fn crate_args(crate_type: &str, linker: Option<&str>, extra: &[&str]) -> Vec<OsString> {
+        let mut args = vec![
+            "--emit",
+            "dep-info,link",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            crate_type,
+            "--extern",
+            "proc_macro",
+        ];
+        let linker = linker.map(|linker| format!("linker={linker}"));
+        if let Some(linker) = &linker {
+            args.extend(["-C", linker]);
+        }
+        args.extend(extra);
+        args.into_iter().map(OsString::from).collect()
+    }
+
+    fn proc_macro_args(extra: &[&str]) -> Vec<OsString> {
+        crate_args("proc-macro", Some("linker"), extra)
+    }
+
+    fn proc_macro_env(f: &TestFixture) -> Vec<(OsString, OsString)> {
+        vec![
+            ("PATH".into(), f.tempdir.path().into()),
+            ("SCCACHE_CACHE_PROC_MACROS".into(), "1".into()),
+        ]
+    }
+
+    #[test]
+    fn test_parse_arguments_proc_macro() {
+        let f = TestFixture::new();
+        let env_vars = proc_macro_env(&f);
+        let parse_on = |args: &[OsString], env_vars: &[(OsString, OsString)], host: &str| {
+            parse_arguments(args, f.tempdir.path(), env_vars, host)
+        };
+        let parse = |extra: &[&str]| parse_on(&proc_macro_args(extra), &env_vars, TEST_HOST);
+        assert_eq!(
+            parse_on(&proc_macro_args(&[]), &env_vars[..1], TEST_HOST),
+            CompilerArguments::CannotCache("crate-type", Some("proc-macro".to_owned()))
+        );
+        assert_eq!(
+            parse(&[]),
+            CompilerArguments::CannotCache("proc-macro linker", Some("linker".to_owned()))
+        );
+        let linker = f.mk_bin("linker").unwrap();
+        match parse(&[]) {
+            CompilerArguments::Ok(a) => {
+                assert!(a.crate_types.proc_macro);
+                // `mk_bin` canonicalizes, `which_in` doesn't: `/var` -> `/private/var` on
+                // macOS, the short names and `\\?\` prefix on Windows.
+                let found = a.linker.expect("linker").canonicalize().unwrap();
+                assert_eq!(found, linker.canonicalize().unwrap());
+            }
+            o => panic!("Got unexpected parse result: {:?}", o),
+        }
+        assert!(matches!(
+            parse(&["-l", "static=bar"]),
+            CompilerArguments::Ok(_)
+        ));
+        for lib in ["bar", "dylib=bar", "static:-bundle=bar"] {
+            assert_eq!(
+                parse(&["-l", lib]),
+                CompilerArguments::CannotCache("proc-macro native library", Some("bar".to_owned()))
+            );
+        }
+        for (flag, value) in [
+            ("link-arg=-lbar", "-lbar"),
+            ("link-args=-lbar -lbaz", "-lbar -lbaz"),
+        ] {
+            assert_eq!(
+                parse(&["-C", flag]),
+                CompilerArguments::CannotCache("proc-macro link-arg", Some(value.to_owned()))
+            );
+        }
+
+        // The default linker depends on rustc's host, not on sccache's.
+        let default_linker = crate_args("proc-macro", None, &[]);
+        assert_eq!(
+            parse_on(&default_linker, &env_vars, "x86_64-pc-windows-msvc"),
+            CompilerArguments::CannotCache("proc-macro linker", Some("default".to_owned()))
+        );
+        assert_eq!(
+            parse_on(&default_linker, &env_vars, TEST_HOST),
+            CompilerArguments::CannotCache("proc-macro linker", Some("cc".to_owned()))
+        );
+        f.mk_bin("cc").unwrap();
+        assert!(matches!(
+            parse_on(&default_linker, &env_vars, TEST_HOST),
+            CompilerArguments::Ok(_)
+        ));
+        assert!(matches!(
+            parse_on(&default_linker, &env_vars, "x86_64-pc-windows-gnu"),
+            CompilerArguments::Ok(_)
+        ));
+
+        // Only `proc_macro` comes from the sysroot, other crates need a path to be hashed.
+        assert!(matches!(
+            parse(&["--extern", "bar"]),
+            CompilerArguments::CannotCache("argument parse", _)
+        ));
+        // Only proc-macros: other linked crates still go uncached.
+        assert_eq!(
+            parse_on(
+                &crate_args("bin", Some("linker"), &[]),
+                &env_vars,
+                TEST_HOST
+            ),
+            CompilerArguments::CannotCache("crate-type", Some("bin".to_owned()))
+        );
+    }
+
+    #[test]
+    fn test_hash_key_proc_macro_linker() {
+        let f = TestFixture::new();
+        f.mk_bin("linker").unwrap();
+        // `RUN` is in the dep-info key only, so each list of outputs is found anew.
+        let result = |linker: &'static [u8], file_names: &[&str]| {
+            let mut env_vars = proc_macro_env(&f);
+            env_vars.push(("RUN".into(), file_names[0].into()));
+            hash_result_with_outputs(
+                &f,
+                &proc_macro_args(&[]),
+                &env_vars,
+                &[],
+                |root| {
+                    fs::create_dir_all(root.join("out"))?;
+                    mk_bin_contents(root, "linker", |mut f| f.write_all(linker))?;
+                    Ok(())
+                },
+                MockStorage::new(None, false),
+                file_names,
+            )
+        };
+        let res = result(b"v1", &["libfoo.so"]);
+        let (_, dist_command, cacheable) = res
+            .compilation
+            .generate_compile_commands(&mut dist::PathTransformer::new(), false)
+            .unwrap();
+        assert!(dist_command.is_none());
+        assert_eq!(cacheable, Cacheable::Yes);
+        assert_eq!(result(b"v1", &["libfoo.so"]).key, res.key);
+        assert_ne!(result(b"v2", &["libfoo.so"]).key, res.key);
+
+        let res = result(b"v1", &["foo.dll"]);
+        let mut outputs: Vec<_> = res
+            .compilation
+            .outputs()
+            .map(|o| (o.key, o.optional))
+            .collect();
+        outputs.sort();
+        assert_eq!(
+            outputs,
+            [
+                ("foo.dll", false),
+                ("foo.dll.exp", true),
+                ("foo.dll.lib", true),
+                ("foo.pdb", true)
+            ]
+            .map(|(key, optional)| (key.to_owned(), optional))
+        );
+    }
+
     #[test]
     fn test_parse_arguments_incremental() {
         let parse = |dir: Option<&str>, var: &str, val: &str| {
             let env_vars = [(var.into(), val.into())];
-            parse_arguments(&lib_args(dir), ".".as_ref(), &env_vars)
+            parse_arguments(&lib_args(dir), ".".as_ref(), &env_vars, TEST_HOST)
         };
         assert!(matches!(parse(None, "", ""), CompilerArguments::Ok(_)));
         let cannot_cache = CompilerArguments::CannotCache("incremental", None);
@@ -4559,6 +4840,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 crate_types: CrateTypes {
                     rlib: true,
                     staticlib: false,
+                    proc_macro: false,
                 },
                 dep_info: None,
                 emit,
@@ -4566,6 +4848,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 has_json: false,
                 gcno: None,
                 target_json: None,
+                linker: None,
             },
         });
         let creator = new_creator();
@@ -4671,6 +4954,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                     crate_types: CrateTypes {
                         rlib: true,
                         staticlib: false,
+                        proc_macro: false,
                     },
                     dep_info: None,
                     emit: ["link".to_string()].into_iter().collect(),
@@ -4678,6 +4962,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                     has_json: false,
                     gcno: None,
                     target_json: None,
+                    linker: None,
                 },
             })
         };
@@ -4760,6 +5045,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 crate_types: CrateTypes {
                     rlib: true,
                     staticlib: false,
+                    proc_macro: false,
                 },
                 dep_info: Some("foo-abc.d".into()),
                 emit,
@@ -4767,6 +5053,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 has_json: false,
                 gcno: None,
                 target_json: None,
+                linker: None,
             },
         });
         let creator = new_creator();
@@ -4924,11 +5211,35 @@ foo.rs:
         A: AsRef<OsStr>,
         F: Fn(&Path) -> Result<()>,
     {
+        hash_result_with_outputs(
+            f,
+            args,
+            env_vars,
+            env_deps,
+            pre_func,
+            storage,
+            &["foo.rlib"],
+        )
+    }
+
+    fn hash_result_with_outputs<A, F>(
+        f: &TestFixture,
+        args: &[A],
+        env_vars: &[(OsString, OsString)],
+        env_deps: &[(&str, Option<OsString>)],
+        pre_func: F,
+        storage: MockStorage,
+        file_names: &[&str],
+    ) -> HashResult<Arc<Mutex<MockCommandCreator>>>
+    where
+        A: AsRef<OsStr>,
+        F: Fn(&Path) -> Result<()>,
+    {
         let oargs = args
             .iter()
             .map(|a| a.as_ref().to_owned())
             .collect::<Vec<OsString>>();
-        let parsed_args = match parse_arguments(&oargs, f.tempdir.path(), env_vars) {
+        let parsed_args = match parse_arguments(&oargs, f.tempdir.path(), env_vars, TEST_HOST) {
             CompilerArguments::Ok(parsed_args) => parsed_args,
             o => panic!("Got unexpected parse result: {:?}", o),
         };
@@ -4963,7 +5274,7 @@ foo.rs:
         let pool = runtime.handle().clone();
 
         mock_dep_info_with_env(&creator, &["foo.rs"], env_deps);
-        mock_file_names(&creator, &["foo.rlib"]);
+        mock_file_names(&creator, file_names);
         hasher
             .generate_hash_key(
                 &creator,
@@ -5864,7 +6175,7 @@ foo.rs:
             .unwrap();
         let arg = format!("@{}", td.path().join("args").display());
         let args: Vec<OsString> = vec![OsString::from(arg)];
-        let result = parse_arguments(&args, td.path(), &[]);
+        let result = parse_arguments(&args, td.path(), &[], TEST_HOST);
         let parsed = match result {
             CompilerArguments::Ok(args) => args,
             o => panic!("Got unexpected parse result: {:?}", o),
@@ -5881,7 +6192,7 @@ foo.rs:
         // to missing --out-dir / --emit etc.
         let cwd = Path::new("/nonexistent");
         let args: Vec<OsString> = vec![OsString::from("@missing_file")];
-        let result = parse_arguments(&args, cwd, &[]);
+        let result = parse_arguments(&args, cwd, &[], TEST_HOST);
         assert!(matches!(result, CompilerArguments::CannotCache(..)));
     }
 
@@ -5957,6 +6268,7 @@ foo.rs:
             crate_types: CrateTypes {
                 rlib: true,
                 staticlib: false,
+                proc_macro: false,
             },
             inputs: vec![
                 root.join("sysdeps/nptl/mod.rs"),
