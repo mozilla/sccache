@@ -235,7 +235,12 @@ And you can build code as usual without any additional flags in the command line
 
 
 ---
+Docker images
+-------------
 
+No official image is published. `docker/Dockerfile` (Alpine) and `docker/Dockerfile.glibc` (Debian, Ubuntu) build one from this checkout, see [docs/Docker.md](docs/Docker.md).
+
+---
 Build Requirements
 ------------------
 
