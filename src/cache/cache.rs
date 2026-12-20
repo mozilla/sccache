@@ -150,6 +150,7 @@ pub fn build_single_cache(
                 key_prefix,
                 io_timeout_secs,
                 rw_mode,
+                ..
             },
         ) => {
             let io_timeout = io_timeout_secs.map(|secs| Duration::from_secs(secs.get()));

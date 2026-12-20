@@ -493,6 +493,12 @@ pub struct RedisCacheConfig {
     /// Password to authenticate with.
     pub password: Option<String>,
 
+    /// Username to authenticate to the sentinels with.
+    pub sentinel_username: Option<String>,
+
+    /// Password to authenticate to the sentinels with.
+    pub sentinel_password: Option<String>,
+
     /// The redis URL.
     /// Deprecated in favor of `endpoint`.
     pub url: Option<String>,
@@ -1148,6 +1154,8 @@ fn config_from_env() -> Result<EnvConfig> {
 
             let username = string_from_env_var("SCCACHE_REDIS_USERNAME");
             let password = string_from_env_var("SCCACHE_REDIS_PASSWORD");
+            let sentinel_username = string_from_env_var("SCCACHE_REDIS_SENTINEL_USERNAME");
+            let sentinel_password = string_from_env_var("SCCACHE_REDIS_SENTINEL_PASSWORD");
 
             let ttl = number_from_env_var("SCCACHE_REDIS_EXPIRATION")
                 .or_else(|| number_from_env_var("SCCACHE_REDIS_TTL"))
@@ -1168,6 +1176,8 @@ fn config_from_env() -> Result<EnvConfig> {
                 cluster_endpoints,
                 username,
                 password,
+                sentinel_username,
+                sentinel_password,
                 db,
                 ttl,
                 io_timeout_secs,
@@ -2018,6 +2028,29 @@ fn test_redis_io_timeout_from_env() {
         let result = parse_with_timeout(Some(value));
         assert!(result.is_err(), "accepted Redis IO timeout {value:?}");
     }
+}
+
+#[test]
+#[serial(config_from_env)]
+fn test_redis_sentinel_credentials_from_env() {
+    let config = temp_env::with_vars(
+        [
+            (
+                "SCCACHE_REDIS_ENDPOINT",
+                Some("redis-sentinel://localhost/cache"),
+            ),
+            ("SCCACHE_REDIS_USERNAME", Some("user")),
+            ("SCCACHE_REDIS_PASSWORD", Some("passwd")),
+            ("SCCACHE_REDIS_SENTINEL_USERNAME", Some("sentinel_user")),
+            ("SCCACHE_REDIS_SENTINEL_PASSWORD", Some("sentinel_passwd")),
+        ],
+        config_from_env,
+    );
+    let redis = config.unwrap().cache.redis.unwrap();
+    assert_eq!(redis.username.as_deref(), Some("user"));
+    assert_eq!(redis.password.as_deref(), Some("passwd"));
+    assert_eq!(redis.sentinel_username.as_deref(), Some("sentinel_user"));
+    assert_eq!(redis.sentinel_password.as_deref(), Some("sentinel_passwd"));
 }
 
 #[test]
@@ -3269,6 +3302,8 @@ endpoint = "redis://127.0.0.1:6379"
 cluster_endpoints = "tcp://10.0.0.1:6379,redis://10.0.0.2:6379"
 username = "another_user"
 password = "new_passwd"
+sentinel_username = "sentinel_user"
+sentinel_password = "sentinel_passwd"
 db = 12
 expiration = 86400
 key_prefix = "/my/redis/cache"
@@ -3344,6 +3379,8 @@ key_prefix = "cosprefix"
                     cluster_endpoints: Some("tcp://10.0.0.1:6379,redis://10.0.0.2:6379".to_owned()),
                     username: Some("another_user".to_owned()),
                     password: Some("new_passwd".to_owned()),
+                    sentinel_username: Some("sentinel_user".to_owned()),
+                    sentinel_password: Some("sentinel_passwd".to_owned()),
                     db: 12,
                     ttl: 24 * 3600,
                     io_timeout_secs: None,

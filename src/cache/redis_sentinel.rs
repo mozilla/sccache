@@ -143,9 +143,16 @@ impl Default for SentinelBuilder {
 impl SentinelBuilder {
     pub(super) fn new(url: &str, config: &RedisCacheConfig) -> Result<Self> {
         let (sentinels, master_name) = parse_url(url)?;
+        let sentinel = connection_settings(
+            config.sentinel_username.as_deref(),
+            config.sentinel_password.as_deref(),
+        );
         let sentinels = sentinels
             .into_iter()
-            .map(IntoConnectionInfo::into_connection_info)
+            .map(|address| {
+                let info = address.into_connection_info()?;
+                Ok(info.set_redis_settings(sentinel.clone()))
+            })
             .collect::<RedisResult<_>>()?;
         let master = connection_settings(config.username.as_deref(), config.password.as_deref())
             .set_db(config.db.into());
@@ -758,6 +765,8 @@ mod test {
         let config = RedisCacheConfig {
             username: Some("user".to_owned()),
             password: Some("p@ss:/%41".to_owned()),
+            sentinel_username: Some("sentinel".to_owned()),
+            sentinel_password: Some("other".to_owned()),
             db: 3,
             ttl: 60,
             key_prefix: "prefix".to_owned(),
@@ -769,6 +778,8 @@ mod test {
         assert!(node.received("SELECT 3"));
         assert!(node.received("SET prefix/key value EX 60"));
         assert!(!sentinel.received("AUTH user p@ss:/%41"));
+        assert!(sentinel.received("AUTH sentinel other"));
+        assert!(!node.received("AUTH sentinel other"));
     }
 
     #[test]
