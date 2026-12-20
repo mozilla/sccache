@@ -598,13 +598,18 @@ fn strip_ansi_bytes(data: &[u8]) -> Vec<u8> {
                 while i < data.len() && (0x20..=0x2f).contains(&data[i]) {
                     i += 1;
                 }
-                if i < data.len() {
+                // The final byte is in 0x30..=0x7E. Any other byte is not part
+                // of the sequence and is kept, like in the CSI case.
+                if i < data.len() && (0x30..=0x7e).contains(&data[i]) {
                     i += 1;
                 }
             }
-            _ => {
+            0x30..=0x7e => {
                 // Single-character escape (e.g. ESC c). Drop the final byte.
                 i += 1;
+            }
+            _ => {
+                // Not a valid escape final; keep the byte.
             }
         }
     }
@@ -1616,7 +1621,6 @@ mod test {
             (b"caf\xe9\x1b", b"caf\xe9"),
             (b"caf\xe9\x1b[", b"caf\xe9"),
             (b"caf\xe9\x1b[31", b"caf\xe9"),
-            (b"\x1b[31\ncaf\xe9", b"\ncaf\xe9"),
             (b"\x1b[31\xe9", b"\xe9"),
             (b"caf\xe9\x1b]0;title", b"caf\xe9"),
             (b"caf\xe9\x1b]0;title\x1b", b"caf\xe9"),
@@ -1628,6 +1632,20 @@ mod test {
         for (input, expected) in cases {
             assert_eq!(strip_ansi_bytes(input), *expected, "input: {input:?}");
         }
+    }
+
+    #[test]
+    fn strip_ansi_bytes_nf_and_single_escapes_keep_invalid_final() {
+        // An nF escape whose final byte is outside 0x30..=0x7E keeps that byte.
+        assert_eq!(strip_ansi_bytes(b"\x1b(\ncaf\xe9"), b"\ncaf\xe9");
+        assert_eq!(strip_ansi_bytes(b"\x1b(\xe9"), b"\xe9");
+        // A byte after ESC outside 0x30..=0x7E is not a single-character escape.
+        assert_eq!(strip_ansi_bytes(b"\x1b\xe9"), b"\xe9");
+        assert_eq!(strip_ansi_bytes(b"a\x1b\nb"), b"a\nb");
+        // A following ESC still starts a new sequence.
+        assert_eq!(strip_ansi_bytes(b"\x1b(\x1b[0mcaf\xe9"), b"caf\xe9");
+        // Valid single-character escapes are still stripped.
+        assert_eq!(strip_ansi_bytes(b"\x1bccaf\xe9\x1b7"), b"caf\xe9");
     }
 
     #[test]
