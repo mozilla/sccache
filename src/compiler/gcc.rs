@@ -910,10 +910,14 @@ fn preprocess_cmd<F, T>(
         }
     }
 
+    // With `--offload-compress`, clang compresses the offload bundle that a HIP
+    // or CUDA `-E` writes, so the preprocessor output becomes binary data that
+    // sccache can't scan for includes (#2762). The flag only changes the
+    // compiled output, so it stays in the hash and the compile command.
     let common_args: Vec<&OsString> = parsed_args
         .common_args
         .iter()
-        .filter(|arg| !is_compile_only_arg(arg))
+        .filter(|arg| *arg != "--offload-compress")
         .collect();
     cmd.args(&parsed_args.preprocessor_args)
         .args(&parsed_args.dependency_args)
@@ -923,15 +927,6 @@ fn preprocess_cmd<F, T>(
         cmd.arg("--");
     }
     cmd.arg(&parsed_args.input).current_dir(cwd);
-}
-
-/// Whether `arg` only changes the compiled output, so the preprocessor
-/// command leaves it out. It stays in the hash and the compile command.
-fn is_compile_only_arg(arg: &OsStr) -> bool {
-    // With `--offload-compress`, clang compresses the offload bundle that a
-    // HIP or CUDA `-E` writes, so the preprocessor output becomes binary
-    // data that sccache can't scan for includes (#2762).
-    arg == "--offload-compress"
 }
 
 #[allow(clippy::too_many_arguments)]
