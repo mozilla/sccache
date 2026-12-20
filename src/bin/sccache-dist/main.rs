@@ -29,6 +29,7 @@ mod build;
 
 mod cmdline;
 mod startup;
+mod syslog;
 mod token_check;
 
 use cmdline::{AuthSubcommand, Command};
@@ -165,15 +166,25 @@ fn run(command: Command) -> Result<i32> {
             Ok(0)
         }
 
-        Command::Scheduler(scheduler_config::Config {
-            public_addr,
-            client_auth,
-            server_auth,
-        }) => {
-            if matches!(&server_auth, scheduler_config::ServerAuth::Insecure) {
-                warn!("Scheduler starting with DANGEROUSLY_INSECURE server authentication");
-            }
+        Command::Scheduler(config, syslog) => {
+            let scheduler_config::Config {
+                public_addr,
+                client_auth,
+                server_auth,
+            } = config;
+            let insecure = matches!(server_auth, scheduler_config::ServerAuth::Insecure);
+            let warn_insecure = || {
+                if insecure {
+                    warn!("Scheduler starting with DANGEROUSLY_INSECURE server authentication");
+                }
+            };
+            warn_insecure();
             startup::run(|notifier| {
+                // Daemonization closes inherited sockets. Send the warning to syslog
+                // only if it became the logger after that cleanup.
+                if syslog::init("sccache-scheduler", syslog) {
+                    warn_insecure();
+                }
                 let check_server_auth: dist::http::ServerAuthCheck = match server_auth {
                     scheduler_config::ServerAuth::Insecure => {
                         let token = INSECURE_DIST_SERVER_TOKEN;
@@ -234,15 +245,17 @@ fn run(command: Command) -> Result<i32> {
             })
         }
 
-        Command::Server(server_config::Config {
-            builder,
-            cache_dir,
-            public_addr,
-            bind_address,
-            scheduler_url,
-            scheduler_auth,
-            toolchain_cache_size,
-        }) => {
+        Command::Server(config, syslog) => {
+            syslog::init("sccache-buildserver", syslog);
+            let server_config::Config {
+                builder,
+                cache_dir,
+                public_addr,
+                bind_address,
+                scheduler_url,
+                scheduler_auth,
+                toolchain_cache_size,
+            } = config;
             let builder: Box<dyn dist::BuilderIncoming> = match builder {
                 #[cfg(not(target_os = "freebsd"))]
                 server_config::BuilderType::Docker => {
