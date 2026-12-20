@@ -863,6 +863,10 @@ fn run_sccache_command_tests(compiler: Compiler, tempdir: &Path, preprocessor_ca
                 version_output
             ),
         };
+        // Clang 16 started loading `<driver>.cfg` from the config directories.
+        if !is_appleclang && major >= 16 {
+            test_clang_config_dir_not_cached(compiler.clone(), tempdir);
+        }
         test_clang_cache_whitespace_normalization(
             compiler,
             tempdir,
@@ -1842,6 +1846,41 @@ fn test_clang_multicall(compiler: Compiler, tempdir: &Path) {
         .success();
 }
 
+fn test_clang_config_dir_not_cached(compiler: Compiler, tempdir: &Path) {
+    let Compiler {
+        name,
+        exe,
+        env_vars,
+    } = compiler;
+    println!("test_clang_config_dir_not_cached: {}", name);
+    copy_to_tempdir(&[INPUT], tempdir);
+    let cfg_dir = tempdir.join("clang-cfg");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    // clang loads `<driver>.cfg` from the directory; sccache can't see its
+    // contents, so the compile must not be cached.
+    fs::write(
+        cfg_dir.join(format!("{name}.cfg")),
+        "-fno-asynchronous-unwind-tables\n",
+    )
+    .unwrap();
+    let mut user_dir = OsString::from("--config-user-dir=");
+    user_dir.push(&cfg_dir);
+
+    zero_stats();
+    sccache_command()
+        .args(compile_cmdline(name, &exe, INPUT, OUTPUT, vec![user_dir]))
+        .current_dir(tempdir)
+        .envs(env_vars)
+        .assert()
+        .success();
+    get_stats(|info| {
+        assert_eq!(1, info.stats.compile_requests);
+        assert_eq!(0, info.stats.cache_hits.all());
+        assert_eq!(0, info.stats.cache_misses.all());
+        assert_eq!(Some(&1), info.stats.not_cached.get("--config-user-dir"));
+    });
+}
+
 fn test_clang_cache_whitespace_normalization(
     compiler: Compiler,
     tempdir: &Path,
@@ -2197,6 +2236,107 @@ fn test_assembler_affects_cache(preprocessor_cache_mode: bool) {
     compile(&wrapper_first, 0);
     // Back to the assembler the cache was populated with.
     compile(&path, 1);
+    stop_local_daemon();
+}
+
+#[test_case(true ; "with preprocessor cache")]
+#[test_case(false ; "without preprocessor cache")]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn test_clang_assembler_probed_on_demand(preprocessor_cache_mode: bool) {
+    use fs_err::os::unix::fs::OpenOptionsExt;
+
+    harness::init_test_logging();
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache_system_test")
+        .tempdir()
+        .unwrap();
+
+    let compiler = match find_compilers().into_iter().find(|c| c.name == "clang") {
+        Some(compiler) => compiler,
+        None => {
+            warn!("No clang found, skipping test");
+            return;
+        }
+    };
+    let assembler = match which("as") {
+        Ok(assembler) => assembler,
+        Err(_) => {
+            warn!("No assembler found, skipping test");
+            return;
+        }
+    };
+
+    // An assembler that notes every time it is asked for its version, which
+    // only the probe does.
+    let bindir = tempdir.path().join("bin");
+    let probes = tempdir.path().join("probes");
+    fs::create_dir_all(&bindir).unwrap();
+    let mut wrapper = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o777)
+        .open(bindir.join("as"))
+        .unwrap();
+    writeln!(
+        wrapper,
+        "#!/bin/sh\nfor arg in \"$@\"; do [ \"$arg\" = --version ] && echo >> '{}'; done\nexec {} \"$@\"",
+        probes.display(),
+        assembler.display()
+    )
+    .unwrap();
+    drop(wrapper);
+    let probe_count = || {
+        fs::read_to_string(&probes)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+
+    copy_to_tempdir(&[INPUT], tempdir.path());
+    let sccache_cfg = sccache_client_cfg(tempdir.path(), preprocessor_cache_mode);
+    write_json_cfg(tempdir.path(), "sccache-cfg.json", &sccache_cfg);
+    let cached_cfg = tempdir.path().join("sccache-cached-cfg");
+
+    // Clang looks next to itself before PATH, but COMPILER_PATH comes first.
+    let compile = |wrapped: bool, extra_args: Vec<OsString>, expected_hits: u64| {
+        zero_stats();
+        fs::remove_file(tempdir.path().join(OUTPUT)).ok();
+        let mut cmd = sccache_command();
+        if wrapped {
+            cmd.env("COMPILER_PATH", &bindir);
+        }
+        cmd.args(compile_cmdline(
+            compiler.name,
+            &compiler.exe,
+            INPUT,
+            OUTPUT,
+            extra_args,
+        ))
+        .current_dir(tempdir.path())
+        .assert()
+        .success();
+        get_stats(move |info| {
+            assert_eq!(expected_hits, info.stats.cache_hits.all());
+            assert_eq!(1 - expected_hits, info.stats.cache_misses.all());
+        });
+    };
+    let external = || vec![OsString::from("-fno-integrated-as")];
+
+    stop_local_daemon();
+    start_local_daemon(&tempdir.path().join("sccache-cfg.json"), &cached_cfg);
+    // The integrated assembler is the default, and it needs no probing.
+    compile(true, Vec::new(), 0);
+    assert_eq!(0, probe_count());
+    compile(true, external(), 0);
+    assert_eq!(1, probe_count());
+    // The server keeps what it found for the next compilations.
+    compile(true, external(), 1);
+    assert_eq!(1, probe_count());
+
+    // A different assembler still makes a different key.
+    stop_local_daemon();
+    start_local_daemon(&tempdir.path().join("sccache-cfg.json"), &cached_cfg);
+    compile(false, external(), 0);
     stop_local_daemon();
 }
 
@@ -2710,6 +2850,151 @@ fn test_basedirs_preprocessor_cache_checks_own_tree() {
     stop_local_daemon();
 }
 
+const DEPFILE_SOURCE: &str =
+    "#include \"cfg.h\"\nint size_of_s(void) { return sizeof(struct S); }\n";
+const DEPFILE_HEADER: &str = "struct S { int a; };\n";
+
+// Preprocessor cache mode refuses to record files modified during the
+// compilation, and would not store an entry at all otherwise.
+#[cfg(unix)]
+fn write_backdated(path: &Path, contents: &str) {
+    let backdated =
+        filetime::FileTime::from_system_time(SystemTime::now() - Duration::from_secs(10));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, contents).unwrap();
+    filetime::set_file_times(path, backdated, backdated).unwrap();
+}
+
+/// Compiles `dir/main.c` with `-MD` and returns the dependency file.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn compile_with_depfile(compiler: &Compiler, dir: &Path, include: &Path) -> String {
+    sccache_command()
+        .args(compile_cmdline(
+            compiler.name,
+            &compiler.exe,
+            "main.c",
+            "main.o",
+            vec![
+                OsString::from(format!("-I{}", include.display())),
+                "-MD".into(),
+                "-MF".into(),
+                "main.d".into(),
+            ],
+        ))
+        .current_dir(dir)
+        .envs(compiler.env_vars.clone())
+        .assert()
+        .success();
+    fs::read_to_string(dir.join("main.d")).unwrap()
+}
+
+/// A dependency file restored from an entry another checkout stored names this
+/// checkout's files, not the other one's. A checkout whose root make would have
+/// to escape compiles instead and gets the compiler's dependency file.
+#[test_case("treeb", "treeb", 1 ; "plain root")]
+#[test_case("tree b", "tree\\ b", 0 ; "root needing escaping")]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn test_basedirs_depfile_names_own_tree(name_b: &str, escaped_b: &str, hits: u64) {
+    harness::init_test_logging();
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache_system_test")
+        .tempdir()
+        .unwrap();
+
+    let Some(compiler) = find_gcc_or_clang() else {
+        return;
+    };
+
+    let trees: Vec<PathBuf> = ["treea", name_b]
+        .iter()
+        .map(|name| tempdir.path().join(name))
+        .collect();
+    for tree in &trees {
+        write_backdated(&tree.join("inc").join("cfg.h"), DEPFILE_HEADER);
+        write_backdated(&tree.join("main.c"), DEPFILE_SOURCE);
+    }
+
+    let mut sccache_cfg = sccache_client_cfg(tempdir.path(), true);
+    sccache_cfg.basedirs = trees
+        .iter()
+        .map(|tree| tree.to_str().unwrap().to_string())
+        .collect();
+    restart_local_daemon_with(tempdir.path(), &sccache_cfg);
+    zero_stats();
+
+    let compile = |tree: &Path| compile_with_depfile(&compiler, tree, &tree.join("inc"));
+
+    let depfile_a = compile(&trees[0]);
+    let header_a = trees[0].join("inc").join("cfg.h");
+    assert!(
+        depfile_a.contains(header_a.to_str().unwrap()),
+        "{depfile_a}"
+    );
+
+    // With a plain root, a preprocessor cache hit, which restores the
+    // dependency file from the cache.
+    let depfile_b = compile(&trees[1]);
+    get_stats(move |info| {
+        assert_eq!(hits, info.stats.cache_hits.all());
+        assert_eq!(2 - hits, info.stats.cache_misses.all());
+    });
+    assert_eq!(depfile_b, depfile_a.replace("treea", escaped_b));
+
+    stop_local_daemon();
+}
+
+/// A compilation outside every basedir has no tree root to put back into a
+/// dependency file stored from a tree, so a hit on such an entry is compiled
+/// instead.
+#[test]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn test_basedirs_depfile_outside_basedirs() {
+    harness::init_test_logging();
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache_system_test")
+        .tempdir()
+        .unwrap();
+
+    let Some(compiler) = find_gcc_or_clang() else {
+        return;
+    };
+
+    let tree = tempdir.path().join("tree");
+    let outside = tempdir.path().join("outside");
+    let include = tree.join("inc");
+    let header = include.join("cfg.h");
+    write_backdated(&header, DEPFILE_HEADER);
+    write_backdated(&tree.join("main.c"), DEPFILE_SOURCE);
+    write_backdated(&outside.join("main.c"), DEPFILE_SOURCE);
+
+    let mut sccache_cfg = sccache_client_cfg(tempdir.path(), true);
+    sccache_cfg.basedirs = vec![tree.to_str().unwrap().to_string()];
+    restart_local_daemon_with(tempdir.path(), &sccache_cfg);
+    zero_stats();
+
+    // Both include the tree's header, so they share an object.
+    let compile = |dir: &Path| compile_with_depfile(&compiler, dir, &include);
+
+    compile(&tree);
+    // Preprocessed locally: a hit, with the dependency file from the compiler.
+    compile(&outside);
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_hits.all());
+        assert_eq!(1, info.stats.cache_misses.all());
+    });
+    // A preprocessor cache hit, whose dependency file cannot be restored here.
+    fs::remove_file(outside.join("main.d")).unwrap();
+    let depfile = compile(&outside);
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_hits.all());
+        assert_eq!(2, info.stats.cache_misses.all());
+    });
+    assert!(depfile.contains(header.to_str().unwrap()), "{depfile:?}");
+    assert!(!depfile.contains('\0'), "{depfile:?}");
+
+    stop_local_daemon();
+}
+
 /// A header read from a basedir other than the source's, here an out-of-source
 /// build tree, must be checked where the compiler found it, even when the
 /// source's basedir holds a file of the same name at the same relative path.
@@ -2879,15 +3164,125 @@ fn test_basedirs_from_compile_env(preprocessor_cache_mode: bool) {
     stop_local_daemon();
 }
 
+/// With `SCCACHE_BASEDIRS_GIT_ROOT` a source file that expands `__FILE__` is shared between
+/// checkouts, also when built outside of them, and its dependency file names the files of the
+/// checkout it is restored in. Preprocessor cache mode keeps entries per checkout, so it doesn't
+/// miss a header that only one of them has, and apart from those made with the option off.
+#[test]
+#[cfg(unix)]
+fn test_basedirs_git_root() {
+    let Some(compiler) = find_gcc_or_clang() else {
+        return;
+    };
+    let tempdir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tempdir.path()).unwrap();
+    restart_local_daemon_with(&root, &sccache_client_cfg(&root, true));
+    for checkout in ["a", "b", "c"] {
+        let dir = root.join(checkout);
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        write_backdated(
+            &dir.join("main.c"),
+            "#include \"h.h\"\nconst char *file = __FILE__;\n",
+        );
+        write_backdated(&dir.join("inc/h.h"), "int x;\n");
+    }
+    // Found before inc/h.h, as the source's own directory is searched first.
+    write_backdated(&root.join("c/h.h"), "int y;\n");
+
+    let compile_with = |checkout: &str, git_root: &str| {
+        let dir = root.join(checkout);
+        sccache_command()
+            .args(compile_cmdline(
+                compiler.name,
+                &compiler.exe,
+                dir.join("main.c").to_str().unwrap(),
+                "main.o",
+                vec![
+                    OsString::from(format!("-I{}", dir.join("inc").display())),
+                    "-MD".into(),
+                    "-MF".into(),
+                    dir.join("main.d").into(),
+                ],
+            ))
+            .current_dir(&root)
+            .env("SCCACHE_CONF", root.join("sccache-cfg.json"))
+            .env("SCCACHE_BASEDIRS_GIT_ROOT", git_root)
+            .assert()
+            .success();
+    };
+    let compile = |checkout: &str| compile_with(checkout, "true");
+    let stats = |hits, misses, direct_hits, direct_misses| {
+        get_stats(move |info| {
+            assert_eq!(hits, info.stats.cache_hits.all());
+            assert_eq!(misses, info.stats.cache_misses.all());
+            assert_eq!(direct_hits, info.stats.direct_cache_hits.all());
+            assert_eq!(direct_misses, info.stats.direct_cache_misses.all());
+        });
+    };
+    zero_stats();
+    compile("a");
+    compile("b");
+    stats(1, 1, 0, 2);
+    compile("c");
+    stats(1, 2, 0, 3);
+    compile("a");
+    stats(2, 2, 1, 3);
+    // A preprocessor cache hit restores the dependency file a stored with its object, naming b's
+    // files.
+    compile("b");
+    stats(3, 2, 2, 3);
+    let depfile = fs::read_to_string(root.join("b/main.d")).unwrap();
+    assert!(
+        depfile.contains(root.join("b/inc/h.h").to_str().unwrap())
+            && !depfile.contains(root.join("a").to_str().unwrap()),
+        "{depfile}"
+    );
+    // Turned off, b's entry no longer hands back the object a built.
+    compile_with("b", "false");
+    stats(3, 3, 2, 4);
+
+    stop_local_daemon();
+}
+
 #[test]
 fn test_stats_no_server() {
     // Ensure there's no existing sccache server running.
     stop_local_daemon();
     get_stats(|_| {});
+    // The text output says the zeros come from no server, not a live one.
+    sccache_command()
+        .arg("--show-stats")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("no server responded"))
+        .stdout(predicate::str::contains("no server responded").not());
     assert!(
         !stop_local_daemon(),
         "Server shouldn't be running after --show-stats"
     );
+}
+
+#[test]
+fn test_stats_text_live_server_with_no_requests() {
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache_system_test")
+        .tempdir()
+        .unwrap();
+    stop_local_daemon();
+    let sccache_cfg = sccache_client_cfg(tempdir.path(), false);
+    write_json_cfg(tempdir.path(), "sccache-cfg.json", &sccache_cfg);
+    start_local_daemon(
+        &tempdir.path().join("sccache-cfg.json"),
+        &tempdir.path().join("sccache-cached-cfg"),
+    );
+    // A running server with zero requests is reported without the note.
+    sccache_command()
+        .arg("--show-stats")
+        .assert()
+        .success()
+        .stdout(predicate::str::is_match(r"Compile requests\s+0\n").unwrap())
+        .stderr(predicate::str::contains("no server responded").not());
+    stop_local_daemon();
 }
 
 #[test_case(true ; "with preprocessor cache")]

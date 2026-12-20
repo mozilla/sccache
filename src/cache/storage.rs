@@ -217,6 +217,32 @@ pub(in crate::cache) fn decode_remote_cache_read(
     }
 }
 
+/// Maps the result of writing `.sccache_check` to the cache mode.
+///
+/// A rate-limited write means the credentials allow writing: the backend
+/// refused this request because of how often the object is written, which
+/// happens when many clients start at once and all write the same check
+/// object (GCS allows about one write per second to one object). Falling back
+/// to read-only would turn every miss of the build into a write error.
+#[cfg(any_cache_remote)]
+pub(in crate::cache) fn decode_remote_write_check<T>(result: opendal::Result<T>) -> CacheMode {
+    use opendal::ErrorKind;
+
+    match result {
+        Ok(_) => CacheMode::ReadWrite,
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => CacheMode::ReadWrite,
+        Err(err) if err.kind() == ErrorKind::RateLimited => {
+            eprintln!("cache storage write check: {err:?}, assuming the storage is writable");
+            CacheMode::ReadWrite
+        }
+        // Tolerate all other write errors because we can do read at least.
+        Err(err) => {
+            eprintln!("storage write check failed: {err:?}");
+            CacheMode::ReadOnly
+        }
+    }
+}
+
 /// Implement storage for operator.
 #[cfg(any_cache_remote)]
 #[async_trait]
@@ -276,21 +302,7 @@ impl CacheStorage for RemoteStorage {
             return Ok(mode);
         }
 
-        let can_write = match self.operator.write(path, "Hello, World!").await {
-            Ok(_) => true,
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => true,
-            // Tolerate all other write errors because we can do read at least.
-            Err(err) => {
-                eprintln!("storage write check failed: {err:?}");
-                false
-            }
-        };
-
-        let mode = if can_write {
-            CacheMode::ReadWrite
-        } else {
-            CacheMode::ReadOnly
-        };
+        let mode = decode_remote_write_check(self.operator.write(path, "Hello, World!").await);
 
         debug!("storage check result: {mode:?}");
 
@@ -409,6 +421,29 @@ mod test {
                 error.downcast_ref::<Error>().map(Error::kind),
                 Some(ErrorKind::Unexpected)
             );
+        }
+
+        #[test]
+        fn write_check_treats_rate_limit_as_writable() {
+            for kind in [ErrorKind::RateLimited, ErrorKind::AlreadyExists] {
+                assert_eq!(
+                    decode_remote_write_check::<()>(Err(Error::new(kind, "injected"))),
+                    CacheMode::ReadWrite,
+                    "{kind:?}"
+                );
+            }
+            assert_eq!(decode_remote_write_check(Ok(())), CacheMode::ReadWrite);
+        }
+
+        #[test]
+        fn write_check_falls_back_to_read_only_on_other_errors() {
+            for kind in [ErrorKind::PermissionDenied, ErrorKind::Unexpected] {
+                assert_eq!(
+                    decode_remote_write_check::<()>(Err(Error::new(kind, "injected"))),
+                    CacheMode::ReadOnly,
+                    "{kind:?}"
+                );
+            }
         }
     }
 }

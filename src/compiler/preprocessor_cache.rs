@@ -38,7 +38,7 @@ use crate::{
     config::PreprocessorCacheModeConfig,
     util::{
         Digest, HashToDigest, MetadataCtimeExt, TimeMacroFinder, Timestamp, basedir_prefix_len,
-        decode_path, encode_path, strip_basedirs,
+        decode_path, encode_path, replace_basedirs, strip_basedirs,
     },
 };
 
@@ -450,6 +450,7 @@ pub fn preprocessor_cache_entry_hash_key(
     multiarch: bool,
     config: PreprocessorCacheModeConfig,
     basedirs: &[Vec<u8>],
+    git_root: bool,
 ) -> anyhow::Result<Option<String>> {
     // If you change any of the inputs to the hash, you should change `FORMAT_VERSION`.
     let mut m = Digest::new();
@@ -463,6 +464,10 @@ pub fn preprocessor_cache_entry_hash_key(
     // missed the code only one architecture sees: don't reuse those entries.
     if multiarch {
         m.update(b"multiarch-per-pass");
+    }
+    // An entry hands back the object key, which leaves the git root out only when this is set.
+    if git_root {
+        m.update(b"basedirs-git-root");
     }
     hash_arguments(&mut m, arguments, basedirs);
     for hash in extra_hashes {
@@ -766,6 +771,56 @@ pub fn compilation_tree_root(
     Ok(None)
 }
 
+/// Stands for the tree root in a dependency file stored in the cache. A NUL
+/// cannot occur in a path, so this never collides with one.
+const DEPFILE_ROOT_MARKER: &[u8] = b"\0SCCACHE_BASEDIR\0";
+
+/// Replace `tree_root` in a dependency file with a marker, so that a checkout
+/// restoring it from the cache can put its own root back.
+pub fn mangle_depfile<'a>(depfile: &'a [u8], tree_root: &Path) -> std::io::Result<Cow<'a, [u8]>> {
+    let root = comparable_dir(tree_root)?;
+    Ok(replace_basedirs(
+        depfile,
+        std::slice::from_ref(&root),
+        DEPFILE_ROOT_MARKER,
+    ))
+}
+
+/// Undo [`mangle_depfile`] for a compilation in `tree_root`. `None` if the
+/// dependency file names a tree root but the compilation has none, or has one
+/// that make would need escaped: the escaping differs between compilers, so
+/// leave writing it to the compiler.
+pub fn unmangle_depfile<'a>(
+    depfile: &'a [u8],
+    tree_root: Option<&Path>,
+) -> std::io::Result<Option<Cow<'a, [u8]>>> {
+    if memchr::memmem::find(depfile, DEPFILE_ROOT_MARKER).is_none() {
+        return Ok(Some(Cow::Borrowed(depfile)));
+    }
+    let Some(tree_root) = tree_root else {
+        return Ok(None);
+    };
+    // Not encode_dir(), whose separator is for comparing: this one is written
+    // out and must match the rest of the path on Windows.
+    let mut root = vec![];
+    encode_path(&mut root, tree_root)?;
+    if !matches!(root.last(), Some(b'/') | Some(b'\\')) {
+        root.extend_from_slice(std::path::MAIN_SEPARATOR_STR.as_bytes());
+    }
+    if root.iter().any(|b| b" \t#$".contains(b)) {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(depfile.len());
+    let mut rest = depfile;
+    while let Some(pos) = memchr::memmem::find(rest, DEPFILE_ROOT_MARKER) {
+        out.extend_from_slice(&rest[..pos]);
+        out.extend_from_slice(&root);
+        rest = &rest[pos + DEPFILE_ROOT_MARKER.len()..];
+    }
+    out.extend_from_slice(rest);
+    Ok(Some(Cow::Owned(out)))
+}
+
 /// Encode `path` with a trailing separator, the way basedirs are spelled so
 /// that they only match whole path components.
 fn encode_dir(path: &Path) -> std::io::Result<Vec<u8>> {
@@ -904,6 +959,26 @@ mod test {
     }
 
     #[test]
+    fn test_find_time_macros_time_prefix_without_macro() {
+        let buf = b"__TIMEZONE__ __TIMESTAMP_ __TIME_ __DATE_ __TIME";
+        let finder = Digest::reader_sync_time_macros(buf.as_slice()).unwrap().1;
+        assert!(!finder.found_time_macros());
+
+        // The macros are still found after such near misses.
+        let buf = b"__TIMEZONE__ __TIMESTAMP_ __TIMESTAMP__ __TIME_ __TIME__";
+        let finder = Digest::reader_sync_time_macros(buf.as_slice()).unwrap().1;
+        assert!(finder.found_time());
+        assert!(finder.found_timestamp());
+        assert!(!finder.found_date());
+
+        for buf in [&b"__TIME__TIMESTAMP__"[..], b"__TIMESTAMP__TIME__"] {
+            let finder = Digest::reader_sync_time_macros(buf).unwrap().1;
+            assert!(finder.found_time());
+            assert!(finder.found_timestamp());
+        }
+    }
+
+    #[test]
     fn test_find_time_macros_large_file_no_match() {
         let buf = vec![0; HASH_BUFFER_SIZE * 2];
         let finder = Digest::reader_sync_time_macros(buf.as_slice()).unwrap().1;
@@ -1012,6 +1087,79 @@ mod test {
         return crate::util::normalize_win_path(&bytes);
         #[cfg(not(target_os = "windows"))]
         bytes
+    }
+
+    /// A dependency file written in one checkout names the other checkout's
+    /// files once restored there.
+    #[test]
+    fn test_depfile_moves_between_trees() {
+        let tree_a = std::env::temp_dir().join("tree_a");
+        let tree_b = std::env::temp_dir().join("tree_b");
+        let depfile = |tree: &Path| {
+            let (a, b) = (
+                tree.join("src").join("foo.c"),
+                tree.join("inc").join("foo.h"),
+            );
+            format!("foo.o: {} \\\n  {}\n", a.display(), b.display()).into_bytes()
+        };
+
+        let original = depfile(&tree_a);
+        let mangled = mangle_depfile(&original, &tree_a).unwrap();
+        let root = format!("{}{}", tree_a.display(), std::path::MAIN_SEPARATOR);
+        assert!(memchr::memmem::find(&mangled, root.as_bytes()).is_none());
+
+        let restored = unmangle_depfile(&mangled, Some(&tree_b)).unwrap().unwrap();
+        assert_eq!(&*restored, &depfile(&tree_b)[..]);
+    }
+
+    /// Only a path starting with the tree root is rewritten, not one that
+    /// merely contains it.
+    #[test]
+    fn test_depfile_root_only_at_path_start() {
+        let tree = std::env::temp_dir().join("tree");
+        let elsewhere = format!("../build{}", tree.join("foo.h").display());
+        let depfile = format!("foo.o: {} {elsewhere}\n", tree.join("foo.c").display());
+
+        let mangled = mangle_depfile(depfile.as_bytes(), &tree).unwrap();
+        let expected = format!(
+            "foo.o: {}foo.c {elsewhere}\n",
+            String::from_utf8_lossy(DEPFILE_ROOT_MARKER),
+        );
+        assert_eq!(&*mangled, expected.as_bytes());
+    }
+
+    /// A dependency file that names no tree root is restored as is, and one
+    /// that does cannot be restored outside every basedir.
+    #[test]
+    fn test_unmangle_depfile_without_root() {
+        let tree = std::env::temp_dir().join("tree");
+        let plain = b"foo.o: /usr/include/stdio.h foo.c\n";
+        assert!(matches!(
+            unmangle_depfile(plain, None).unwrap(),
+            Some(Cow::Borrowed(d)) if d == plain
+        ));
+        assert!(matches!(
+            unmangle_depfile(plain, Some(&tree)).unwrap(),
+            Some(Cow::Borrowed(d)) if d == plain
+        ));
+
+        let depfile = format!("foo.o: {}\n", tree.join("foo.c").display());
+        let mangled = mangle_depfile(depfile.as_bytes(), &tree).unwrap();
+        assert!(unmangle_depfile(&mangled, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_unmangle_depfile_root_needing_escaping() {
+        let tree_a = std::env::temp_dir().join("tree_a");
+        let depfile = format!("foo.o: {}\n", tree_a.join("foo.c").display());
+        let mangled = mangle_depfile(depfile.as_bytes(), &tree_a).unwrap();
+        for name in ["tree b", "tree\tb", "tree#b", "tree$b"] {
+            let tree_b = std::env::temp_dir().join(name);
+            assert!(
+                unmangle_depfile(&mangled, Some(&tree_b)).unwrap().is_none(),
+                "{name}"
+            );
+        }
     }
 
     fn contents_digest(path: &Path) -> String {
@@ -1253,6 +1401,7 @@ mod test {
         env_vars: &'a [(OsString, OsString)],
         multiarch: bool,
         basedirs: &'a [Vec<u8>],
+        git_root: bool,
     }
 
     impl EntryKey<'_> {
@@ -1270,6 +1419,7 @@ mod test {
                 self.multiarch,
                 PreprocessorCacheModeConfig::activated(),
                 self.basedirs,
+                self.git_root,
             )
             .unwrap()
             .expect("no time macros in the input")
@@ -1370,6 +1520,7 @@ mod test {
                 false,
                 config,
                 &[],
+                false,
             )
             .unwrap()
             .unwrap()
@@ -1470,6 +1621,24 @@ mod test {
 
         let fat = ["-arch", "x86_64", "-arch", "arm64"];
         assert_ne!(key(&fat, true), key(&fat, false));
+    }
+
+    #[test]
+    fn test_preprocessor_cache_entry_hash_key_git_root() {
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("test.c");
+        std::fs::write(&file, b"int main() { return 0; }").unwrap();
+        let key = |git_root| {
+            EntryKey {
+                git_root,
+                ..Default::default()
+            }
+            .of(&file)
+        };
+
+        assert_ne!(key(true), key(false));
     }
 
     #[test]

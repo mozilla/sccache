@@ -82,7 +82,8 @@ jobs:
           - os: ubuntu-22.04
             rustc: beta
           - os: ubuntu-22.04
-            rustc: nightly
+            # Pinned like S390X_MUSL_NIGHTLY below, for the same reason.
+            rustc: nightly-2026-12-17
             allow_failure: true
             extra_args: --features=unstable
           - os: ubuntu-22.04
@@ -109,7 +110,8 @@ jobs:
             extra_desc: cuda12.8
           - os: windows-2022
             cuda: "12.8"
-            rustc: nightly
+            # Pinned like S390X_MUSL_NIGHTLY below, for the same reason.
+            rustc: nightly-2026-12-17
             allow_failure: true
             extra_args: --features=unstable
             notest_cuda_compilers: clang++
@@ -320,6 +322,10 @@ jobs:
       # targets the runner can execute, since the profile comes from running
       # sccache. Pull requests keep the plain build.
       PGO: ${{ matrix.pgo && (startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main') }}
+      # The nightly building s390x-musl with -Zbuild-std. Pinned since
+      # nightly-2026-12-18 rejects opendal-core (E0477,
+      # rust-lang/rust#167796); move it forward once that is fixed.
+      S390X_MUSL_NIGHTLY: nightly-2026-12-17
     strategy:
       fail-fast: false
       matrix:
@@ -402,12 +408,12 @@ jobs:
         if: ${{ matrix.target == 's390x-unknown-linux-musl' }}
         run: |
           # Remove corrupted nightly toolchain if it exists
-          rustup toolchain uninstall nightly || true
+          rustup toolchain uninstall "$S390X_MUSL_NIGHTLY" || true
           # Clean up any leftover files
           rm -rf ~/.rustup/toolchains/nightly-* || true
           # Install fresh nightly with minimal profile
-          rustup toolchain install nightly --profile minimal
-          rustup component add rust-src --toolchain nightly
+          rustup toolchain install "$S390X_MUSL_NIGHTLY" --profile minimal
+          rustup component add rust-src --toolchain "$S390X_MUSL_NIGHTLY"
 
       - name: fix build openssl error on s390x
         if: ${{  matrix.target  == 's390x-unknown-linux-musl' }}
@@ -419,7 +425,7 @@ jobs:
 
       - name: Build (s390x-musl with build-std)
         if: ${{ matrix.target == 's390x-unknown-linux-musl' }}
-        run: cargo +nightly build --locked --release --bin ${{ matrix.binary || 'sccache' }} --target ${{ matrix.target }} --features=openssl/vendored ${{ matrix.extra_args }} -Zbuild-std
+        run: cargo "+$S390X_MUSL_NIGHTLY" build --locked --release --bin ${{ matrix.binary || 'sccache' }} --target ${{ matrix.target }} --features=openssl/vendored ${{ matrix.extra_args }} -Zbuild-std
         env:
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx_deployment_target }}
           DEVELOPER_DIR: ${{ matrix.developer_dir }}

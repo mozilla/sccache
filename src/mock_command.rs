@@ -313,7 +313,7 @@ impl RunCommand for AsyncCommand {
         self
     }
     async fn spawn(&mut self) -> Result<Child> {
-        let mut inner = self.inner.take().unwrap();
+        let mut inner = self.inner.take().expect("a command is only spawned once");
         // The token rate-limits our children, independently of sharing the pool.
         let mut token = self.jobserver.acquire().await?;
         // If the build that asked for this compile named its jobserver by
@@ -470,7 +470,9 @@ impl CommandChild for MockChild {
     }
 
     async fn wait(mut self) -> io::Result<ExitStatus> {
-        self.wait_result.take().unwrap()
+        self.wait_result
+            .take()
+            .expect("MockChild constructors always set a wait result")
     }
 
     async fn wait_with_output(self) -> io::Result<Output> {
@@ -481,11 +483,13 @@ impl CommandChild for MockChild {
             ..
         } = self;
 
-        wait_result.unwrap().map(|status| Output {
-            status,
-            stdout: stdout.map(|c| c.into_inner()).unwrap_or_else(Vec::new),
-            stderr: stderr.map(|c| c.into_inner()).unwrap_or_else(Vec::new),
-        })
+        wait_result
+            .expect("MockChild constructors always set a wait result")
+            .map(|status| Output {
+                status,
+                stdout: stdout.map(|c| c.into_inner()).unwrap_or_else(Vec::new),
+                stderr: stderr.map(|c| c.into_inner()).unwrap_or_else(Vec::new),
+            })
     }
 }
 
@@ -577,7 +581,11 @@ impl RunCommand for MockCommand {
         self
     }
     async fn spawn(&mut self) -> Result<MockChild> {
-        match self.child.take().unwrap() {
+        match self
+            .child
+            .take()
+            .expect("a mock command is only spawned once")
+        {
             ChildOrCall::Child(c) => c,
             ChildOrCall::Call(f) => f(self),
         }
@@ -650,7 +658,9 @@ impl<T: CommandCreator + 'static + Send> CommandCreatorSync for Arc<Mutex<T>> {
     }
 
     fn new_command_sync<S: AsRef<OsStr>>(&mut self, program: S) -> T::Cmd {
-        self.lock().unwrap().new_command(program)
+        self.lock()
+            .expect("command creator lock poisoned")
+            .new_command(program)
     }
 }
 

@@ -383,6 +383,12 @@ basedirs = ["/home/user/project"]
 basedirs = ["/home/user/project", "/home/user/workspace"]
 ```
 
+### Sharing the cache between git worktrees
+
+Instead of listing every worktree, sccache can strip the root of the one each C or C++ source file is in: the nearest directory above it holding `.git`, without running git. This is off by default; set `SCCACHE_BASEDIRS_GIT_ROOT=true` to turn it on.
+
+[Preprocessor cache mode](docs/Local.md) keeps its entries per worktree, as it does not notice a header that only one worktree has: the first build of a C or C++ file in a new worktree runs the preprocessor, and then gets the object another worktree built.
+
 ---
 
 Known Caveats
@@ -394,7 +400,7 @@ Known Caveats
 
 ### Rust
 
-* Crates that invoke the system linker cannot be cached. This includes `bin`, `dylib`, `cdylib`, and `proc-macro` crates. You may be able to improve compilation time of large `bin` crates by converting them to a `lib` crate with a thin `bin` wrapper.
+* Crates that invoke the system linker cannot be cached. This includes `bin`, `dylib`, `cdylib`, and `proc-macro` crates; `SCCACHE_CACHE_PROC_MACROS=1` caches `proc-macro` crates, see [Rust caveats](docs/Rust.md). You may be able to improve compilation time of large `bin` crates by converting them to a `lib` crate with a thin `bin` wrapper.
 * Incrementally compiled crates are not cached by default. In the debug profile Cargo uses incremental compilation for workspace members and path dependencies. [You can disable incremental compilation.](https://doc.rust-lang.org/cargo/reference/profiles.html#incremental) sccache exits with an error if `CARGO_INCREMENTAL=1` is set; `SCCACHE_ALLOW_INCREMENTAL=1` lets the build proceed, leaving only those crates uncached, and `SCCACHE_ALLOW_INCREMENTAL=cache` caches them too.
 
 [More details on Rust caveats](/docs/Rust.md)

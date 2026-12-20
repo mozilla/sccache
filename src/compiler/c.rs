@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::cache::{FileObjectSource, Storage};
+use crate::compiler::basedirs::{compile_basedirs, compile_uses_git_root, with_worktree_root};
 use crate::compiler::preprocessor_cache::{
     compilation_tree_root, preprocessor_cache_entry_hash_key, time_macro_adjusted_digest,
 };
@@ -22,7 +23,7 @@ use crate::compiler::{
 };
 #[cfg(feature = "dist-client")]
 use crate::compiler::{DistPackagers, NoopOutputsRewriter};
-use crate::config::{PreprocessorCacheModeConfig, compile_basedirs};
+use crate::config::PreprocessorCacheModeConfig;
 use crate::dist;
 #[cfg(feature = "dist-client")]
 use crate::dist::pkg;
@@ -166,6 +167,7 @@ struct CCompilation<I: CCompilerImpl> {
     compiler: I,
     cwd: PathBuf,
     env_vars: Vec<(OsString, OsString)>,
+    tree_root: Option<PathBuf>,
 }
 
 /// Supported C compilers.
@@ -204,7 +206,14 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
     fn version(&self) -> Option<String>;
     /// Return the identity of the assembler the compiler would run, when it
     /// runs one at all.
-    fn assembler_digest(&self) -> Option<String> {
+    async fn assembler_digest<T>(
+        &self,
+        _creator: &T,
+        _pool: &tokio::runtime::Handle,
+    ) -> Option<String>
+    where
+        T: CommandCreatorSync,
+    {
         None
     }
     /// Adjust the stdout replayed from a cache hit.
@@ -421,7 +430,7 @@ where
         // The assembler that turns the compiler's output into the object file is
         // as much a part of the result as the compiler itself.
         let assembler_digest = if self.parsed_args.uses_external_assembler {
-            self.compiler.assembler_digest()
+            self.compiler.assembler_digest(creator, pool).await
         } else {
             None
         };
@@ -441,7 +450,6 @@ where
         // Try to look for a cached preprocessing step for this compilation
         // request.
         let preprocessor_cache_mode_config = storage.preprocessor_cache_mode_config();
-        let basedirs = compile_basedirs(&env_vars, storage.basedirs());
         let too_hard_for_preprocessor_cache_mode = self
             .parsed_args
             .too_hard_for_preprocessor_cache_mode
@@ -490,6 +498,18 @@ where
             false
         };
 
+        // Preprocessor cache mode leaves the git roots out, so each worktree gets its own entries:
+        // an entry only checks the headers the compile that wrote it opened, and would miss one
+        // that only this worktree has. The object an entry names is still shared.
+        let direct_basedirs = compile_basedirs(&env_vars, storage.basedirs());
+        let uses_git_root = compile_uses_git_root(&env_vars);
+        let basedirs = if uses_git_root {
+            let source_dir = absolute_input_path.parent().unwrap_or(&cwd);
+            with_worktree_root(&direct_basedirs, source_dir)
+        } else {
+            Cow::Borrowed(&*direct_basedirs)
+        };
+
         let mut preprocessor_key = if use_preprocessor_cache_mode {
             preprocessor_cache_entry_hash_key(
                 &self.executable_digest,
@@ -502,7 +522,8 @@ where
                 self.compiler.plusplus(),
                 self.parsed_args.is_multiarch(),
                 preprocessor_cache_mode_config,
-                &basedirs,
+                &direct_basedirs,
+                uses_git_root,
             )?
         } else {
             None
@@ -511,13 +532,15 @@ where
         let direct_attempted = preprocessor_key.is_some() && cache_control == CacheControl::Default;
 
         // The checkout this compilation belongs to. Basedirs make every checkout
-        // listed share one preprocessor cache entry, so the include files it
-        // records have to be checked against this tree's copies and not against
-        // the ones that happened to write the entry.
-        let tree_root = if preprocessor_key.is_some() {
-            compilation_tree_root(&absolute_input_path, &cwd, &basedirs)?
+        // listed share one cache entry, so the include files a preprocessor
+        // cache entry records have to be checked against this tree's copies and
+        // not against the ones that happened to write the entry, and the
+        // dependency file has to name this tree's files.
+        let tree_root = compilation_tree_root(&absolute_input_path, &cwd, &basedirs)?;
+        let entry_root = if uses_git_root {
+            compilation_tree_root(&absolute_input_path, &cwd, &direct_basedirs)?
         } else {
-            None
+            tree_root.clone()
         };
 
         let (preprocessor_output, preprocessor_stderr, include_files) = if needs_preprocessing {
@@ -530,7 +553,7 @@ where
                     read_preprocessor_cache_entry(&mut seekable, preprocessor_key)
             {
                 let hit = preprocessor_cache_entry
-                    .lookup_result_digest(preprocessor_cache_mode_config, tree_root.as_deref());
+                    .lookup_result_digest(preprocessor_cache_mode_config, entry_root.as_deref());
 
                 if let Some(key) = hit {
                     debug!("Preprocessor cache hit: {preprocessor_key}");
@@ -556,6 +579,7 @@ where
                             compiler: self.compiler.to_owned(),
                             cwd: cwd.clone(),
                             env_vars: env_vars.clone(),
+                            tree_root: tree_root.clone(),
                         }),
                         weak_toolchain_key,
                         direct_cache_type: DirectCacheType::Hit,
@@ -697,8 +721,8 @@ where
                 start_of_compilation,
                 &key,
                 files,
-                &basedirs,
-                tree_root.as_deref(),
+                &direct_basedirs,
+                entry_root.as_deref(),
             );
 
             if let Err(e) = storage
@@ -729,6 +753,7 @@ where
                 compiler: self.compiler.clone(),
                 cwd,
                 env_vars,
+                tree_root,
             }),
             weak_toolchain_key,
             direct_cache_type: if direct_attempted {
@@ -1010,9 +1035,8 @@ fn process_preprocessor_line(
             // No entry API on hashmaps, so we need to query again
             normalized_include_paths
                 .get(include_path)
-                .unwrap()
-                .as_ref()
-                .unwrap()
+                .and_then(Option::as_ref)
+                .expect("inserted as Some just above")
         }
     };
 
@@ -1330,6 +1354,10 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
         self.is_locally_preprocessed
     }
 
+    fn depfile_root(&self) -> Option<&Path> {
+        self.tree_root.as_deref()
+    }
+
     fn cached_stdout(&self, stdout: Vec<u8>) -> Vec<u8> {
         if !self.is_locally_preprocessed {
             return stdout;
@@ -1511,7 +1539,8 @@ impl pkg::ToolchainPackager for CToolchainPackager {
                 // Clang uses internal header files, so add them.
                 if let Some(limits_h) = named_file("file", "include/limits.h") {
                     info!("limits_h = {}", limits_h.display());
-                    package_builder.add_dir_contents(limits_h.parent().unwrap())?;
+                    package_builder
+                        .add_dir_contents(limits_h.parent().expect("a file path has a parent"))?;
                 }
             }
 
@@ -1558,7 +1587,7 @@ fn hashed_input_file_name(language: Language, input: &Path) -> Option<&OsStr> {
 }
 
 /// The cache is versioned by the inputs to `HashKeyParams::compute`.
-pub const CACHE_VERSION: &[u8] = b"14";
+pub const CACHE_VERSION: &[u8] = b"15";
 
 /// Environment variables that are factored into the cache key.
 static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {

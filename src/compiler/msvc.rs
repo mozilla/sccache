@@ -162,6 +162,9 @@ pub fn from_local_codepage(multi_byte_str: &[u8]) -> io::Result<String> {
     if multi_byte_str.is_empty() {
         return Ok(String::new());
     }
+    // SAFETY: the input pointer and length come from a live slice, the output
+    // buffer has the capacity the first call reported, and `set_len` only
+    // covers the characters MultiByteToWideChar says it wrote.
     unsafe {
         // Get length of UTF-16 string
         let len = MultiByteToWideChar(
@@ -523,6 +526,7 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     msvc_flag!("dynamicdeopt:sync", TooHardFlag), // Dynamic deoptimization is not supported.
     msvc_take_arg!("errorReport:", OsString, Concatenated, PassThroughWithSuffix), // Deprecated.
     msvc_take_arg!("execution-charset:", OsString, Concatenated, PassThroughWithSuffix),
+    msvc_flag!("experimental:c11atomics", PassThrough),
     msvc_flag!("experimental:deterministic", PassThrough),
     msvc_flag!("experimental:external", PassThrough),
     msvc_take_arg!("experimental:log", PathBuf, Concatenated, TooHardPath), // SARIF logging is not supported.
@@ -1125,11 +1129,14 @@ fn normpath(path: &str) -> String {
     File::open(path)
         .and_then(|f| {
             let handle = f.as_raw_handle() as _;
+            // SAFETY: `handle` belongs to the open `f`; a null buffer of size 0
+            // only asks for the required length.
             let size = unsafe { GetFinalPathNameByHandleW(handle, ptr::null_mut(), 0, 0) };
             if size == 0 {
                 return Err(io::Error::last_os_error());
             }
             let mut wchars = vec![0; size as usize];
+            // SAFETY: the buffer is valid for `wchars.len()` UTF-16 units.
             if unsafe {
                 GetFinalPathNameByHandleW(handle, wchars.as_mut_ptr(), wchars.len() as u32, 0)
             } == 0
@@ -2819,6 +2826,23 @@ mod test {
     }
 
     #[test]
+    fn test_parse_arguments_experimental_c11atomics() {
+        let args = ovec!["/experimental:c11atomics", "-c", "foo.c", "/Fofoo.obj"];
+        let ParsedArguments {
+            input,
+            language,
+            common_args,
+            ..
+        } = match parse_arguments(args) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {o:?}"),
+        };
+        assert_eq!(Some("foo.c"), input.to_str());
+        assert_eq!(Language::C, language);
+        assert_eq!(common_args, ovec!["/experimental:c11atomics"]);
+    }
+
+    #[test]
     fn test_parse_arguments_feature() {
         let args = ovec!["/feature:rcpc", "-c", "foo.c", "/Fofoo.obj"];
         let ParsedArguments {
@@ -4018,6 +4042,7 @@ mod test {
         use crate::util::wide_char_to_multi_byte;
         use windows_sys::Win32::Globalization::GetOEMCP;
 
+        // SAFETY: GetOEMCP has no preconditions.
         let current_oemcp = unsafe { GetOEMCP() };
         // We don't control the local OEM codepage so test only if it is one of:
         // United Stats, Latin-1 and Latin-1 + euro symbol

@@ -107,7 +107,13 @@ impl CacheStorage for DiskCache {
 
         self.pool
             .spawn_blocking(move || {
-                let io = match open_entry(lru.lock().unwrap().get_or_init()?, &path, rw_mode) {
+                let io = match open_entry(
+                    lru.lock()
+                        .expect("disk cache lock poisoned")
+                        .get_or_init()?,
+                    &path,
+                    rw_mode,
+                ) {
                     Ok(f) => f,
                     Err(LruError::FileNotInCache) => {
                         trace!("DiskCache::get({}): FileNotInCache", key);
@@ -144,7 +150,13 @@ impl CacheStorage for DiskCache {
 
         self.pool
             .spawn_blocking(move || {
-                match open_entry(lru.lock().unwrap().get_or_init()?, &path, rw_mode) {
+                match open_entry(
+                    lru.lock()
+                        .expect("disk cache lock poisoned")
+                        .get_or_init()?,
+                    &path,
+                    rw_mode,
+                ) {
                     Ok(mut io) => {
                         let mut data = Vec::new();
                         io.read_to_end(&mut data)?;
@@ -170,7 +182,11 @@ impl CacheStorage for DiskCache {
         let lru = self.lru.clone();
         self.pool
             .spawn_blocking(move || {
-                let path = lru.lock().unwrap().get_or_init()?.get_abs_path(&rel_path);
+                let path = lru
+                    .lock()
+                    .expect("disk cache lock poisoned")
+                    .get_or_init()?
+                    .get_abs_path(&rel_path);
                 Ok(match path {
                     Some(p) => GetPathResult::Found(p),
                     None => GetPathResult::Miss,
@@ -201,11 +217,15 @@ impl CacheStorage for DiskCache {
                 let start = Instant::now();
                 let mut f = lru
                     .lock()
-                    .unwrap()
+                    .expect("disk cache lock poisoned")
                     .get_or_init()?
                     .prepare_add(key, data.len() as u64)?;
                 f.as_file_mut().write_all(&data)?;
-                lru.lock().unwrap().get().unwrap().commit(f)?;
+                lru.lock()
+                    .expect("disk cache lock poisoned")
+                    .get()
+                    .expect("get_or_init above initialized the cache")
+                    .commit(f)?;
                 Ok(start.elapsed())
             })
             .await?
@@ -216,7 +236,10 @@ impl CacheStorage for DiskCache {
     }
 
     fn location(&self) -> String {
-        format!("Local disk: {:?}", self.lru.lock().unwrap().path())
+        format!(
+            "Local disk: {:?}",
+            self.lru.lock().expect("disk cache lock poisoned").path()
+        )
     }
 
     fn cache_type_name(&self) -> &'static str {
@@ -224,10 +247,20 @@ impl CacheStorage for DiskCache {
     }
 
     async fn current_size(&self) -> Result<Option<u64>> {
-        Ok(self.lru.lock().unwrap().get().map(|l| l.size()))
+        Ok(self
+            .lru
+            .lock()
+            .expect("disk cache lock poisoned")
+            .get()
+            .map(|l| l.size()))
     }
     async fn max_size(&self) -> Result<Option<u64>> {
-        Ok(Some(self.lru.lock().unwrap().capacity()))
+        Ok(Some(
+            self.lru
+                .lock()
+                .expect("disk cache lock poisoned")
+                .capacity(),
+        ))
     }
 
     fn basedirs(&self) -> &[Vec<u8>] {
@@ -243,7 +276,10 @@ impl PreprocessorCacheStorage for DiskCache {
     async fn get_preprocessor_cache_entry(&self, key: &str) -> Result<Option<Box<dyn ReadSeek>>> {
         let key = preprocessor_key_path(key);
         Ok(open_entry(
-            self.preprocessor_cache.lock().unwrap().get_or_init()?,
+            self.preprocessor_cache
+                .lock()
+                .expect("disk cache lock poisoned")
+                .get_or_init()?,
             key,
             self.rw_mode,
         )
@@ -262,16 +298,16 @@ impl PreprocessorCacheStorage for DiskCache {
         let mut f = self
             .preprocessor_cache
             .lock()
-            .unwrap()
+            .expect("disk cache lock poisoned")
             .get_or_init()?
             .prepare_add(key, 0)?;
         preprocessor_cache_entry.serialize_to(BufWriter::new(f.as_file_mut()))?;
         Ok(self
             .preprocessor_cache
             .lock()
-            .unwrap()
+            .expect("disk cache lock poisoned")
             .get()
-            .unwrap()
+            .expect("get_or_init above initialized the cache")
             .commit(f)?)
     }
 }

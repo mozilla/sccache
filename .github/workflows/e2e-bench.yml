@@ -67,11 +67,31 @@ jobs:
           key: e2e-ffmpeg-${{ hashFiles('candidate/scripts/e2e-bench.sh') }}
 
       - name: Run
+        id: run
         run: >-
           candidate/scripts/e2e-bench.sh
           --baseline baseline/target/release/sccache
           --candidate candidate/target/release/sccache
           --work "$RUNNER_TEMP/e2e"
+
+      # A pull request from a fork can't write to itself; e2e-bench-comment.yml
+      # posts this once the run is over.
+      - name: Keep the report for the pull request
+        if: always() && github.event_name == 'pull_request' && steps.run.outcome != 'skipped'
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/pr-comment"
+          cp "$RUNNER_TEMP/e2e/report.md" "$RUNNER_TEMP/pr-comment/" ||
+            echo "The benchmark did not get as far as a report." >"$RUNNER_TEMP/pr-comment/report.md"
+          echo "$PR_NUMBER" >"$RUNNER_TEMP/pr-comment/pr-number"
+
+      - name: Upload the report for the pull request
+        if: always() && github.event_name == 'pull_request' && steps.run.outcome != 'skipped'
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-bench-report
+          path: ${{ runner.temp }}/pr-comment/
 
       - name: Upload the logs
         if: failure()

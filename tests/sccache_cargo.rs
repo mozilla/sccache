@@ -741,6 +741,80 @@ fn test_rust_cargo_incremental_cached() -> Result<()> {
 fn test_rust_cargo_proc_macro_in_another_target_dir() -> Result<()> {
     let test_info = SccacheTest::new(None)?;
     let root = test_info.tempdir.path();
+    let src = write_proc_macro_workspace(root)?;
+
+    // The target directory goes on the command line, because sccache hashes every `CARGO_*`
+    // variable and an exported CARGO_TARGET_DIR would itself make the keys differ.
+    for target_dir in ["t1", "target-two"] {
+        build_proc_macro_workspace(&test_info, &src, &root.join(target_dir), &[])?;
+    }
+
+    test_info
+        .show_stats()?
+        .try_stdout(
+            predicates::str::contains(
+                r#""cache_hits":{"counts":{"Rust":1},"adv_counts":{"rust":1}}"#,
+            )
+            .from_utf8(),
+        )?
+        .try_success()?;
+    Ok(())
+}
+
+/// Test that with `SCCACHE_CACHE_PROC_MACROS=1` a proc-macro is cached, and that a crate
+/// compiled against the proc-macro restored from the cache can expand its macro.
+#[test]
+fn test_rust_cargo_proc_macro_cached() -> Result<()> {
+    let test_info = SccacheTest::new(None)?;
+    let root = test_info.tempdir.path();
+    let src = write_proc_macro_workspace(root)?;
+    let opt_in = [("SCCACHE_CACHE_PROC_MACROS", OsStr::new("1"))];
+
+    build_proc_macro_workspace(&test_info, &src, &root.join("t1"), &opt_in)?;
+    // A change to the user only: it misses, and rustc loads the cached proc-macro.
+    fs::write(
+        src.join("user/src/lib.rs"),
+        "pub fn answer() -> u32 { pm::answer!() + 1 }\n",
+    )?;
+    build_proc_macro_workspace(&test_info, &src, &root.join("t2"), &opt_in)?;
+
+    let stats = test_info.show_stats()?;
+    // With MSVC, cargo passes no `-C linker`, and the proc-macro stays uncached.
+    if cfg!(target_env = "msvc") {
+        stats
+            .try_stdout(predicates::str::contains(r#""cache_hits":{"counts":{}"#).from_utf8())?
+            .try_stdout(
+                predicates::str::contains(
+                    r#""cache_misses":{"counts":{"Rust":2},"adv_counts":{"rust":2}}"#,
+                )
+                .from_utf8(),
+            )?
+            .try_stdout(predicates::str::contains(r#""proc-macro linker":2"#).from_utf8())?
+            .try_success()?;
+        return Ok(());
+    }
+    stats
+        .try_stdout(
+            predicates::str::contains(
+                r#""cache_hits":{"counts":{"Rust":1},"adv_counts":{"rust":1}}"#,
+            )
+            .from_utf8(),
+        )?
+        .try_stdout(
+            predicates::str::contains(
+                r#""cache_misses":{"counts":{"Rust":3},"adv_counts":{"rust":3}}"#,
+            )
+            .from_utf8(),
+        )?
+        .try_stdout(predicates::str::contains("proc-macro").not().from_utf8())?
+        .try_success()?;
+    Ok(())
+}
+
+/// Write a workspace under `root` with a proc-macro, `pm`, and a library using it, `user`.
+///
+/// Returns the workspace directory.
+fn write_proc_macro_workspace(root: &Path) -> Result<PathBuf> {
     let src = root.join("src");
     fs::create_dir_all(src.join("pm/src"))?;
     fs::create_dir_all(src.join("user/src"))?;
@@ -784,34 +858,30 @@ fn test_rust_cargo_proc_macro_in_another_target_dir() -> Result<()> {
         src.join("user/src/lib.rs"),
         "pub fn answer() -> u32 { pm::answer!() }\n",
     )?;
+    Ok(src)
+}
 
-    // The target directory goes on the command line, because sccache hashes every `CARGO_*`
-    // variable and an exported CARGO_TARGET_DIR would itself make the keys differ.
-    let env = test_info
-        .env
-        .iter()
-        .filter(|(var, _)| *var != "CARGO_TARGET_DIR")
-        .cloned()
-        .collect::<Vec<_>>();
-    for target_dir in ["t1", "target-two"] {
-        Command::new(CARGO.as_os_str())
-            .args(["build", "--color=never", "--target-dir"])
-            .arg(root.join(target_dir))
-            .envs(env.iter().cloned())
-            .env("CARGO_BUILD_BUILD_DIR", root.join(target_dir))
-            .current_dir(&src)
-            .assert()
-            .try_success()?;
-    }
-
-    test_info
-        .show_stats()?
-        .try_stdout(
-            predicates::str::contains(
-                r#""cache_hits":{"counts":{"Rust":1},"adv_counts":{"rust":1}}"#,
-            )
-            .from_utf8(),
-        )?
+/// Build the workspace in `src` into `target_dir`, without CARGO_TARGET_DIR.
+fn build_proc_macro_workspace(
+    test_info: &SccacheTest,
+    src: &Path,
+    target_dir: &Path,
+    env: &[(&str, &OsStr)],
+) -> Result<()> {
+    Command::new(CARGO.as_os_str())
+        .args(["build", "--color=never", "--target-dir"])
+        .arg(target_dir)
+        .envs(
+            test_info
+                .env
+                .iter()
+                .filter(|(var, _)| *var != "CARGO_TARGET_DIR")
+                .cloned(),
+        )
+        .env("CARGO_BUILD_BUILD_DIR", target_dir)
+        .envs(env.iter().copied())
+        .current_dir(src)
+        .assert()
         .try_success()?;
     Ok(())
 }

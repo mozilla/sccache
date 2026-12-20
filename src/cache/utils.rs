@@ -22,14 +22,14 @@ pub(in crate::cache) fn normalize_key(key: &str) -> String {
 }
 
 #[cfg(unix)]
-pub(in crate::cache) fn get_file_mode(file: &fs::File) -> Result<Option<u32>> {
+pub(crate) fn get_file_mode(file: &fs::File) -> Result<Option<u32>> {
     use std::os::unix::fs::MetadataExt;
     Ok(Some(file.metadata()?.mode()))
 }
 
 #[cfg(windows)]
 #[allow(clippy::unnecessary_wraps)]
-pub(in crate::cache) fn get_file_mode(_file: &fs::File) -> Result<Option<u32>> {
+pub(crate) fn get_file_mode(_file: &fs::File) -> Result<Option<u32>> {
     Ok(None)
 }
 

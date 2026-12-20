@@ -94,7 +94,7 @@ where
         )
         .unwrap();
         let mut srv: SccacheServer<_, Arc<Mutex<MockCommandCreator>>> = srv;
-        let addr = srv.local_addr().unwrap();
+        let addr = srv.local_addr().unwrap().unwrap();
         assert!(matches!(addr, crate::net::SocketAddr::Net(a) if a.port() > 0));
         if let Some(options) = options
             && let Some(timeout) = options.idle_timeout

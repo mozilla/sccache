@@ -111,8 +111,9 @@ pub fn next_command(creator: &Arc<Mutex<MockCommandCreator>>, child: Result<Mock
     creator.lock().unwrap().next_command_spawns(child);
 }
 
-/// Queue the answers to the two probes gcc/clang detection makes to identify the
-/// assembler, in the order they are run: its version, then where it lives.
+/// Queue the answers to the two probes made to identify the assembler, by gcc
+/// detection or by the first clang compilation with -fno-integrated-as, in the
+/// order they are run: its version, then where it lives.
 pub fn next_assembler(creator: &Arc<Mutex<MockCommandCreator>>, version: &str, path: &str) {
     for (probe, output) in [("-Wa,--version", version), ("-print-prog-name=as", path)] {
         let output = output.to_owned();

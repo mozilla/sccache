@@ -6,6 +6,7 @@ The following services all expose a WebDAV interface and can be used as a backen
 - [Ccache HTTP storage backend](https://ccache.dev/manual/4.7.4.html#_http_storage_backend)
 - [Bazel Remote Caching](https://bazel.build/remote/caching).
 - [Gradle Build Cache](https://docs.gradle.org/current/userguide/build_cache.html)
+- [Depot Cache](https://depot.dev/docs/cache/integrations/sccache)
 
 Set `SCCACHE_WEBDAV_ENDPOINT` to an appropriate webdav service endpoint to enable remote caching.
 Set `SCCACHE_WEBDAV_KEY_PREFIX` to specify the key prefix of cache.
