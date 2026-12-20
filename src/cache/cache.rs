@@ -28,6 +28,8 @@ use crate::cache::multilevel::MultiLevelStorage;
 use crate::cache::oss::OSSCache;
 #[cfg(feature = "redis")]
 use crate::cache::redis::RedisCache;
+#[cfg(feature = "redis")]
+use crate::cache::redis_sentinel::SCHEME as SENTINEL_SCHEME;
 #[cfg(feature = "s3")]
 use crate::cache::s3::S3Cache;
 #[cfg(any_cache_remote)]
@@ -136,20 +138,26 @@ pub fn build_single_cache(
             Ok(Arc::new(storage))
         }
         #[cfg(feature = "redis")]
-        CacheType::Redis(config::RedisCacheConfig {
-            endpoint,
-            cluster_endpoints,
-            username,
-            password,
-            db,
-            url,
-            ttl,
-            key_prefix,
-            io_timeout_secs,
-            rw_mode,
-        }) => {
+        CacheType::Redis(
+            redis @ config::RedisCacheConfig {
+                endpoint,
+                cluster_endpoints,
+                username,
+                password,
+                db,
+                url,
+                ttl,
+                key_prefix,
+                io_timeout_secs,
+                rw_mode,
+            },
+        ) => {
             let io_timeout = io_timeout_secs.map(|secs| Duration::from_secs(secs.get()));
             let storage = match (endpoint, cluster_endpoints, url) {
+                (Some(url), None, None) if url.starts_with(SENTINEL_SCHEME) => {
+                    debug!("Init redis sentinel cache");
+                    RedisCache::build_sentinel(url, redis, io_timeout)
+                }
                 (Some(url), None, None) => {
                     debug!("Init redis single-node cache with url {url}");
                     RedisCache::build_single(
@@ -588,6 +596,20 @@ mod test {
             let storage = storage_from_config(&multilevel_config, runtime.handle()).unwrap();
             assert_eq!(runtime.block_on(storage.check()).unwrap(), expected_mode);
         }
+    }
+
+    #[test]
+    #[cfg(feature = "redis")]
+    fn test_build_single_cache_redis_sentinel() {
+        let build = |endpoint: &str| {
+            let cache_type = CacheType::Redis(config::RedisCacheConfig {
+                endpoint: Some(endpoint.to_owned()),
+                ..Default::default()
+            });
+            build_single_cache(&cache_type, &[], false)
+        };
+        assert!(build("redis-sentinel://localhost/cache").is_ok());
+        assert!(build("redis-sentinel://localhost").is_err());
     }
 
     #[test]

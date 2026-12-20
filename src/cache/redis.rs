@@ -13,9 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::cache::redis_sentinel::SentinelBuilder;
+use crate::config::RedisCacheConfig;
 use crate::errors::*;
-use opendal::Operator;
 use opendal::services::Redis;
+use opendal::{Builder, Operator};
 use opendal_layer_logging::LoggingLayer;
 use opendal_layer_timeout::TimeoutLayer;
 use std::collections::HashMap;
@@ -86,6 +88,15 @@ impl RedisCache {
         Self::build_common(builder, username, password, db, key_prefix, ttl, io_timeout)
     }
 
+    /// Create a new `RedisCache` for the master behind Redis Sentinel.
+    pub fn build_sentinel(
+        endpoint: &str,
+        config: &RedisCacheConfig,
+        io_timeout: Option<Duration>,
+    ) -> Result<Operator> {
+        Self::build_operator(SentinelBuilder::new(endpoint, config)?, io_timeout)
+    }
+
     fn build_common(
         mut builder: Redis,
         username: Option<&str>,
@@ -107,7 +118,7 @@ impl RedisCache {
         Self::build_operator(builder, io_timeout)
     }
 
-    fn build_operator(builder: Redis, io_timeout: Option<Duration>) -> Result<Operator> {
+    fn build_operator(builder: impl Builder, io_timeout: Option<Duration>) -> Result<Operator> {
         let mut op = Operator::new(builder)?;
         if let Some(io_timeout) = io_timeout {
             op = op.layer(TimeoutLayer::new().with_io_timeout(io_timeout));
@@ -124,6 +135,7 @@ mod test {
     async fn test_io_timeout_bounds_connection_acquisition() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("redis://{}", listener.local_addr().unwrap());
+        let sentinel = format!("redis-sentinel://{}/cache", listener.local_addr().unwrap());
         let stalled_server = tokio::spawn(async move {
             let mut connections = Vec::new();
             loop {
@@ -138,6 +150,7 @@ mod test {
             RedisCache::build_single(&endpoint, None, None, 0, "", 0, timeout).unwrap(),
             RedisCache::build_cluster(&endpoint, None, None, 0, "", 0, timeout).unwrap(),
             RedisCache::build_from_url(&endpoint, "", 0, timeout).unwrap(),
+            RedisCache::build_sentinel(&sentinel, &RedisCacheConfig::default(), timeout).unwrap(),
         ];
 
         for operator in operators {
