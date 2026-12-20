@@ -1873,9 +1873,9 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "logforth"
-version = "0.33.0"
+version = "0.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "58780be98afecc32c74afe3086c26bff832e3364681e08dab6f6982e2a37dd15"
+checksum = "ad053d1b4b46fb809d0986aad16d72b0ed9d727520f10bc407980e8ff0130500"
 dependencies = [
  "logforth-append-syslog",
  "logforth-bridge-log",
@@ -1886,9 +1886,9 @@ dependencies = [
 
 [[package]]
 name = "logforth-append-syslog"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31114249fadbc3b5ca0eeb1fc038d90df56bdf090bbeaeb81a5dbf6e6b688733"
+checksum = "ab638bcb5153e6385cd4446f8bacc6bcb5ec691232d2ae9176b6fa152e5ea893"
 dependencies = [
  "jiff 1.1.0",
  "logforth-core",
@@ -1897,9 +1897,9 @@ dependencies = [
 
 [[package]]
 name = "logforth-bridge-log"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b1da12ebf4f6ce9762fe1580ca1acada456ad76a74aecfb044a7ec33fedfd0d"
+checksum = "d0f658014748983b42c3f2e8417f29e6c16edb7b6408432b52aeeebe917ed705"
 dependencies = [
  "log",
  "logforth-core",
@@ -1907,24 +1907,24 @@ dependencies = [
 
 [[package]]
 name = "logforth-core"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95cf3e6c05bd1d3a7ed847ca4142073725c2d1d7470812d57fc977a6822173a4"
+checksum = "78bf77621f5de328b1a835be2081c99357c8a2731a56bc6c05350d87c7320976"
 
 [[package]]
 name = "logforth-filter-rustlog"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4400b060f7d88c75dddbb510e49abc5c1d4e9f5656b2eab8e60e9188936c265"
+checksum = "b757abd09a8d3adfed88e05d036d02917cb7362338bb508a9eb45a37ce254eb3"
 dependencies = [
  "logforth-core",
 ]
 
 [[package]]
 name = "logforth-layout-text"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e9d1fa574aeb323a00b1d79894a316a8d2eddd93fb0513c0b9864a0c9ef1f6f"
+checksum = "2d72b6b16f770d4743df5c03c7e19e16d6fb645ba6e1a9630700a33b9476b470"
 dependencies = [
  "anstyle",
  "jiff 1.1.0",
