@@ -141,12 +141,15 @@ key_prefix = "/custom/prefix/if/need"
 # Deprecated, use `endpoint` instead
 url = "redis://user:passwd@1.2.3.4:6379/?db=1"
 ## Refer to the `opendal` documentation for more information about Redis endpoint
-# Single-node endpoint. Mutually exclusive with `cluster_endpoints`
+# Single-node or Sentinel endpoint. Mutually exclusive with `cluster_endpoints`
 endpoint = "redis://127.0.0.1:6379"
 # Multiple-node list of endpoints (cluster mode). Mutually exclusive with `endpoint`
 cluster_endpoints = "redis://10.0.0.1:6379,redis://10.0.0.2:6379"
 username = "user"
 password = "passwd"
+# Username and password for the sentinels, with a `redis-sentinel://` endpoint
+# sentinel_username = "user"
+# sentinel_password = "passwd"
 # Database number to use. Default is 0
 db = 1
 # Entry expiration time in seconds. Default is 0 (never expire)
@@ -304,10 +307,12 @@ will default to `us-east-1`.
 #### redis
 
 * `SCCACHE_REDIS` full redis url, including auth and access token/passwd (deprecated).
-* `SCCACHE_REDIS_ENDPOINT` redis url without auth and access token/passwd - single node configuration.
+* `SCCACHE_REDIS_ENDPOINT` redis url without auth and access token/passwd - single node configuration, or `redis-sentinel://` url, see [Redis.md](Redis.md#redis-sentinel).
 * `SCCACHE_REDIS_CLUSTER_ENDPOINTS` redis cluster urls, separated by comma - shared cluster configuration.
 * `SCCACHE_REDIS_USERNAME` redis username (optional).
 * `SCCACHE_REDIS_PASSWORD` redis password (optional).
+* `SCCACHE_REDIS_SENTINEL_USERNAME` username for the sentinels (optional).
+* `SCCACHE_REDIS_SENTINEL_PASSWORD` password for the sentinels (optional).
 * `SCCACHE_REDIS_DB` redis database (optional, default is 0).
 * `SCCACHE_REDIS_EXPIRATION` / `SCCACHE_REDIS_TTL` ttl for redis cache, don't set for default behavior.
 * `SCCACHE_REDIS_KEY_PREFIX` key prefix (optional).

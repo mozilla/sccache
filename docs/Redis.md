@@ -8,6 +8,8 @@ Redis endpoint URL format can be found in the [OpenDAL source code](https://gith
 * `rediss://@1.2.3.4:6379` - TLS-based Redis connection over TCP (secure)
 * `unix://localhost/tmp/redis.sock` or `redis+unix://localhost/tmp/redis.sock` - Unix socket-based Redis connection
 
+If Redis is monitored by [Sentinel](https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/), see [Redis Sentinel](#redis-sentinel) for the endpoint to use.
+
 Redis can be configured as a LRU (least recently used) cache with a fixed maximum cache size. Set `maxmemory` and `maxmemory-policy` according to the [Redis documentation](https://redis.io/topics/lru-cache). The `allkeys-lru` policy which discards the *least recently accessed or modified* key fits well for the sccache use case.
 
 Redis over TLS is supported. Use the [`rediss://`](https://www.iana.org/assignments/uri-schemes/prov/rediss) url scheme (note `rediss` vs `redis`). Append `#insecure` the url to disable hostname verification and accept self-signed certificates (dangerous!). Note that this also disables [SNI](https://en.wikipedia.org/wiki/Server_Name_Indication).
@@ -36,6 +38,28 @@ lookup. Restart the sccache server after changing it.
 If you really want to use `SCCACHE_REDIS`, you should URL in format `redis://[[<username>]:<passwd>@]<hostname>[:port][/?db=<db>]`.
 
 The `SCCACHE_REDIS_RW_MODE` environment variable can be set to `READ_ONLY` to make sccache use this backend in read-only mode. The default is `READ_WRITE`.
+
+## Redis Sentinel
+
+Set `SCCACHE_REDIS_ENDPOINT` to the addresses of the sentinels and the name of the master they monitor:
+
+```
+redis-sentinel://<host1>[:port1][,<host2>[:port2]...]/<master name>
+```
+
+The default port is 26379, and IPv6 addresses are written in brackets. For example:
+* `redis-sentinel://10.0.0.1,10.0.0.2,10.0.0.3/mymaster`
+* `redis-sentinel://sentinel.example.com:26380,[2001:db8::1]:26379/mymaster`
+
+sccache asks the sentinels for the master each time it opens a connection. Before a pooled connection is used again, sccache checks with the `ROLE` command that the node it leads to is still the master, and gives the check 500 ms to answer; a connection whose check fails, answers that the node is no longer the master, or does not answer in time is dropped, and a new connection is opened to the master the sentinels name then. After a failover, it continues with the new master without a restart. For some seconds after a failover Sentinel lets the old master still answer as a master, so an entry can be stored there and be lost when that node becomes a replica; it is then compiled and stored again the next time it is needed.
+
+`SCCACHE_REDIS_USERNAME`, `SCCACHE_REDIS_PASSWORD` and `SCCACHE_REDIS_DB` apply to the master. If the sentinels need authentication too, set `SCCACHE_REDIS_SENTINEL_USERNAME` and `SCCACHE_REDIS_SENTINEL_PASSWORD`. Credentials in the endpoint are rejected.
+
+If you use ACLs, the user of the master needs the `ROLE`, `GET` and `SET` commands, plus `SELECT` if `SCCACHE_REDIS_DB` is set, and the user of the sentinels `ROLE` and `SENTINEL MASTERS`.
+
+TLS is not supported with Sentinel.
+
+Trust: in this mode sccache believes the sentinels. The connections are not encrypted, so anyone who can answer as a sentinel — a rogue sentinel, a hijacked name, someone in the middle of the connection — chooses which node sccache treats as the master. Sentinel authentication does not protect against this: the password proves the client to the sentinel, not the sentinel to the client, so a fake sentinel can accept any password, and it receives the sentinel password in clear text. sccache will store cache entries on the node a sentinel names and read them back as trusted compiler outputs, and it will offer the master's credentials to it when it connects. A poisoned cache is worse than no cache: only a trusted network, or a tunnel such as a VPN or SSH tunnel between sccache and the sentinels, protects against a fake sentinel — use this mode only on one of those.
 
 ## Deprecated API Examples
 
