@@ -4785,7 +4785,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
     #[test_case(false ; "without preprocessor cache")]
     fn test_generate_hash_key(preprocessor_cache_mode: bool) {
         use ar::{Builder, Header};
-        crate::test::utils::init_test_logging();
+        let _ = logforth::starter_log::testing().try_install();
         let f = TestFixture::new();
         const FAKE_DIGEST: &str = "abcd1234";
         const BAZ_O_SIZE: u64 = 1024;
@@ -4938,7 +4938,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
 
     #[test]
     fn test_generate_hash_key_reuses_dep_info() {
-        crate::test::utils::init_test_logging();
+        let _ = logforth::starter_log::testing().try_install();
         let f = TestFixture::new();
         for s in ["foo.rs", "bar.rs", "bar.rlib"] {
             f.touch(s).unwrap();

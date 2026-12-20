@@ -2681,7 +2681,7 @@ mod test {
 
     #[test]
     fn test_detect_compiler_kind_msvc() {
-        crate::test::utils::init_test_logging();
+        let _ = logforth::starter_log::testing().try_install();
         let creator = new_creator();
         let runtime = single_threaded_runtime();
         let pool = runtime.handle();
@@ -3346,7 +3346,7 @@ LLVM version: 6.0",
     #[test_case(true ; "with preprocessor cache")]
     #[test_case(false ; "without preprocessor cache")]
     fn test_compiler_get_cached_or_compile(preprocessor_cache_mode: bool) {
-        crate::test::utils::init_test_logging();
+        let _ = logforth::starter_log::testing().try_install();
         let creator = new_creator();
         let f = TestFixture::new();
         let gcc = f.mk_bin("gcc").unwrap();
@@ -3486,7 +3486,7 @@ LLVM version: 6.0",
     #[test_case(false ; "without preprocessor cache")]
     #[cfg(feature = "dist-client")]
     fn test_compiler_get_cached_or_compile_dist(preprocessor_cache_mode: bool) {
-        crate::test::utils::init_test_logging();
+        let _ = logforth::starter_log::testing().try_install();
         let creator = new_creator();
         let f = TestFixture::new();
         let gcc = f.mk_bin("gcc").unwrap();
@@ -3629,7 +3629,7 @@ LLVM version: 6.0",
     /// Test that a cache read that results in an error is treated as a cache
     /// miss.
     fn test_compiler_get_cached_or_compile_cache_error(preprocessor_cache_mode: bool) {
-        crate::test::utils::init_test_logging();
+        let _ = logforth::starter_log::testing().try_install();
         let creator = new_creator();
         let f = TestFixture::new();
         let gcc = f.mk_bin("gcc").unwrap();
@@ -3719,7 +3719,7 @@ LLVM version: 6.0",
     #[test_case(false ; "without preprocessor cache")]
     /// Test that cache read timing is recorded.
     fn test_compiler_get_cached_or_compile_cache_get_timing(preprocessor_cache_mode: bool) {
-        crate::test::utils::init_test_logging();
+        let _ = logforth::starter_log::testing().try_install();
         let creator = new_creator();
         let f = TestFixture::new();
         let gcc = f.mk_bin("gcc").unwrap();
@@ -3804,7 +3804,7 @@ LLVM version: 6.0",
     #[test_case(true ; "with preprocessor cache")]
     #[test_case(false ; "without preprocessor cache")]
     fn test_compiler_get_cached_or_compile_force_recache(preprocessor_cache_mode: bool) {
-        crate::test::utils::init_test_logging();
+        let _ = logforth::starter_log::testing().try_install();
         let creator = new_creator();
         let f = TestFixture::new();
         let gcc = f.mk_bin("gcc").unwrap();
@@ -3941,7 +3941,7 @@ LLVM version: 6.0",
     #[test_case(true ; "with preprocessor cache")]
     #[test_case(false ; "without preprocessor cache")]
     fn test_compiler_get_cached_or_compile_preprocessor_error(preprocessor_cache_mode: bool) {
-        crate::test::utils::init_test_logging();
+        let _ = logforth::starter_log::testing().try_install();
         let creator = new_creator();
         let f = TestFixture::new();
         let gcc = f.mk_bin("gcc").unwrap();
@@ -4034,7 +4034,7 @@ LLVM version: 6.0",
     #[test]
     #[cfg(feature = "dist-client")]
     fn test_compiler_get_cached_or_compile_dist_failed_compile() {
-        crate::test::utils::init_test_logging();
+        let _ = logforth::starter_log::testing().try_install();
         let creator = new_creator();
         let f = TestFixture::new();
         let gcc = f.mk_bin("gcc").unwrap();
@@ -4116,7 +4116,7 @@ LLVM version: 6.0",
     #[test_case(false ; "without preprocessor cache")]
     #[cfg(feature = "dist-client")]
     fn test_compiler_get_cached_or_compile_dist_error(preprocessor_cache_mode: bool) {
-        crate::test::utils::init_test_logging();
+        let _ = logforth::starter_log::testing().try_install();
         let creator = new_creator();
         let f = TestFixture::new();
         let gcc = f.mk_bin("gcc").unwrap();

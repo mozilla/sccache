@@ -1708,7 +1708,7 @@ mod test {
 
     #[test]
     fn test_detect_showincludes_prefix() {
-        crate::test::utils::init_test_logging();
+        let _ = logforth::starter_log::testing().try_install();
         let creator = new_creator();
         let runtime = single_threaded_runtime();
         let pool = runtime.handle().clone();

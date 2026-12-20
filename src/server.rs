@@ -3030,7 +3030,7 @@ mod tests {
         use crate::cache::disk::DiskCache;
         use crate::config::PreprocessorCacheModeConfig;
 
-        crate::test::utils::init_test_logging();
+        let _ = logforth::starter_log::testing().try_install();
         let f = TestFixture::new();
         let rustc = f.mk_bin("rustc").unwrap();
         // Windows uses bin, everything else uses lib. Just create both.

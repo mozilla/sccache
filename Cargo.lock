@@ -1877,11 +1877,24 @@ version = "0.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ad053d1b4b46fb809d0986aad16d72b0ed9d727520f10bc407980e8ff0130500"
 dependencies = [
+ "log",
+ "logforth-append-file",
  "logforth-append-syslog",
  "logforth-bridge-log",
  "logforth-core",
  "logforth-filter-rustlog",
+ "logforth-layout-json",
  "logforth-layout-text",
+]
+
+[[package]]
+name = "logforth-append-file"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5cadc4e446488a53619c0a3d61b82ba55fcd4d7b21ab29915a9e751a4cb87a73"
+dependencies = [
+ "jiff 1.1.0",
+ "logforth-core",
 ]
 
 [[package]]
@@ -1910,6 +1923,9 @@ name = "logforth-core"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "78bf77621f5de328b1a835be2081c99357c8a2731a56bc6c05350d87c7320976"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "logforth-filter-rustlog"
@@ -1918,6 +1934,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b757abd09a8d3adfed88e05d036d02917cb7362338bb508a9eb45a37ce254eb3"
 dependencies = [
  "logforth-core",
+]
+
+[[package]]
+name = "logforth-layout-json"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5d0279185b86231369c2a9e2ec2fd4ee04835b667ac126b0f2c7f232c377613"
+dependencies = [
+ "jiff 1.1.0",
+ "logforth-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -4,11 +4,6 @@ use anyhow::{Context, Result};
 use assert_cmd::assert::OutputAssertExt;
 use fs_err as fs;
 use log::trace;
-use logforth::append::Stderr;
-use logforth::bridge::log::LogBridge;
-use logforth::filter::rustlog::RustLogFilterBuilder;
-use logforth::layout::text::TextLayout;
-use std::convert::Infallible;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -22,16 +17,7 @@ pub static CARGO: LazyLock<OsString> = LazyLock::new(|| std::env::var_os("CARGO"
 pub static SCCACHE_BIN: LazyLock<&Path> =
     LazyLock::new(|| Path::new(env!("CARGO_BIN_EXE_sccache")));
 
-/// Ensures the logger is only initialized once. Panics if initialization fails.
-static LOGGER: LazyLock<Result<(), Infallible>> = LazyLock::new(|| {
-    let filter = RustLogFilterBuilder::from_default_env()
-        .unwrap_or_default()
-        .build();
-    let appender = Stderr::new().layout(TextLayout::new().utc().precision(3));
-    let logger = logforth::builder().filter(filter).append(appender).build();
-    LogBridge::new(logger).install();
-    Ok(())
-});
+static LOGGER: LazyLock<()> = LazyLock::new(|| logforth::starter_log::stderr().install());
 
 /// Used as a test setup fixture. The drop implementation cleans up after a _successful_ test.
 /// We catch the panic to ensure that the drop runs and the TempDir is cleaned up.
@@ -47,7 +33,7 @@ pub struct SccacheTest<'a> {
 
 impl SccacheTest<'_> {
     pub fn new(additional_envs: Option<&[(&'static str, std::ffi::OsString)]>) -> Result<Self> {
-        assert!(LOGGER.is_ok());
+        LazyLock::force(&LOGGER);
 
         // Create a temp directory to use for the disk cache.
         let tempdir = tempfile::Builder::new()

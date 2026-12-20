@@ -155,9 +155,9 @@ cfg_aliases = "0.2.2"
 [dev-dependencies]
 assert_cmd = "2.1.0"
 cc = "1.9"
-chrono = "0.4.42"
 divan = { package = "codspeed-divan-compat", version = "4" }
 filetime = "0.2"
+logforth = { version = "0.34.0", features = ["starter-log"] }
 object = { version = "0.40", features = ["write"] }
 predicates = "=3.1.0"
 serial_test = "3.1"
@@ -276,11 +276,11 @@ dist-server = [
   "jwt",
   "flate2",
   "libmount",
+  "logforth/append-syslog",
   "nix",
   "openssl",
   "reqwest",
   "rouille",
-  "logforth/append-syslog",
   "version-compare",
 ]
 # Enables dist tests with external requirements

@@ -2194,9 +2194,18 @@ mod test {
         assert!(included_files.is_empty());
     }
 
+    fn init_debug_logging() {
+        use logforth::filter::LevelFilter;
+        use logforth::record::Level;
+
+        let _ = logforth::starter_log::testing()
+            .filter(LevelFilter::MoreSevereEqual(Level::Debug))
+            .try_install();
+    }
+
     #[test]
     fn test_process_preprocessed_file() {
-        crate::test::utils::init_test_logging_level(logforth::record::Level::Debug);
+        init_debug_logging();
         let input_file = Path::new("tests/test.c");
         let path = Path::new(file!())
             .parent()
@@ -2450,7 +2459,7 @@ int bar;
     /// Test cases where we don't access the filesystem
     #[test]
     fn test_process_preprocessor_line_simple() {
-        crate::test::utils::init_test_logging_level(logforth::record::Level::Debug);
+        init_debug_logging();
 
         let mut include_files = HashMap::new();
         assert_eq!(
@@ -2523,7 +2532,7 @@ int bar;
     /// Test cases where we test our tests...
     #[test]
     fn test_test_helpers() {
-        crate::test::utils::init_test_logging_level(logforth::record::Level::Debug);
+        init_debug_logging();
 
         // Test PanicFs
         let res = std::panic::catch_unwind(|| {
@@ -2569,7 +2578,7 @@ int bar;
     /// Test cases where we test filesystem access
     #[test]
     fn test_process_preprocessor_line_fs_access() {
-        crate::test::utils::init_test_logging_level(logforth::record::Level::Debug);
+        init_debug_logging();
 
         // Test "too new" include file
         let mut include_files = HashMap::new();

@@ -1,9 +1,5 @@
 use fs_err as fs;
 use log::trace;
-use logforth::append::Stderr;
-use logforth::bridge::log::LogBridge;
-use logforth::filter::rustlog::RustLogFilterBuilder;
-use logforth::layout::text::TextLayout;
 #[cfg(any(feature = "dist-client", feature = "dist-server"))]
 use sccache::config::HTTPUrl;
 use sccache::dist::{self, SchedulerStatusResult, ServerId};
@@ -53,16 +49,6 @@ mod server_addr;
 mod port_reservation;
 #[cfg(feature = "dist-server")]
 use port_reservation::PortReservation;
-
-#[allow(dead_code)]
-pub fn init_test_logging() {
-    let filter = RustLogFilterBuilder::from_default_env()
-        .unwrap_or_default()
-        .build();
-    let appender = Stderr::new().layout(TextLayout::new().utc());
-    let logger = logforth::builder().filter(filter).append(appender).build();
-    let _ = LogBridge::new(logger).try_install();
-}
 
 pub fn start_local_daemon(cfg_path: &Path, cached_cfg_path: &Path) {
     // Don't run this with run() because on Windows `wait_with_output`
@@ -492,7 +478,7 @@ impl DistSystem {
                 child
             }
             ForkResult::Child => {
-                init_test_logging();
+                logforth::starter_log::stderr().install();
                 let Err(error) = server.start();
                 panic!("failed to start test server: {error:?}");
             }
