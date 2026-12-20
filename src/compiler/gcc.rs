@@ -910,14 +910,28 @@ fn preprocess_cmd<F, T>(
         }
     }
 
+    let common_args: Vec<&OsString> = parsed_args
+        .common_args
+        .iter()
+        .filter(|arg| !is_compile_only_arg(arg))
+        .collect();
     cmd.args(&parsed_args.preprocessor_args)
         .args(&parsed_args.dependency_args)
-        .args(&parsed_args.common_args)
+        .args(&common_args)
         .args(arch_args);
     if parsed_args.double_dash_input {
         cmd.arg("--");
     }
     cmd.arg(&parsed_args.input).current_dir(cwd);
+}
+
+/// Whether `arg` only changes the compiled output, so the preprocessor
+/// command leaves it out. It stays in the hash and the compile command.
+fn is_compile_only_arg(arg: &OsStr) -> bool {
+    // With `--offload-compress`, clang compresses the offload bundle that a
+    // HIP or CUDA `-E` writes, so the preprocessor output becomes binary
+    // data that sccache can't scan for includes (#2762).
+    arg == "--offload-compress"
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2545,6 +2559,44 @@ mod test {
         let expected_args = ovec!["-x", "c", "-E", "-frewrite-includes", "--", "foo.c"];
         assert_eq!(cmd.args, expected_args);
         assert_eq!(cmd.cwd.as_deref(), Some(Path::new("/build")));
+    }
+
+    #[test]
+    fn test_preprocess_drops_offload_compress() {
+        let args = stringvec![
+            "-x",
+            "hip",
+            "--offload-arch=gfx1100",
+            "--offload-compress",
+            "-c",
+            "foo.hip",
+            "-o",
+            "foo.o"
+        ];
+        let parsed_args = match parse_arguments_clang(args, false) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        // The flag still reaches the compiler and the hash.
+        assert!(
+            parsed_args
+                .common_args
+                .contains(&"--offload-compress".into())
+        );
+        let mut cmd = MockCommand::default();
+        preprocess_cmd(
+            &mut cmd,
+            &parsed_args,
+            &parsed_args.arch_args,
+            Path::new("/build"),
+            false,
+            CCompilerKind::Clang,
+            false,
+            vec![],
+            language_to_gcc_arg,
+        );
+        assert!(cmd.args.contains(&"--offload-arch=gfx1100".into()));
+        assert!(!cmd.args.contains(&"--offload-compress".into()));
     }
 
     #[test]
