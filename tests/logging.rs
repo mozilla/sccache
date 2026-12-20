@@ -21,6 +21,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 use tempfile::TempDir;
+use test_case::test_case;
 
 #[path = "helpers/server_addr.rs"]
 mod server_addr;
@@ -30,90 +31,52 @@ fn sccache_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_sccache"))
 }
 
-#[test]
-fn test_log_timestamp_format_without_millis() {
-    // Test that without SCCACHE_LOG_MILLIS, timestamps have second precision
-    let tempdir = TempDir::new().unwrap();
+fn log_record_regex(millis: bool) -> Regex {
+    let fraction = if millis { r"\.\d{3}" } else { "" };
+    Regex::new(&format!(
+        r"(?m)^\d{{4}}-\d{{2}}-\d{{2}}T\d{{2}}:\d{{2}}:\d{{2}}{fraction}Z\s+DEBUG\s"
+    ))
+    .unwrap()
+}
 
+fn show_stats(spec: &str, millis: Option<&str>) -> String {
+    let tempdir = TempDir::new().unwrap();
     let mut cmd = Command::new(sccache_bin());
     server_addr::with_server_env(&mut cmd)
         .arg("--show-stats")
-        .env("SCCACHE_LOG", "debug")
+        .env("SCCACHE_LOG", spec)
         .env("SCCACHE_DIR", tempdir.path())
         .env_remove("SCCACHE_LOG_MILLIS");
-
-    let output = cmd.output().unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    let timestamp_regex = Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\s+\w+\s+").unwrap();
-
-    // Check that we have at least one log line with the expected format
-    assert!(
-        timestamp_regex.is_match(&stderr),
-        "Expected timestamp format without milliseconds not found in stderr:\n{}",
-        stderr
-    );
-
-    // Ensure NO milliseconds are present (no decimal point after seconds)
-    let millis_regex = Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z").unwrap();
-    assert!(
-        !millis_regex.is_match(&stderr),
-        "Unexpected milliseconds found in timestamp when SCCACHE_LOG_MILLIS not set:\n{}",
-        stderr
-    );
-}
-
-#[test]
-fn test_log_timestamp_format_with_millis() {
-    // Test that with SCCACHE_LOG_MILLIS, timestamps have millisecond precision
-    let tempdir = TempDir::new().unwrap();
-
-    let mut cmd = Command::new(sccache_bin());
-    server_addr::with_server_env(&mut cmd)
-        .arg("--show-stats")
-        .env("SCCACHE_LOG", "debug")
-        .env("SCCACHE_LOG_MILLIS", "1")
-        .env("SCCACHE_DIR", tempdir.path());
-
-    let output = cmd.output().unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    let millis_regex = Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\s+\w+\s+").unwrap();
-
-    // Check that we have at least one log line with millisecond precision
-    assert!(
-        millis_regex.is_match(&stderr),
-        "Expected timestamp format with milliseconds not found in stderr:\n{}",
-        stderr
-    );
-}
-
-#[test]
-fn test_log_millis_flag_with_various_values() {
-    // Test that SCCACHE_LOG_MILLIS accepts any value (not just "1")
-    let tempdir = TempDir::new().unwrap();
-
-    // Pattern for timestamp with milliseconds
-    let millis_regex = Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z").unwrap();
-
-    for value in &["1", "true", "yes", "anything"] {
-        let mut cmd = Command::new(sccache_bin());
-        server_addr::with_server_env(&mut cmd)
-            .arg("--show-stats")
-            .env("SCCACHE_LOG", "debug")
-            .env("SCCACHE_LOG_MILLIS", value)
-            .env("SCCACHE_DIR", tempdir.path());
-
-        let output = cmd.output().unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-
-        assert!(
-            millis_regex.is_match(&stderr),
-            "Expected timestamp with milliseconds for SCCACHE_LOG_MILLIS={}, but not found in:\n{}",
-            value,
-            stderr
-        );
+    if let Some(value) = millis {
+        cmd.env("SCCACHE_LOG_MILLIS", value);
     }
+    let output = cmd.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    stderr.into_owned()
+}
+
+#[test_case(None ; "seconds")]
+#[test_case(Some("1") ; "milliseconds")]
+#[test_case(Some("") ; "empty value")]
+#[test_case(Some("anything") ; "arbitrary value")]
+fn test_log_timestamp_precision(millis: Option<&str>) {
+    let stderr = show_stats("debug", millis);
+    assert!(
+        log_record_regex(millis.is_some()).is_match(&stderr),
+        "{stderr}"
+    );
+    assert!(
+        !log_record_regex(millis.is_none()).is_match(&stderr),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn test_log_message_filter() {
+    let record = log_record_regex(false);
+    assert!(record.is_match(&show_stats("debug/^[A-Za-z]", None)));
+    assert!(!record.is_match(&show_stats("debug/^$", None)));
 }
 
 // `sccache rustc --version` is a compiler-wrapper invocation that needs no source file.
@@ -142,36 +105,30 @@ fn start_server(tempdir: &TempDir) {
     assert!(output.status.success(), "server did not start");
 }
 
-fn log_record_regex() -> Regex {
-    Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\s+DEBUG\s").unwrap()
-}
-
-#[test]
-fn test_compile_wrapper_logs_to_error_log_instead_of_stderr() {
+#[test_case(false ; "seconds")]
+#[test_case(true ; "milliseconds")]
+fn test_compile_wrapper_logs_to_error_log_instead_of_stderr(millis: bool) {
     let tempdir = TempDir::new().unwrap();
     let log_path = tempdir.path().join("client.log");
     start_server(&tempdir);
 
-    let output = wrapper_command(&tempdir)
-        .env("SCCACHE_ERROR_LOG", &log_path)
-        .output()
-        .unwrap();
+    let mut cmd = wrapper_command(&tempdir);
+    if millis {
+        cmd.env("SCCACHE_LOG_MILLIS", "1");
+    }
+    let output = cmd.env("SCCACHE_ERROR_LOG", &log_path).output().unwrap();
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "wrapper failed:\n{}", stderr);
     assert!(String::from_utf8_lossy(&output.stdout).contains("rustc"));
     assert!(
-        !log_record_regex().is_match(&stderr),
+        !log_record_regex(millis).is_match(&stderr),
         "log records reached the wrapped compiler's stderr:\n{}",
         stderr
     );
     let log = std::fs::read_to_string(&log_path).unwrap();
-    assert!(
-        log_record_regex().is_match(&log),
-        "no client log records in {}:\n{}",
-        log_path.display(),
-        log
-    );
+    assert!(log_record_regex(millis).is_match(&log), "{log}");
+    assert!(!log.contains('\x1b'), "{log}");
 }
 
 #[test]
@@ -185,7 +142,7 @@ fn test_compile_wrapper_keeps_logging_to_stderr_without_error_log() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "wrapper failed:\n{}", stderr);
     assert!(
-        log_record_regex().is_match(&stderr),
+        log_record_regex(false).is_match(&stderr),
         "SCCACHE_LOG=debug printed no records to stderr:\n{}",
         stderr
     );

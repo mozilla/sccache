@@ -13,29 +13,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use logforth::record::Level;
 use sccache::{config, dist::ServerId};
 
 mod parse;
 
 pub use parse::try_parse_from;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SyslogConfig {
-    pub app_name: &'static str,
-    pub level: logforth::record::Level,
-}
-
-#[derive(Debug)]
-pub struct ParsedCommand {
-    pub command: Command,
-    pub syslog: Option<SyslogConfig>,
-}
-
 #[derive(Debug)]
 pub enum Command {
     Auth(AuthSubcommand),
-    Scheduler(config::scheduler::Config),
-    Server(config::server::Config),
+    Scheduler(config::scheduler::Config, Option<Level>),
+    Server(config::server::Config, Option<Level>),
 }
 
 #[derive(Debug, PartialEq, Eq)]

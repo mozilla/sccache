@@ -233,7 +233,7 @@ Note that some env variables may need sccache server restart to take effect.
 * `SCCACHE_LOG_MILLIS` when set (to any value), enables millisecond precision timestamps in log output instead of the default second precision.
 * `SCCACHE_ERROR_LOG` path to a file where sccache will log errors
 * `SCCACHE_ERROR_LOG_MAX_SIZE` maximum size of the `SCCACHE_ERROR_LOG` file before it is rotated to `<file>.1`, as a byte count or a size with a K/M/G/T suffix (e.g. `10M`); overrides `error_log_max_size` from the configuration file
-* `SCCACHE_LOG` log level, accepting standard `RUST_LOG` filter directives, see [logforth RustLogFilterBuilder documentation](https://docs.rs/logforth/0.34.0/logforth/filter/rustlog/struct.RustLogFilterBuilder.html) for details
+* `SCCACHE_LOG` accepts comma-separated [log level and target directives](https://docs.rs/logforth/0.34.0/logforth/filter/rustlog/struct.RustLogFilterBuilder.html), such as `warn,sccache::compiler=debug`. An optional `/regex` suffix filters the message text before formatting. Invalid directives or regular expressions cause startup to fail.
 
 ### cache configs
 
