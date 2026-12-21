@@ -25,7 +25,6 @@ use crate::compiler::{DistPackagers, NoopOutputsRewriter};
 #[cfg(feature = "dist-client")]
 use crate::dist::pkg;
 use crate::lru_disk_cache::CACHEDIR_TAG_FILE_NAME;
-#[cfg(feature = "dist-client")]
 use crate::lru_disk_cache::{LruCache, Meter};
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::{
@@ -42,7 +41,6 @@ use semver::Version;
 #[cfg(feature = "dist-client")]
 use std::borrow::Borrow;
 use std::borrow::Cow;
-#[cfg(feature = "dist-client")]
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::env::consts::DLL_EXTENSION;
@@ -518,12 +516,53 @@ impl RememberedDepInfo {
     }
 }
 
-/// [`RememberedDepInfo`] by [`dep_info_key`].
-static REMEMBERED_DEP_INFO: LazyLock<std::sync::Mutex<HashMap<String, RememberedDepInfo>>> =
-    LazyLock::new(Default::default);
+/// [`RememberedDepInfo`] by [`dep_info_key`], least recently used first out.
+static REMEMBERED_DEP_INFO: LazyLock<
+    std::sync::Mutex<LruCache<String, RememberedDepInfo, RandomState, RememberedDepInfoSize>>,
+> = LazyLock::new(|| {
+    std::sync::Mutex::new(LruCache::with_meter(
+        REMEMBERED_DEP_INFO_CAPACITY,
+        RememberedDepInfoSize,
+    ))
+});
 
-/// Bound on [`REMEMBERED_DEP_INFO`]; it is cleared when reached.
-const MAX_REMEMBERED_DEP_INFO: usize = 10_000;
+/// Bound on [`REMEMBERED_DEP_INFO`] in bytes. A long-lived server otherwise keeps
+/// every key a changing environment produces, each with its full dep-info text.
+const REMEMBERED_DEP_INFO_CAPACITY: u64 = 64 * 1024 * 1024;
+
+/// Sizes a remembered entry by the data it holds. The dep-info text is most of
+/// it; paths, hashes and environment entries add to it.
+struct RememberedDepInfoSize;
+
+impl Meter<String, RememberedDepInfo> for RememberedDepInfoSize {
+    type Measure = usize;
+    fn measure<Q: ?Sized>(&self, _key: &Q, value: &RememberedDepInfo) -> usize
+    where
+        String: std::borrow::Borrow<Q>,
+    {
+        // The key (a hex digest) and the struct itself.
+        const OVERHEAD: usize = 256;
+        let (externs, libs, target) = &value.inputs;
+        let strings = |items: &[String]| items.iter().map(String::len).sum::<usize>();
+        OVERHEAD
+            + value.dep_info.len()
+            + value
+                .source_files
+                .iter()
+                .map(|path| path.as_os_str().len())
+                .sum::<usize>()
+            + strings(&value.source_hashes)
+            + strings(&value.outputs)
+            + strings(externs)
+            + strings(libs)
+            + strings(target)
+            + value
+                .env_deps
+                .iter()
+                .map(|(var, val)| var.len() + val.as_ref().map_or(0, |val| val.len()))
+                .sum::<usize>()
+    }
+}
 
 /// Environment variables left out of [`dep_info_key`]: they hold jobserver
 /// file descriptors, which change on every build.
@@ -606,9 +645,6 @@ fn remember_dep_info(
     let mut remembered = REMEMBERED_DEP_INFO
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if remembered.len() >= MAX_REMEMBERED_DEP_INFO {
-        remembered.clear();
-    }
     remembered.insert(key, dep_info);
 }
 
@@ -3559,6 +3595,25 @@ pub fn is_rmeta_artifact_notification(line: &[u8]) -> bool {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_remembered_dep_info_is_bounded_in_bytes() {
+        let entry = |size: usize| RememberedDepInfo {
+            inputs: Default::default(),
+            source_files: vec![],
+            source_hashes: vec![],
+            env_deps: vec![],
+            dep_info: "x".repeat(size),
+            outputs: vec![],
+        };
+        let mut cache = LruCache::with_meter(1000, RememberedDepInfoSize);
+        cache.insert("first".to_string(), entry(400));
+        cache.insert("second".to_string(), entry(400));
+        // Together they are over the cap, so the least recently used one goes.
+        assert!(cache.get("first").is_none());
+        assert!(cache.get("second").is_some());
+        assert!(cache.size() <= cache.capacity());
+    }
 
     use crate::compiler::*;
     use crate::mock_command::*;
