@@ -18,7 +18,9 @@ use crate::compiler::{
     CacheControl, CompileResult, Compiler, CompilerArguments, CompilerHasher, CompilerKind,
     CompilerProxy, DistType, Language, MissType, NO_CRATE_TYPE_PASSED, get_compiler_info,
 };
-use crate::compiler::{DirectCacheType, PreprocessorCacheEntry};
+use crate::compiler::{
+    DirectCacheType, MAX_PREPROCESSOR_CACHE_ENTRY_BYTES, PreprocessorCacheEntry,
+};
 #[cfg(feature = "dist-client")]
 use crate::config;
 use crate::config::Config;
@@ -1057,11 +1059,10 @@ where
                         .get_preprocessor_cache_entry(&key)
                         .await
                         .map(|opt| {
-                            opt.and_then(|mut seekable| {
-                                use std::io::Read;
-                                let mut buf = vec![];
-                                seekable.read_to_end(&mut buf).ok()?;
-                                Some(buf)
+                            opt.and_then(|seekable| {
+                                util::read_up_to(seekable, MAX_PREPROCESSOR_CACHE_ENTRY_BYTES)
+                                    .ok()
+                                    .flatten()
                             })
                         })
                         .map_err(|e| format!("{e:#}"));
