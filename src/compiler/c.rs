@@ -462,6 +462,9 @@ where
         let needs_preprocessing = self.parsed_args.language.needs_c_preprocessing();
 
         let use_preprocessor_cache_mode = if needs_preprocessing {
+            if !preprocessor_cache_mode_config.use_preprocessor_cache_mode {
+                debug!("[{out_pretty}]: Preprocessor cache mode is off in the configuration");
+            }
             let can_use_preprocessor_cache_mode = preprocessor_cache_mode_config
                 .use_preprocessor_cache_mode
                 && !too_hard_for_preprocessor_cache_mode;
@@ -525,6 +528,11 @@ where
         } else {
             None
         };
+        if use_preprocessor_cache_mode && preprocessor_key.is_none() {
+            debug!(
+                "[{out_pretty}]: Disabling preprocessor cache because of a time macro in the input file"
+            );
+        }
 
         let direct_attempted = preprocessor_key.is_some() && cache_control == CacheControl::Default;
 
@@ -547,7 +555,7 @@ where
                     .get_preprocessor_cache_entry(preprocessor_key)
                     .await?
                 && let Some(preprocessor_cache_entry) =
-                    read_preprocessor_cache_entry(&mut seekable, preprocessor_key)
+                    read_preprocessor_cache_entry(&mut seekable, preprocessor_key, out_pretty)
             {
                 let hit = preprocessor_cache_entry
                     .lookup_result_digest(preprocessor_cache_mode_config, entry_root.as_deref());
@@ -582,8 +590,18 @@ where
                         direct_cache_type: DirectCacheType::Hit,
                     });
                 } else {
-                    debug!("[{out_pretty}]: Preprocessor cache miss: {preprocessor_key}");
+                    debug!(
+                        "[{out_pretty}]: Preprocessor cache miss: {preprocessor_key}, no result matches the include files"
+                    );
                 }
+            } else if direct_attempted && let Some(preprocessor_key) = &preprocessor_key {
+                debug!(
+                    "[{out_pretty}]: Preprocessor cache miss: {preprocessor_key}, no usable entry"
+                );
+            } else if preprocessor_key.is_some() {
+                debug!(
+                    "[{out_pretty}]: Skipping the preprocessor cache lookup because of {cache_control:?}"
+                );
             }
 
             let result = self
@@ -788,6 +806,7 @@ const COMPRESSED_CLANG_OFFLOAD_BUNDLE_MAGIC: &[u8] = b"CCOB";
 fn read_preprocessor_cache_entry(
     mut entry: impl io::Read,
     key: &str,
+    out_pretty: &str,
 ) -> Option<PreprocessorCacheEntry> {
     let mut buf = vec![];
     let result = entry
@@ -797,7 +816,7 @@ fn read_preprocessor_cache_entry(
     match result {
         Ok(entry) => Some(entry),
         Err(e) => {
-            debug!("Ignoring unreadable preprocessor cache entry {key}: {e}");
+            debug!("[{out_pretty}]: Ignoring unreadable preprocessor cache entry {key}: {e}");
             None
         }
     }
