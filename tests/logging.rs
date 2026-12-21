@@ -260,13 +260,35 @@ fn test_preprocessor_cache_lookup_is_logged() {
 
     let miss = Regex::new(r"\[test\.o\]: Preprocessor cache miss: \S+, no usable entry").unwrap();
     assert!(miss.is_match(&log), "no {miss} in the server log:\n{log}");
+    expect(
+        &log,
+        "[test.o]: compile result: cache miss (Normal, preprocessor cache miss)",
+    );
+
     let log = compile_test_c(&tempdir, &[]).unwrap();
     expect(&log, "[test.o]: Preprocessor cache hit: ");
+    expect(
+        &log,
+        "[test.o]: compile result: cache hit (preprocessor cache hit)",
+    );
+
     let log = compile_test_c(&tempdir, &[("SCCACHE_RECACHE", "1")]).unwrap();
     expect(
         &log,
         "[test.o]: Skipping the preprocessor cache lookup because of ForceRecache",
     );
+    expect(
+        &log,
+        "[test.o]: compile result: cache miss (ForcedRecache, preprocessor cache not used)",
+    );
+
+    std::fs::write(&header, "int x = 1;\n").unwrap();
+    let log = compile_test_c(&tempdir, &[]).unwrap();
+    let miss = Regex::new(
+        r"\[test\.o\]: Preprocessor cache miss: \S+, no result matches the include files",
+    )
+    .unwrap();
+    assert!(miss.is_match(&log), "no {miss} in the server log:\n{log}");
 
     std::fs::write(tempdir.path().join("test.c"), "const char *t = __TIME__;\n").unwrap();
     let log = compile_test_c(&tempdir, &[]).unwrap();

@@ -1373,6 +1373,16 @@ pub enum DirectCacheType {
     NotAttempted,
 }
 
+impl fmt::Display for DirectCacheType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            DirectCacheType::Hit => "preprocessor cache hit",
+            DirectCacheType::Miss => "preprocessor cache miss",
+            DirectCacheType::NotAttempted => "preprocessor cache not used",
+        })
+    }
+}
+
 /// Specifics about cache misses.
 #[derive(Debug, PartialEq, Eq)]
 pub enum MissType {
