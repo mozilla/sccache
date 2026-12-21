@@ -43,9 +43,19 @@ const CACHEDIR_TAG_CONTENTS: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc
 /// bytes are harmless.
 fn write_cache_dir_tag<P: AsRef<Path>>(root: P) {
     let tag = root.as_ref().join(CACHEDIR_TAG_FILE_NAME);
+    // A FIFO or device in place of the tag would block both the read and the
+    // create below, so leave it alone.
+    if fs::metadata(&tag).is_ok_and(|meta| !meta.is_file()) {
+        return;
+    }
     // Skip the write when the tag already matches, so cache hits don't dirty
     // the directory's mtime.
-    if fs::read(&tag).is_ok_and(|buf| buf == CACHEDIR_TAG_CONTENTS) {
+    let matches = open_regular_file(&tag).and_then(|mut f| {
+        let mut buf = vec![];
+        f.read_to_end(&mut buf)?;
+        Ok(buf == CACHEDIR_TAG_CONTENTS)
+    });
+    if matches.is_ok_and(|same| same) {
         return;
     }
     if let Err(e) = fs::File::create(&tag).and_then(|mut f| f.write_all(CACHEDIR_TAG_CONTENTS)) {
@@ -55,6 +65,29 @@ fn write_cache_dir_tag<P: AsRef<Path>>(root: P) {
             e
         );
     }
+}
+
+/// Opens a cache entry for reading, refusing anything that is not a regular
+/// file. On Unix the open does not wait for a FIFO or device that replaced the
+/// entry, which would otherwise hold the disk-cache lock.
+fn open_regular_file(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    let file = {
+        use fs::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cache entry is not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 struct FileSize;
@@ -426,9 +459,12 @@ impl LruDiskCache {
             .get(rel_path)
             .ok_or(Error::FileNotInCache)
             .and_then(|_| {
+                // Open first, so that a FIFO in place of the entry is refused before its
+                // times are touched.
+                let file = open_regular_file(&path)?;
                 let t = FileTime::now();
                 set_file_times(&path, t, t)?;
-                File::open(path).map_err(Into::into)
+                Ok(file)
             })
     }
 
@@ -447,7 +483,7 @@ impl LruDiskCache {
     /// `Err(Error::FileNotInCache)`.
     pub fn get_untouched<K: AsRef<OsStr>>(&mut self, key: K) -> Result<Box<dyn ReadSeek>> {
         let path = self.get_abs_path(key).ok_or(Error::FileNotInCache)?;
-        Ok(Box::new(File::open(path)?))
+        Ok(Box::new(open_regular_file(&path)?))
     }
 
     /// Return the absolute path for `key` if it is present in the cache, without opening the
@@ -837,5 +873,61 @@ mod tests {
         c.insert_bytes("b", &[0u8; 30]).unwrap();
         assert!(nested.join(CACHEDIR_TAG_FILE_NAME).exists());
         assert!(f.tmp().join(CACHEDIR_TAG_FILE_NAME).exists());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod fifo_tests {
+    use super::{CACHEDIR_TAG_FILE_NAME, LruDiskCache};
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn make_fifo(path: &Path) {
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated string for the duration of the call.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    }
+
+    #[test]
+    fn entry_replaced_by_fifo_is_a_miss_not_a_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = LruDiskCache::new(dir.path(), 1024).unwrap();
+        cache.insert_bytes("entry", b"data").unwrap();
+        let path = dir.path().join("entry");
+        std::fs::remove_file(&path).unwrap();
+        make_fifo(&path);
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut cache = cache;
+            let misses = (
+                cache.get("entry").is_err(),
+                cache.get_untouched("entry").is_err(),
+            );
+            let _ = tx.send(misses);
+        });
+        let misses = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("opening the FIFO blocked");
+        assert_eq!(misses, (true, true));
+    }
+
+    #[test]
+    fn fifo_cache_dir_tag_does_not_block_init() {
+        let dir = tempfile::tempdir().unwrap();
+        make_fifo(&dir.path().join(CACHEDIR_TAG_FILE_NAME));
+
+        let (tx, rx) = mpsc::channel();
+        let root = dir.path().to_path_buf();
+        std::thread::spawn(move || {
+            let _ = tx.send(LruDiskCache::new(&root, 1024).is_ok());
+        });
+        let created = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("reading the FIFO cache dir tag blocked");
+        assert!(created);
     }
 }
