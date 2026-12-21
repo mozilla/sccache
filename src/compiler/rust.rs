@@ -553,7 +553,9 @@ fn dep_info_key(
         arg.hash(&mut HashToDigest { digest: &mut m });
     }
     m.delimiter(b"cwd");
-    cwd.hash(&mut HashToDigest { digest: &mut m });
+    // Hash the raw bytes with a length prefix. `Path`'s own Hash skips the
+    // separators, so `crates/payments/auth` and `cratespaym/ent/sauth` would collide.
+    cwd.as_os_str().hash(&mut HashToDigest { digest: &mut m });
     m.delimiter(b"env");
     let mut env_vars: Vec<_> = env_vars
         .iter()
@@ -3559,6 +3561,13 @@ pub fn is_rmeta_artifact_notification(line: &[u8]) -> bool {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_dep_info_key_separates_cwd_components() {
+        let key = |cwd: &str| dep_info_key(&[], "1.0", &[], Path::new(cwd), &[]);
+        assert_eq!(key("crates/payments/auth"), key("crates/payments/auth"));
+        assert_ne!(key("crates/payments/auth"), key("cratespaym/ent/sauth"));
+    }
 
     use crate::compiler::*;
     use crate::mock_command::*;
