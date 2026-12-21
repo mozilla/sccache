@@ -15,6 +15,7 @@ As defined by the [gcc docs](https://gcc.gnu.org/onlinedocs/gcc-4.6.3/gcc/Overal
 Implementation details:
 - The gcc implementation in sccache supports all of these.
 - sccache will not expand concatenated arguments such as `-include@foo` (see [#150](https://github.com/mozilla/sccache/issues/150#issuecomment-318586953) for more on this).
+- The tools gcc starts do expand them, so a compilation with `-Wa,@file`, `-Wp,@file` or `--for-assembler=@file` is not cached.
 - Recursive files are processed depth-first; when an @file option is encountered, its contents are read and each option is evaluated in-place before continuing to options following the @file.
 
 ## MSVC

@@ -291,6 +291,12 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("@", OsString, Concatenated, TooHard),
 ]);
 
+fn starts_comma_item_with_at(items: &[u8]) -> bool {
+    items
+        .split(|&b| b == b',')
+        .any(|item| item.starts_with(b"@"))
+}
+
 /// Parse `arguments`, determining whether it is supported.
 ///
 /// If any of the entries in `arguments` result in a compilation that
@@ -375,11 +381,29 @@ where
                     cannot_cache!("@");
                 }
             }
-            // Empirically, concatenated arguments appear not to interpret '@' as
-            // an include directive, so just continue.
+            // The driver doesn't expand '@' in concatenated arguments, but the tools it
+            // starts do: cc1 in `-Wp,@file`, GNU as in `-Wa,@file` or
+            // `--for-assembler=@file`. The file's contents would be missing from the hash.
+            Argument::WithValue(_, ref v, ArgDisposition::Concatenated(Some(b','))) => {
+                if starts_comma_item_with_at(v.clone().into_arg_os_string().as_encoded_bytes()) {
+                    cannot_cache!("@");
+                }
+            }
+            Argument::UnknownFlag(ref flag) => {
+                let flag = flag.as_encoded_bytes();
+                let passes_file = match flag.strip_prefix(b"-Wa,") {
+                    Some(items) => starts_comma_item_with_at(items),
+                    None => flag
+                        .iter()
+                        .position(|&b| b == b'=')
+                        .is_some_and(|i| flag.get(i + 1) == Some(&b'@')),
+                };
+                if passes_file {
+                    cannot_cache!("@");
+                }
+            }
             Argument::WithValue(_, _, ArgDisposition::Concatenated(_))
             | Argument::Raw(_)
-            | Argument::UnknownFlag(_)
             | Argument::Flag(_, _) => {}
         }
 
@@ -2871,6 +2895,37 @@ mod test {
             CompilerArguments::CannotCache("@", None),
             parse_arguments_(stringvec!["-c", "foo.c", "-o", "@foo"], false)
         );
+    }
+
+    #[test]
+    fn test_parse_arguments_response_file_for_subtools() {
+        for arg in [
+            "-Wa,@asflags",
+            "-Wa,--noexecstack,@asflags",
+            "--for-assembler=@asflags",
+            "-Wp,@ppflags",
+            "-Wp,-DFOO,@ppflags",
+        ] {
+            assert_eq!(
+                CompilerArguments::CannotCache("@", None),
+                parse_arguments_(stringvec!["-c", "foo.c", arg, "-o", "foo.o"], false),
+                "{arg}"
+            );
+            assert_eq!(
+                CompilerArguments::CannotCache("@", None),
+                parse_arguments_clang(stringvec!["-c", "foo.c", arg, "-o", "foo.o"], false),
+                "{arg}"
+            );
+        }
+        for arg in ["-Wa,--noexecstack", "-Wa,-alh=foo@bar.lst", "-Wp,-DFOO=@"] {
+            assert!(
+                matches!(
+                    parse_arguments_(stringvec!["-c", "foo.c", arg, "-o", "foo.o"], false),
+                    CompilerArguments::Ok(_)
+                ),
+                "{arg}"
+            );
+        }
     }
 
     #[test]
