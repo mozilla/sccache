@@ -340,6 +340,13 @@ impl Default for CacheWrite {
     }
 }
 
+/// Whether `path` is a regular file or does not exist. A symlink or special file
+/// is not something the compiler wrote, and storing it would store whatever it
+/// points to, such as server state under /proc.
+pub fn is_regular_or_absent(path: &Path) -> bool {
+    fs::symlink_metadata(path).map_or(true, |meta| meta.is_file())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,5 +561,23 @@ mod tests {
 
         let result = runtime.block_on(cache_read.extract_objects(objects, pool));
         assert!(result.is_ok(), "Extracting to NUL should succeed");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod symlink_tests {
+    use super::is_regular_or_absent;
+
+    #[test]
+    fn symlink_output_is_not_regular() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("foo.o");
+        std::fs::write(&file, b"object").unwrap();
+        let link = dir.path().join("link.o");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+
+        assert!(is_regular_or_absent(&file));
+        assert!(!is_regular_or_absent(&link));
+        assert!(is_regular_or_absent(&dir.path().join("missing.o")));
     }
 }

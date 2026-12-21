@@ -815,6 +815,12 @@ where
 
     // If the language doesn't need preprocessing, it doesn't generate a dependency file. See issue #2664
     if language.needs_c_preprocessing() {
+        // -MF alone names a file the compiler does not write. Only -MD and -MMD (in
+        // any spelling, such as -Wp,-MD,file) make it one to store.
+        let generates_depfile = arguments.iter().any(|arg| {
+            let arg = arg.to_string_lossy();
+            arg.contains("-MD") || arg.contains("-MMD")
+        });
         if need_explicit_dep_target {
             dependency_args.push(dep_flag);
             dependency_args.push(dep_target.unwrap_or_else(|| output.clone().into_os_string()));
@@ -824,7 +830,7 @@ where
             dependency_args.push(Path::new(&output).with_extension("d").into_os_string());
         }
 
-        if let Some(path) = dep_path {
+        if let Some(path) = dep_path.filter(|_| generates_depfile) {
             outputs.insert(
                 "d",
                 ArtifactDescriptor {
@@ -1822,6 +1828,35 @@ mod test {
     }
 
     #[test]
+    fn test_parse_arguments_mf_without_dependency_generation_is_not_an_output() {
+        let outputs = |args: Vec<String>| match parse_arguments_(args, false) {
+            CompilerArguments::Ok(args) => args.outputs,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert!(
+            !outputs(stringvec!["-c", "foo.c", "-o", "foo.o", "-MF", "foo.d"]).contains_key("d")
+        );
+        assert!(
+            outputs(stringvec![
+                "-c", "foo.c", "-o", "foo.o", "-MD", "-MF", "foo.d"
+            ])
+            .contains_key("d")
+        );
+        assert!(
+            outputs(stringvec![
+                "-c",
+                "foo.c",
+                "-o",
+                "foo.o",
+                "-Wp,-MMD,foo.d",
+                "-MF",
+                "foo.d"
+            ])
+            .contains_key("d")
+        );
+    }
+
+    #[test]
     fn test_parse_arguments_depfile_for_raw_assembly_gcc() {
         let args = stringvec!["-c", "foo.s", "-o", "foo.o", "-MD", "-MF", "foo.d"];
         let ParsedArguments {
@@ -2055,15 +2090,10 @@ mod test {
                     path: "foo.o".into(),
                     optional: false
                 }
-            ),
-            (
-                "d",
-                ArtifactDescriptor {
-                    path: "foo.o.d".into(),
-                    optional: false
-                }
             )
         );
+        // Without -MD the compiler writes no dependency file, so there is nothing to store.
+        assert!(!outputs.contains_key("d"));
         assert_eq!(ovec!["-MF", "foo.o.d"], dependency_args);
         assert_eq!(ovec!["-nostdinc"], preprocessor_args);
         assert_eq!(ovec!["-fabc"], common_args);
@@ -2202,15 +2232,10 @@ mod test {
                     path: "foo.o".into(),
                     optional: false
                 }
-            ),
-            (
-                "d",
-                ArtifactDescriptor {
-                    path: "foo.o.d".into(),
-                    optional: false
-                }
             )
         );
+        // Without -MD the compiler writes no dependency file, so there is nothing to store.
+        assert!(!outputs.contains_key("d"));
         assert_eq!(ovec!["-MF", "foo.o.d"], dependency_args);
         assert_eq!(ovec!["-fabc"], common_args);
         assert!(!msvc_show_includes);
