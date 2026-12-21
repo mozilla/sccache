@@ -73,6 +73,14 @@ impl AzureBlobCache {
                         "Azure cache accepts either a connection string or a storage account / endpoint (Entra ID), not both."
                     );
                 }
+                // Without its own credentials, opendal signs with ambient Entra ID
+                // credentials and sends that bearer token to the endpoint the string
+                // names, plain http included. Refuse rather than do that.
+                if !connection_string_has_credentials(connection_string) {
+                    bail!(
+                        "Azure connection string has neither AccountKey nor SharedAccessSignature; add one, or use the Entra ID settings instead."
+                    );
+                }
                 Azblob::from_connection_string(connection_string)?
                     .container(container)
                     .root(key_prefix)
@@ -95,6 +103,22 @@ impl AzureBlobCache {
             .layer(LoggingLayer::default());
         Ok(op)
     }
+}
+
+/// Whether opendal signs with the credentials in `connection_string`, mirroring
+/// how `azure_config_from_connection_string` reads them.
+fn connection_string_has_credentials(connection_string: &str) -> bool {
+    let normalized = connection_string.replace('\n', "");
+    let fields: Vec<(&str, &str)> = normalized
+        .split(';')
+        .filter(|field| !field.is_empty())
+        .filter_map(|field| field.trim().split_once('='))
+        .collect();
+    let has = |name: &str| fields.iter().any(|(key, _)| *key == name);
+    let development = fields
+        .iter()
+        .any(|(key, value)| *key == "UseDevelopmentStorage" && *value == "true");
+    development || has("SharedAccessSignature") || (has("AccountName") && has("AccountKey"))
 }
 
 /// Resolve the Azure Blob endpoint for the Entra ID (passwordless) path.
@@ -277,6 +301,41 @@ mod test {
         let op = AzureBlobCache::build(Some(conn), "container", "prefix", None, None).unwrap();
         assert_eq!(op.info().scheme(), "azblob");
         assert_eq!(op.info().name(), "container");
+    }
+
+    #[test]
+    fn test_connection_string_has_credentials() {
+        let key = "DefaultEndpointsProtocol=http;AccountName=acct;AccountKey=dGVzdGtleQ==;BlobEndpoint=http://127.0.0.1:10000/acct";
+        assert!(connection_string_has_credentials(key));
+        assert!(connection_string_has_credentials(
+            "BlobEndpoint=https://acct.blob.core.windows.net;SharedAccessSignature=sv=2022&sig=x"
+        ));
+        assert!(connection_string_has_credentials(
+            "UseDevelopmentStorage=true"
+        ));
+        // A key without an account name is ignored by opendal, so it is no credential.
+        assert!(!connection_string_has_credentials(
+            "AccountKey=dGVzdGtleQ==;BlobEndpoint=http://x.example:10000/acct"
+        ));
+        assert!(!connection_string_has_credentials(
+            "DefaultEndpointsProtocol=http;AccountName=acct;BlobEndpoint=http://x.example:10000/acct"
+        ));
+    }
+
+    #[test]
+    fn test_build_rejects_connection_string_without_credentials() {
+        let err = AzureBlobCache::build(
+            Some("DefaultEndpointsProtocol=http;AccountName=acct;BlobEndpoint=http://x.example:10000/acct"),
+            "container",
+            "prefix",
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("neither AccountKey nor SharedAccessSignature")
+        );
     }
 
     #[test]
