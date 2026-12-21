@@ -78,6 +78,26 @@ fn check_output(output: &Output) -> Result<()> {
     Ok(())
 }
 
+// Only this process and the bubblewrap it starts need to get in here. The overlay upper
+// directories hold every client's inputs and outputs, and since builds run as uid 0, anything a
+// job makes set-uid would be a set-uid root file for any local user who can reach it.
+fn create_builder_dirs(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| {
+            format!(
+                "Failed to create base directory for builder {}",
+                dir.display()
+            )
+        })?;
+    fs::create_dir(dir.join("builds")).context("Failed to create builder builds directory")?;
+    fs::create_dir(dir.join("toolchains"))
+        .context("Failed to create builder toolchains directory")?;
+    Ok(())
+}
+
 fn join_suffix<P: AsRef<Path>>(path: &Path, suffix: P) -> PathBuf {
     let suffixpath = suffix.as_ref();
     let mut components = suffixpath.components();
@@ -174,11 +194,7 @@ impl OverlayBuilder {
             toolchain_dir_map: Mutex::new(HashMap::new()),
         };
         ret.cleanup()?;
-        fs::create_dir(&ret.dir).context("Failed to create base directory for builder")?;
-        fs::create_dir(ret.dir.join("builds"))
-            .context("Failed to create builder builds directory")?;
-        fs::create_dir(ret.dir.join("toolchains"))
-            .context("Failed to create builder toolchains directory")?;
+        create_builder_dirs(&ret.dir)?;
         Ok(ret)
     }
 
@@ -917,6 +933,18 @@ impl BuilderIncoming for DockerBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builder_dir_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let td = tempfile::tempdir().unwrap();
+        let dir = td.path().join("build");
+        create_builder_dirs(&dir).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+        assert!(dir.join("builds").is_dir());
+        assert!(dir.join("toolchains").is_dir());
+    }
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use sccache::util::Digest;
