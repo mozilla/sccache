@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::cache::cache_io::is_regular_or_absent;
 use crate::cache::utils::get_file_mode;
 use crate::cache::{
     Cache, CacheRead, CacheWrite, DecompressionFailure, FileObjectSource, Storage, write_output,
@@ -840,6 +841,18 @@ where
                         "[{}]: Compiled in {}, but not cacheable",
                         out_pretty,
                         fmt_duration_as_secs(&duration_compilation)
+                    );
+                    return Ok((
+                        CompileResult::NotCacheable(dist_type, duration_compilation),
+                        compiler_result,
+                    ));
+                }
+                if let Some(output) = outputs.iter().find(|o| !is_regular_or_absent(&o.path)) {
+                    debug!(
+                        "[{}]: Compiled in {}, but {:?} is not a regular file, not storing in cache",
+                        out_pretty,
+                        fmt_duration_as_secs(&duration_compilation),
+                        output.path
                     );
                     return Ok((
                         CompileResult::NotCacheable(dist_type, duration_compilation),
