@@ -862,10 +862,18 @@ pub fn parse_arguments(
         args.push(a);
     }
 
-    for (args, append_fn) in Iterator::zip(
-        [xclangs, clangs].iter(),
-        &[xclang_append, dash_clang_append],
-    ) {
+    for (args, append_fn, is_xclang) in [
+        (
+            &xclangs,
+            xclang_append as fn(OsString, &mut Vec<OsString>),
+            true,
+        ),
+        (
+            &clangs,
+            dash_clang_append as fn(OsString, &mut Vec<OsString>),
+            false,
+        ),
+    ] {
         let it = gcc::ExpandIncludeFile::new(cwd, args);
         for arg in ArgsIter::new(it, (&gcc::ARGS[..], &clang::ARGS[..])) {
             let arg = try_or_cannot_cache!(arg, "argument parse");
@@ -890,8 +898,15 @@ pub fn parse_arguments(
                     arg.flag_str()
                         .unwrap_or("Can't handle complex arguments through clang",)
                 ),
+                // An unknown -Xclang value may name a file (a plugin or a bitcode
+                // link), and it would be hashed as text. gcc::parse_arguments
+                // refuses it for the same reason.
                 None => match arg {
-                    Argument::Raw(_) | Argument::UnknownFlag(_) => &mut common_args,
+                    Argument::Raw(_) | Argument::UnknownFlag(_) if !is_xclang => &mut common_args,
+                    Argument::Raw(flag) | Argument::UnknownFlag(flag) => cannot_cache!(
+                        "Can't handle Raw or UnknownFlag arguments with -Xclang",
+                        flag.to_str().unwrap_or("").to_string()
+                    ),
                     _ => unreachable!(),
                 },
                 Some(DiagnosticsColor(_))
@@ -2240,6 +2255,25 @@ mod test {
                 CompilerArguments::CannotCache(..)
             ));
         }
+    }
+
+    #[test]
+    fn test_parse_arguments_xclang_unknown_value_not_cacheable() {
+        let args = ovec![
+            "-c",
+            "-Xclang",
+            "-mlink-bitcode-file",
+            "-Xclang",
+            "policy.bc",
+            "foo.c"
+        ];
+        assert!(matches!(
+            parse_arguments_clang(args),
+            CompilerArguments::CannotCache(
+                "Can't handle Raw or UnknownFlag arguments with -Xclang",
+                _
+            )
+        ));
     }
 
     #[test]
