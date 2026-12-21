@@ -196,7 +196,8 @@ the scheduler will validate tokens from the client:
 client_auth = { type = "mozilla" }
 
 # Will forward the valid JWT token onto another URL in the `Bearer` header, with a
-# success response indicating the token is valid. Optional `cache_secs` how long
+# success response indicating the token is valid. Redirects are not followed: the
+# URL itself must answer with a success status. Optional `cache_secs` how long
 # to cache successful authentication for.
 client_auth = { type = "proxy_token", url = "...", cache_secs = 60 }
 ```

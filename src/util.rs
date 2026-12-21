@@ -1253,7 +1253,7 @@ pub(crate) fn new_reqwest_client_builder() -> reqwest::Result<reqwest::ClientBui
 /// Create a blocking reqwest client builder using the platform verifier, augmented with
 /// Mozilla roots when the verifier supports additional trust anchors.
 #[cfg(any_dist)]
-pub(crate) fn new_reqwest_blocking_builder() -> reqwest::Result<reqwest::blocking::ClientBuilder> {
+pub fn new_reqwest_blocking_builder() -> reqwest::Result<reqwest::blocking::ClientBuilder> {
     let builder = reqwest::blocking::Client::builder();
 
     // See `new_reqwest_client_builder`: Android cannot merge extra verifier roots.
