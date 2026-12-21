@@ -20,7 +20,11 @@ use base64::prelude::BASE64_STANDARD;
 use opendal::Operator;
 use opendal::{OperationContext, services::Gcs};
 use opendal_layer_logging::LoggingLayer;
-use reqsign_google::{FileCredentialProvider, ServiceAccountTokenCredentialProvider};
+use reqsign_core::{Context as ReqsignContext, ProvideCredential};
+use reqsign_google::{
+    Credential, FileCredentialProvider, ServiceAccountTokenCredentialProvider,
+    StaticCredentialProvider,
+};
 use serde::Deserialize;
 use url::Url;
 
@@ -72,7 +76,11 @@ impl GCSCache {
                 )
             } else {
                 match credential_with_default_format(path) {
-                    Some(credential) => builder.credential(&credential),
+                    Some(credential) => builder.credential_provider(RedactedCredential(
+                        StaticCredentialProvider::from_base64(&credential)
+                            .map_err(|err| anyhow!("gcs credential is invalid: {err}"))?
+                            .with_scope(rw_to_scope(rw_mode)),
+                    )),
                     None => builder.credential_path(path),
                 }
             };
@@ -104,6 +112,27 @@ fn is_service_account_key(path: &str) -> bool {
         .ok()
         .and_then(|content| serde_json::from_slice::<serde_json::Value>(&content).ok())
         .is_some_and(|credential| credential["type"] == "service_account")
+}
+
+/// A static credential that keeps its contents out of `Debug`. reqsign logs the
+/// `Debug` output of its providers, and the derived one would print the whole key.
+struct RedactedCredential(StaticCredentialProvider);
+
+impl std::fmt::Debug for RedactedCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RedactedCredential")
+    }
+}
+
+impl ProvideCredential for RedactedCredential {
+    type Credential = Credential;
+
+    async fn provide_credential(
+        &self,
+        ctx: &ReqsignContext,
+    ) -> reqsign_core::Result<Option<Self::Credential>> {
+        self.0.provide_credential(ctx).await
+    }
 }
 
 // Default omitted file/URL formats to text per AIP-4117 until OpenDAL ships
@@ -300,6 +329,15 @@ mod tests {
                 assert_eq!(exchanges.load(Ordering::SeqCst), 1);
             }
         }
+    }
+
+    #[test]
+    fn test_redacted_credential_debug_hides_key_material() {
+        let content = r#"{"type":"external_account","token":"TOPSECRET"}"#;
+        let provider = StaticCredentialProvider::from_base64(BASE64_STANDARD.encode(content))
+            .expect("valid base64");
+        let shown = format!("{:?}", RedactedCredential(provider));
+        assert_eq!(shown, "RedactedCredential");
     }
 
     #[test]

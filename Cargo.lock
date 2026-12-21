@@ -3419,6 +3419,7 @@ dependencies = [
  "predicates",
  "rand 0.8.8",
  "regex",
+ "reqsign-core",
  "reqsign-google",
  "reqwest",
  "rouille",
