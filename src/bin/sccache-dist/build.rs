@@ -98,6 +98,22 @@ fn create_builder_dirs(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+// Sessions and process groups are not namespaced, so without --new-session the compile would
+// share ours: it could signal this process with kill(0, ..) and, if we were started from a
+// terminal, type into it via /dev/tty and TIOCSTI (CVE-2017-5226).
+const BWRAP_ISOLATION_ARGS: &[&str] = &[
+    "--die-with-parent",
+    "--new-session",
+    "--cap-drop",
+    "ALL",
+    "--unshare-user",
+    "--unshare-cgroup",
+    "--unshare-ipc",
+    "--unshare-pid",
+    "--unshare-net",
+    "--unshare-uts",
+];
+
 fn join_suffix<P: AsRef<Path>>(path: &Path, suffix: P) -> PathBuf {
     let suffixpath = suffix.as_ref();
     let mut components = suffixpath.components();
@@ -402,16 +418,7 @@ impl OverlayBuilder {
                     // - The order of bind vs proc + dev is important - the new root must be put in place
                     //   first, otherwise proc and dev get hidden
                     let mut cmd = Command::new(bubblewrap);
-                    cmd.arg("--die-with-parent")
-                        .args(["--cap-drop", "ALL"])
-                        .args([
-                            "--unshare-user",
-                            "--unshare-cgroup",
-                            "--unshare-ipc",
-                            "--unshare-pid",
-                            "--unshare-net",
-                            "--unshare-uts",
-                        ])
+                    cmd.args(BWRAP_ISOLATION_ARGS)
                         .arg("--bind")
                         .arg(&target_dir)
                         .arg("/")
@@ -947,6 +954,13 @@ mod tests {
         assert_eq!(mode & 0o777, 0o700, "{mode:o}");
         assert!(dir.join("builds").is_dir());
         assert!(dir.join("toolchains").is_dir());
+    }
+
+    // A job in our session can kill the build server or type into its terminal.
+    #[test]
+    fn bwrap_puts_the_job_in_its_own_session() {
+        assert!(BWRAP_ISOLATION_ARGS.contains(&"--new-session"));
+        assert!(BWRAP_ISOLATION_ARGS.contains(&"--die-with-parent"));
     }
     use flate2::Compression;
     use flate2::write::GzEncoder;
