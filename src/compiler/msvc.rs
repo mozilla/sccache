@@ -719,10 +719,7 @@ pub fn parse_arguments(
             }
             Some(ShowIncludes) => {
                 show_includes = true;
-                // common_args is hashed into the cache key: a hit must replay
-                // the include lines this compile asked for, so an entry stored
-                // without /showIncludes must not serve one with it (or the
-                // reverse, where a depfile compile would write no depfile).
+                // hashed: a hit must replay the include lines
                 common_args.push(arg.to_os_string());
             }
             Some(Output(out)) => {
