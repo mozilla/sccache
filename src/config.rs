@@ -649,7 +649,7 @@ impl CacheConfigs {
             .or_else(|| redis.map(CacheType::Redis))
             .or_else(|| memcached.map(CacheType::Memcached))
             .or_else(|| gcs.map(CacheType::GCS))
-            .or_else(|| gha.map(CacheType::GHA))
+            .or_else(|| gha.filter(|gha| gha.enabled).map(CacheType::GHA))
             .or_else(|| azure.map(CacheType::Azure))
             .or_else(|| webdav.map(CacheType::Webdav))
             .or_else(|| oss.map(CacheType::OSS))
@@ -674,7 +674,11 @@ impl CacheConfigs {
             #[cfg(feature = "gcs")]
             "gcs" => Ok(self.gcs.clone().map(CacheType::GCS)),
             #[cfg(feature = "gha")]
-            "gha" => Ok(self.gha.clone().map(CacheType::GHA)),
+            "gha" => Ok(self
+                .gha
+                .clone()
+                .filter(|gha| gha.enabled)
+                .map(CacheType::GHA)),
             #[cfg(feature = "azure")]
             "azure" => Ok(self.azure.clone().map(CacheType::Azure)),
             #[cfg(feature = "webdav")]
@@ -1164,24 +1168,18 @@ fn config_from_env() -> Result<EnvConfig> {
     // ======= GHA =======
     let gha_rw_mode: CacheModeConfig =
         cache_mode_from_env_var("SCCACHE_GHA_RW_MODE").unwrap_or(CacheModeConfig::ReadWrite);
-    let gha = if let Some(version) = string_from_env_var("SCCACHE_GHA_VERSION") {
-        // If SCCACHE_GHA_VERSION has been set, we don't need to check
-        // SCCACHE_GHA_ENABLED's value anymore.
-        Some(GHACacheConfig {
-            enabled: true,
-            version,
+    // A version alone enables the cache. An explicit SCCACHE_GHA_ENABLED=false
+    // still yields a (disabled) config, so that it also overrides [cache.gha].
+    let gha = match (
+        bool_from_env_var("SCCACHE_GHA_ENABLED")?,
+        string_from_env_var("SCCACHE_GHA_VERSION"),
+    ) {
+        (None, None) => None,
+        (enabled, version) => Some(GHACacheConfig {
+            enabled: enabled.unwrap_or(true),
+            version: version.unwrap_or_default(),
             rw_mode: gha_rw_mode,
-        })
-    } else if bool_from_env_var("SCCACHE_GHA_ENABLED")?.unwrap_or(false) {
-        // If only SCCACHE_GHA_ENABLED has been set to the true value, enable with
-        // default version.
-        Some(GHACacheConfig {
-            enabled: true,
-            version: String::new(),
-            rw_mode: gha_rw_mode,
-        })
-    } else {
-        None
+        }),
     };
 
     // ======= Azure =======
@@ -3724,6 +3722,90 @@ fn test_cache_type_by_name_cos() {
         configs.cache_type_by_name("COS").unwrap(),
         Some(CacheType::COS(cos))
     );
+}
+
+#[test]
+#[serial(config_from_env)]
+fn test_gha_from_env() {
+    let gha = |enabled: Option<&str>, version: Option<&str>| {
+        temp_env::with_vars(
+            [
+                ("SCCACHE_GHA_ENABLED", enabled),
+                ("SCCACHE_GHA_VERSION", version),
+            ],
+            || config_from_env().unwrap().cache.gha,
+        )
+    };
+    let config = |enabled: bool, version: &str| {
+        Some(GHACacheConfig {
+            enabled,
+            version: version.to_owned(),
+            rw_mode: CacheModeConfig::ReadWrite,
+        })
+    };
+
+    assert_eq!(gha(None, None), None);
+    assert_eq!(gha(Some("on"), None), config(true, ""));
+    assert_eq!(gha(None, Some("v1")), config(true, "v1"));
+    assert_eq!(gha(Some("true"), Some("v1")), config(true, "v1"));
+    assert_eq!(gha(Some("false"), Some("v1")), config(false, "v1"));
+    assert_eq!(gha(Some("off"), None), config(false, ""));
+}
+
+#[test]
+#[serial(config_from_env)]
+fn test_gha_disabled_from_env_overrides_file() {
+    let file_conf = || FileConfig {
+        cache: CacheConfigs {
+            gha: Some(GHACacheConfig {
+                enabled: true,
+                version: "file".to_owned(),
+                rw_mode: CacheModeConfig::ReadWrite,
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let cache = |enabled: Option<&str>| {
+        temp_env::with_vars(
+            [
+                ("SCCACHE_GHA_ENABLED", enabled),
+                ("SCCACHE_GHA_VERSION", Some("v1")),
+            ],
+            || {
+                Config::from_env_and_file_configs(config_from_env().unwrap(), file_conf())
+                    .unwrap()
+                    .cache
+            },
+        )
+    };
+
+    assert!(matches!(cache(None), Some(CacheType::GHA(_))));
+    assert_eq!(cache(Some("false")), None);
+}
+
+#[test]
+#[cfg(all(feature = "gha", feature = "cos"))]
+fn test_gha_disabled_in_file() {
+    let cos = COSCacheConfig {
+        bucket: "name".to_owned(),
+        endpoint: None,
+        key_prefix: String::new(),
+        rw_mode: CacheModeConfig::ReadWrite,
+    };
+    let config_str = r#"
+[cache.gha]
+enabled = false
+version = "sccache"
+
+[cache.cos]
+bucket = "name"
+"#;
+    let file_config: FileConfig = toml::from_str(config_str).expect("Is valid toml");
+    let configs = file_config.cache;
+
+    assert_eq!(configs.cache_type_by_name("gha").unwrap(), None);
+    assert_eq!(configs.into_fallback().0, Some(CacheType::COS(cos)));
 }
 
 #[test]
