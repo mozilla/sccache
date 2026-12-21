@@ -20,7 +20,7 @@ use walkdir::WalkDir;
 
 use crate::util::OsStrExt;
 
-const TEMPFILE_PREFIX: &str = ".sccachetmp";
+pub(crate) const TEMPFILE_PREFIX: &str = ".sccachetmp";
 
 /// Name of the cache-directory tag file (<https://bford.info/cachedir/>).
 pub const CACHEDIR_TAG_FILE_NAME: &str = "CACHEDIR.TAG";
