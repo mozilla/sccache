@@ -27,6 +27,7 @@ mod gcc;
 mod msvc;
 mod nvcc;
 mod nvhpc;
+mod out_dir;
 mod preprocessor_cache;
 mod ptxas;
 mod rust;

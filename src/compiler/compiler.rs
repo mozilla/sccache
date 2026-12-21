@@ -29,6 +29,7 @@ use crate::compiler::msvc::Msvc;
 use crate::compiler::nvcc::Nvcc;
 use crate::compiler::nvcc::NvccHostCompiler;
 use crate::compiler::nvhpc::Nvhpc;
+use crate::compiler::out_dir::OutDirCheck;
 use crate::compiler::preprocessor_cache::{mangle_depfile, unmangle_depfile};
 use crate::compiler::ptxas::Ptxas;
 use crate::compiler::rust::{Rust, RustupProxy};
@@ -638,13 +639,23 @@ where
         debug!("[{}]: Hash key: {}", out_pretty, key);
         // If `ForceRecache` is enabled, we won't check the cache.
         let start = Instant::now();
+        let out_dir_check = compilation.out_dir_check();
+        // An entry that keeps the `OUT_DIR` of another folder sends this folder to its own key.
+        let mut key = key;
         let cache_status = async {
             if cache_control == CacheControl::ForceNoCache {
-                Ok(Cache::None)
+                anyhow::Ok(Cache::None)
             } else if cache_control == CacheControl::ForceRecache {
                 Ok(Cache::Recache)
             } else {
-                storage.get(&key).await
+                let mut status = storage.get(&key).await?;
+                if let (Cache::Hit(entry), Some(check)) = (&mut status, &out_dir_check)
+                    && check.elsewhere(entry)
+                {
+                    key = check.own_key(&key);
+                    status = storage.get(&key).await?;
+                }
+                Ok(status)
             }
         };
 
@@ -848,12 +859,16 @@ where
                     fmt_duration_as_secs(&duration_compilation)
                 );
                 let start_create_artifact = Instant::now();
+                let scanned = out_dir_check.as_ref().map(|_| outputs.clone());
                 let mut entry = outputs_to_cache_entry(outputs, depfile_root, &pool)
                     .await
                     .context("failed to zip up compiler outputs")?;
 
                 entry.put_stdout(&compiler_result.stdout)?;
                 entry.put_stderr(&compiler_result.stderr)?;
+                if let (Some(check), Some(scanned)) = (out_dir_check, scanned) {
+                    entry = check.put(entry, &scanned, &pool).await?;
+                }
                 debug!(
                     "[{}]: Created cache artifact in {}",
                     out_pretty,
@@ -1206,6 +1221,11 @@ where
     /// Each item is a descriptive (and unique) name of the output paired with
     /// the path where it'll show up.
     fn outputs<'a>(&'a self) -> Box<dyn Iterator<Item = FileObjectSource> + 'a>;
+
+    /// Set if the key holds the `OUT_DIR` of a Rust crate without its folder.
+    fn out_dir_check(&self) -> Option<OutDirCheck> {
+        None
+    }
 }
 
 #[cfg(feature = "dist-client")]

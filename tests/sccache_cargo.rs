@@ -595,6 +595,97 @@ fn test_rust_cargo_basedirs_other_checkout() -> Result<()> {
     Ok(())
 }
 
+/// Find the rlib of the crate `name` under `target_dir`.
+fn find_rlib(target_dir: &Path, name: &str) -> Result<PathBuf> {
+    fn collect(dir: &Path, prefix: &str, found: &mut Vec<PathBuf>) -> Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                collect(&path, prefix, found)?;
+            } else if path.extension().is_some_and(|e| e == "rlib")
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(prefix))
+            {
+                found.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut found = vec![];
+    collect(target_dir, &format!("lib{name}-"), &mut found)?;
+    match found.as_slice() {
+        [rlib] => Ok(rlib.clone()),
+        _ => bail!("expected one rlib of {name}, found {found:?}"),
+    }
+}
+
+/// A path dependency that keeps its `OUT_DIR` as data, for example to read a file at run
+/// time, holds that path in its rlib. A second checkout must not get the rlib of the first:
+/// it compiles the crate again, and then hits its own entry.
+#[test]
+fn test_rust_cargo_basedirs_out_dir_as_data() -> Result<()> {
+    let test_info = SccacheTest::new(None)?;
+    let tempdir = real_tempdir(&test_info)?;
+    let [a, b] = ["a", "b"].map(|name| tempdir.join(name));
+    let basedirs = std::env::join_paths([&a, &b])?.into_string().unwrap();
+    restart_sccache(
+        &test_info,
+        Some(vec![("SCCACHE_BASEDIRS".into(), basedirs)]),
+    )?;
+    let data = "include!(concat!(env!(\"OUT_DIR\"), \"/answer.rs\"));\n\
+                pub fn answer_file() -> &'static str { concat!(env!(\"OUT_DIR\"), \"/answer.rs\") }\n";
+    for checkout in [&a, &b] {
+        write_out_dir_crate(checkout)?;
+        fs::write(checkout.join("dep/src/lib.rs"), data)?;
+    }
+
+    cargo_build(&test_info, &a)?;
+    sccache_command()
+        .arg("--zero-stats")
+        .assert()
+        .try_success()?;
+    let target_b = cargo_build(&test_info, &b)?;
+    // `dep` compiles again, and so does the crate that depends on it.
+    test_info
+        .show_stats()?
+        .try_stdout(
+            predicates::str::contains(r#""cache_hits":{"counts":{},"adv_counts":{}}"#).from_utf8(),
+        )?
+        .try_success()?;
+    let rlib = fs::read(find_rlib(&target_b, "dep")?)?;
+    let holds = |dir: &Path| {
+        let needle = dir.join("target");
+        let needle = needle.to_str().unwrap().as_bytes();
+        rlib.windows(needle.len()).any(|w| w == needle)
+    };
+    assert!(!holds(&a), "the rlib of dep in checkout b names checkout a");
+    assert!(
+        holds(&b),
+        "the rlib of dep in checkout b does not name checkout b"
+    );
+
+    // Each checkout now has its own entry of `dep`.
+    sccache_command()
+        .arg("--zero-stats")
+        .assert()
+        .try_success()?;
+    fs::remove_dir_all(&target_b)?;
+    cargo_build(&test_info, &b)?;
+    test_info
+        .show_stats()?
+        .try_stdout(
+            predicates::str::contains(
+                r#""cache_hits":{"counts":{"Rust":2},"adv_counts":{"rust":2}}"#,
+            )
+            .from_utf8(),
+        )?
+        .try_success()?;
+
+    Ok(())
+}
+
 /// `SCCACHE_BASEDIRS` set for each build rather than for the server: each checkout
 /// names only its own root and the second one still hits.
 #[test]
