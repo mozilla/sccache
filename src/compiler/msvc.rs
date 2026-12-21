@@ -719,7 +719,8 @@ pub fn parse_arguments(
             }
             Some(ShowIncludes) => {
                 show_includes = true;
-                dependency_args.push(arg.to_os_string());
+                // hashed: a hit must replay the include lines
+                common_args.push(arg.to_os_string());
             }
             Some(Output(out)) => {
                 output_arg = Some(out.clone());
@@ -2458,8 +2459,13 @@ mod test {
             )
         );
         assert_eq!(preprocessor_args, ovec!["-FIfile", "-imsvc/a/b/c"]);
-        assert_eq!(dependency_args, ovec!["/showIncludes"]);
-        assert_eq!(common_args, ovec!["/winsysroot../../some/dir"]);
+        // /showIncludes changes the stdout a cache hit must replay, so it belongs
+        // in common_args, which is hashed into the cache key.
+        assert!(dependency_args.is_empty());
+        assert_eq!(
+            common_args,
+            ovec!["/showIncludes", "/winsysroot../../some/dir"]
+        );
         assert!(msvc_show_includes);
     }
 
