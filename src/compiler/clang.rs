@@ -237,6 +237,10 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-dsym-dir", OsString, CanBeSeparated, TooHard),
     take_arg!("-dumpdir", OsString, CanBeSeparated, TooHard),
     flag!("-emit-pch", PassThroughFlag),
+    // APINotes files sit next to every header clang reads and can change codegen
+    // without showing in -E output, so they are not hashed.
+    flag!("-fapinotes", TooHardFlag),
+    flag!("-fapinotes-modules", TooHardFlag),
     take_arg!("-fauto-profile", PathBuf, Concatenated(b'='), ExtraHashFile),
     flag!("-fbuiltin-module-map", TooHardFlag),
     take_arg!("-fcodegen-data-generate", OsString, Concatenated(b'='), TooHard),
@@ -742,6 +746,25 @@ mod test {
             )
         );
         assert_eq!(ovec!["-Xclang", "--dependent-lib=msvcrt"], a.common_args);
+    }
+
+    #[test]
+    fn test_parse_apinotes_too_hard() {
+        for flag in ["-fapinotes", "-fapinotes-modules"] {
+            assert_eq!(
+                CompilerArguments::CannotCache(flag, None),
+                parse_arguments_(vec![flag.to_string(), "-c".into(), "foo.c".into()])
+            );
+            assert_eq!(
+                CompilerArguments::CannotCache(flag, None),
+                parse_arguments_(vec![
+                    "-Xclang".into(),
+                    flag.to_string(),
+                    "-c".into(),
+                    "foo.c".into()
+                ])
+            );
+        }
     }
 
     #[test]
