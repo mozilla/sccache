@@ -266,6 +266,16 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
         T: CommandCreatorSync;
 }
 
+/// clang links the same ROCm device libraries into any cc1 job that targets
+/// amdgcn: OpenMP offload (`--offload-arch=gfx...`), `--hipstdpar`, or an
+/// explicit `amdgcn-amd-amdhsa` triple. Those compiles are not HIP sources.
+fn targets_amdgcn(arguments: &[OsString]) -> bool {
+    arguments.iter().any(|arg| {
+        let arg = arg.to_string_lossy();
+        arg.contains("amdgcn-") || arg.starts_with("--offload-arch=") || arg == "--hipstdpar"
+    })
+}
+
 impl<I> CCompiler<I>
 where
     I: CCompilerImpl,
@@ -293,10 +303,10 @@ where
         })
     }
 
-    fn extract_rocm_arg(args: &ParsedArguments, flag: &str) -> Option<PathBuf> {
-        args.common_args.iter().find_map(|arg| match arg.to_str() {
+    fn extract_rocm_arg(common_args: &[OsString], flag: &str) -> Option<PathBuf> {
+        common_args.iter().find_map(|arg| match arg.to_str() {
             Some(sarg) if sarg.starts_with(flag) => {
-                Some(PathBuf::from(sarg[arg.len()..].to_string()))
+                Some(PathBuf::from(sarg[flag.len()..].to_string()))
             }
             _ => None,
         })
@@ -313,12 +323,12 @@ where
     // order in which the environment variables and command-line arguments control the
     // directory to search for bitcode libraries.
     fn search_hip_device_libs(
-        args: &ParsedArguments,
+        common_args: &[OsString],
         env_vars: &[(OsString, OsString)],
     ) -> Vec<PathBuf> {
-        let rocm_path_arg: Option<PathBuf> = Self::extract_rocm_arg(args, "--rocm-path=");
+        let rocm_path_arg: Option<PathBuf> = Self::extract_rocm_arg(common_args, "--rocm-path=");
         let hip_device_lib_path_arg: Option<PathBuf> =
-            Self::extract_rocm_arg(args, "--hip-device-lib-path=");
+            Self::extract_rocm_arg(common_args, "--hip-device-lib-path=");
         let rocm_path_env: Option<PathBuf> = Self::extract_rocm_env(env_vars, "ROCM_PATH");
         let hip_device_lib_path_env: Option<PathBuf> =
             Self::extract_rocm_env(env_vars, "HIP_DEVICE_LIB_PATH");
@@ -383,9 +393,9 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
                 //
                 // In reality, not every available bitcode library is needed, but that is
                 // too much to handle on our side so we just hash every bitcode library we find.
-                if args.language == Language::Hip {
+                if args.language == Language::Hip || targets_amdgcn(arguments) {
                     args.extra_hash_files
-                        .extend(Self::search_hip_device_libs(&args, env_vars));
+                        .extend(Self::search_hip_device_libs(&args.common_args, env_vars));
                 }
 
                 CompilerArguments::Ok(Box::new(CCompilerHasher {
@@ -1839,6 +1849,45 @@ mod test {
     use std::{collections::VecDeque, sync::Mutex};
 
     use super::*;
+
+    #[test]
+    fn test_targets_amdgcn() {
+        let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(targets_amdgcn(&args(&[
+            "-c",
+            "k.cpp",
+            "--offload-arch=gfx90a"
+        ])));
+        assert!(targets_amdgcn(&args(&[
+            "--target=amdgcn-amd-amdhsa",
+            "-c",
+            "k.c"
+        ])));
+        assert!(targets_amdgcn(&args(&[
+            "-target",
+            "amdgcn-amd-amdhsa",
+            "-c",
+            "k.c"
+        ])));
+        assert!(targets_amdgcn(&args(&["--hipstdpar", "-c", "k.cpp"])));
+        assert!(!targets_amdgcn(&args(&["-c", "foo.c", "-O2"])));
+    }
+
+    #[test]
+    fn test_search_hip_device_libs_from_rocm_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let bitcode = dir.path().join("amdgcn").join("bitcode");
+        std::fs::create_dir_all(&bitcode).unwrap();
+        std::fs::write(bitcode.join("ocml.bc"), b"ocml").unwrap();
+        std::fs::write(bitcode.join("ockl.bc"), b"ockl").unwrap();
+        std::fs::write(bitcode.join("README.txt"), b"not bitcode").unwrap();
+        let rocm_path = OsString::from(format!("--rocm-path={}", dir.path().display()));
+        let libs = CCompiler::<crate::compiler::gcc::Gcc>::search_hip_device_libs(
+            std::slice::from_ref(&rocm_path),
+            &[],
+        );
+        assert_eq!(libs, vec![bitcode.join("ockl.bc"), bitcode.join("ocml.bc")]);
+    }
 
     #[test]
     fn test_same_content() {
