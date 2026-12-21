@@ -306,6 +306,18 @@ fn starts_comma_item_with_at(items: &[u8]) -> bool {
 /// Otherwise, return `CompilerArguments::Ok(ParsedArguments)`, with
 /// the `ParsedArguments` struct containing information parsed from
 /// `arguments`.
+/// Whether `a` and `b` name the same file, literally or through a symlink that
+/// exists right now.
+fn same_file(cwd: &Path, a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(cwd.join(a)), fs::canonicalize(cwd.join(b))) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 pub fn parse_arguments<S>(
     arguments: &[OsString],
     cwd: &Path,
@@ -747,6 +759,11 @@ where
     };
     if split_dwarf {
         let dwo = output.with_extension("dwo");
+        if same_file(cwd, &dwo, &output) {
+            // The object is written to the .dwo path and comes out empty, and -o
+            // is not in the key, so the empty object would be served later.
+            cannot_cache!("-gsplit-dwarf writes the object to the .dwo path");
+        }
         let mut define = OsString::from("-D_gsplit_dwarf_path=");
         define.push(&dwo);
         common_args.push(define);
@@ -1579,6 +1596,33 @@ mod test {
         assert!(preprocessor_args.is_empty());
         assert!(common_args.is_empty());
         assert!(!msvc_show_includes);
+    }
+
+    #[test]
+    fn test_parse_arguments_split_dwarf_output_is_dwo() {
+        assert!(matches!(
+            parse_arguments_(
+                stringvec!["-o", "x.dwo", "-gsplit-dwarf", "-c", "foo.cpp"],
+                false
+            ),
+            CompilerArguments::CannotCache("-gsplit-dwarf writes the object to the .dwo path", _)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_parse_arguments_split_dwarf_output_symlinked_to_dwo() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.dwo"), b"").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("x.dwo"), dir.path().join("x.o")).unwrap();
+        let args = stringvec!["-o", "x.o", "-gsplit-dwarf", "-c", "foo.cpp"]
+            .iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            parse_arguments(&args, dir.path(), &ARGS[..], false, CCompilerKind::Gcc),
+            CompilerArguments::CannotCache(..)
+        ));
     }
 
     #[test]
