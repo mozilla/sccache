@@ -425,6 +425,7 @@ where
         cache_control: CacheControl,
     ) -> Result<HashResult<T>> {
         let start_of_compilation = std::time::SystemTime::now();
+        let out_pretty: &str = &self.parsed_args.output_pretty();
 
         let extra_hashes = hash_all(&self.parsed_args.extra_hash_files, &pool.clone()).await?;
         // The assembler that turns the compiler's output into the object file is
@@ -455,10 +456,7 @@ where
             .too_hard_for_preprocessor_cache_mode
             .is_some();
         if let Some(arg) = &self.parsed_args.too_hard_for_preprocessor_cache_mode {
-            debug!(
-                "generate_hash_key: Cannot use preprocessor cache because of {:?}",
-                arg
-            );
+            debug!("[{out_pretty}]: Cannot use preprocessor cache because of {arg:?}");
         }
 
         let needs_preprocessing = self.parsed_args.language.needs_c_preprocessing();
@@ -484,15 +482,14 @@ where
             }
 
             if can_use_preprocessor_cache_mode && !use_preprocessor_cache_mode {
-                debug!(
-                    "generate_hash_key: Disabling preprocessor cache because SCCACHE_DIRECT=false"
-                );
+                debug!("[{out_pretty}]: Disabling preprocessor cache because SCCACHE_DIRECT=false");
             }
 
             use_preprocessor_cache_mode
         } else {
             debug!(
-                "generate_hash_key: Disabling preprocessor cache because {} language doesn't need C preprocessing",
+                "[{}]: Disabling preprocessor cache because {} language doesn't need C preprocessing",
+                out_pretty,
                 self.parsed_args.language.as_str()
             );
             false
@@ -556,7 +553,7 @@ where
                     .lookup_result_digest(preprocessor_cache_mode_config, entry_root.as_deref());
 
                 if let Some(key) = hit {
-                    debug!("Preprocessor cache hit: {preprocessor_key}");
+                    debug!("[{out_pretty}]: Preprocessor cache hit: {preprocessor_key}");
                     // A compiler binary may be a symlink to another and
                     // so has the same digest, but that means
                     // the toolchain will not contain the correct path
@@ -585,7 +582,7 @@ where
                         direct_cache_type: DirectCacheType::Hit,
                     });
                 } else {
-                    debug!("Preprocessor cache miss: {preprocessor_key}");
+                    debug!("[{out_pretty}]: Preprocessor cache miss: {preprocessor_key}");
                 }
             }
 
@@ -602,7 +599,6 @@ where
                     use_preprocessor_cache_mode,
                 )
                 .await;
-            let out_pretty = self.parsed_args.output_pretty().into_owned();
             let result = result.map_err(|e| {
                 debug!("[{}]: preprocessor failed: {:?}", out_pretty, e);
                 e
@@ -660,14 +656,14 @@ where
                     start_of_compilation,
                     StandardFsAbstraction,
                 )? {
-                    debug!("Disabling preprocessor cache mode");
+                    debug!("[{out_pretty}]: Disabling preprocessor cache mode");
                     preprocessor_key = None;
                 }
             }
 
             trace!(
                 "[{}]: Preprocessor output is {} bytes",
-                self.parsed_args.output_pretty(),
+                out_pretty,
                 preprocessor_result.stdout.len()
             );
 
@@ -729,7 +725,7 @@ where
                 .put_preprocessor_cache_entry(&preprocessor_key, preprocessor_cache_entry)
                 .await
             {
-                debug!("Failed to update preprocessor cache: {}", e);
+                debug!("[{out_pretty}]: Failed to update preprocessor cache: {e}");
             }
         }
 

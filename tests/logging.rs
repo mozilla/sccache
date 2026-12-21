@@ -217,3 +217,53 @@ fn test_compile_wrapper_fails_when_error_log_cannot_be_opened() {
     );
     assert!(!String::from_utf8_lossy(&output.stdout).contains("rustc"));
 }
+
+// Compiles `test.c` in `tempdir` with the system `cc` through the server `start_server` started,
+// and returns the server's log so far, or `None` without a `cc`.
+#[cfg(unix)]
+fn compile_test_c(tempdir: &TempDir) -> Option<String> {
+    let Ok(cc) = which::which("cc") else {
+        eprintln!("No cc found, skipping test");
+        return None;
+    };
+    let mut cmd = Command::new(sccache_bin());
+    let output = server_addr::with_server_env(&mut cmd)
+        .arg(cc)
+        .args(["-c", "test.c", "-o", "test.o"])
+        .current_dir(tempdir.path())
+        .env("SCCACHE_DIR", tempdir.path())
+        .env_remove("SCCACHE_DIRECT")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "compile failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Some(std::fs::read_to_string(tempdir.path().join("server.log")).unwrap())
+}
+
+#[test]
+#[cfg(unix)]
+fn test_preprocessor_cache_lookup_names_the_output() {
+    let tempdir = TempDir::new().unwrap();
+    start_server(&tempdir);
+    let header = tempdir.path().join("test.h");
+    std::fs::write(&header, "int x;\n").unwrap();
+    // The preprocessor cache doesn't record a header modified during the compile, and some file
+    // systems have coarse timestamps.
+    let past = filetime::FileTime::from_system_time(
+        std::time::SystemTime::now() - std::time::Duration::from_secs(10),
+    );
+    filetime::set_file_times(&header, past, past).unwrap();
+    std::fs::write(tempdir.path().join("test.c"), "#include \"test.h\"\n").unwrap();
+
+    if compile_test_c(&tempdir).is_none() {
+        return;
+    }
+    let log = compile_test_c(&tempdir).unwrap();
+    assert!(
+        log.contains("[test.o]: Preprocessor cache hit: "),
+        "no direct hit for test.o in the server log:\n{log}"
+    );
+}
