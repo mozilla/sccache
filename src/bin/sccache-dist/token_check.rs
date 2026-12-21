@@ -199,6 +199,9 @@ impl ValidJWTCheck {
         let mut validation = jwt::Validation::new(header.alg);
         validation.set_audience(&[&self.audience]);
         validation.set_issuer(&[&self.issuer]);
+        // jsonwebtoken only checks aud and iss when the token has them, so a token for another
+        // service of the same identity provider that leaves them out would be accepted.
+        validation.set_required_spec_claims(&["exp", "iss", "aud"]);
         #[derive(Deserialize)]
         struct Claims {}
         // Decode the JWT, discarding any claims - we just care about validity
@@ -261,6 +264,20 @@ mod tests {
         assert_eq!(
             jwt_err_kind(&sign("other")),
             jwt::errors::ErrorKind::InvalidAudience
+        );
+
+        let sign_claims = |claims: serde_json::Value| jwt::encode(&header, &claims, &key).unwrap();
+        assert_eq!(
+            jwt_err_kind(&sign_claims(
+                serde_json::json!({ "iss": "iss", "exp": exp })
+            )),
+            jwt::errors::ErrorKind::MissingRequiredClaim("aud".to_owned())
+        );
+        assert_eq!(
+            jwt_err_kind(&sign_claims(
+                serde_json::json!({ "aud": "aud", "exp": exp })
+            )),
+            jwt::errors::ErrorKind::MissingRequiredClaim("iss".to_owned())
         );
 
         let tampered = tamper_jwt_signature(&valid_token);
