@@ -2042,23 +2042,21 @@ fn cargo_build_root_basedir(output_dir: &Path) -> Option<Vec<u8>> {
 }
 
 /// The `OUT_DIR` check of a compile, or `None` if a scan of its outputs cannot be trusted: with a
-/// remap of the user, rustc may keep file names in `OUT_DIR`, and bitcode objects do not hold the
-/// value as it is.
+/// remap of the user, rustc may keep file names in `OUT_DIR`.
 fn out_dir_check(
     out_dir: &OsStr,
     arguments: &[(OsString, Option<OsString>)],
     crate_name: &str,
 ) -> Option<out_dir::OutDirCheck> {
     let out_dir = Path::new(out_dir);
+    let mut bitcode = false;
     for (arg, val) in arguments {
         let val = val.as_deref().and_then(OsStr::to_str).unwrap_or("");
         let arg = arg.to_str().unwrap_or("");
-        if arg.contains("remap-")
-            || (matches!(arg, "-C" | "-Z")
-                && (val.starts_with("remap-") || val.starts_with("linker-plugin-lto")))
-        {
+        if arg.contains("remap-") || (matches!(arg, "-C" | "-Z") && val.starts_with("remap-")) {
             return None;
         }
+        bitcode |= arg == "-C" && val.starts_with("linker-plugin-lto") && !val.ends_with("=no");
     }
     if !out_dir.is_absolute() {
         return None;
@@ -2068,6 +2066,7 @@ fn out_dir_check(
         out_dir.to_owned(),
         "OUT_DIR".into(),
         crate_name.to_owned(),
+        bitcode,
     ))
 }
 
@@ -5652,13 +5651,19 @@ foo.rs:
             check.arguments()[1],
             OsString::from(format!(
                 "{}=OUT_DIR",
-                a.tempdir.path().join("target/out").display()
+                a.tempdir.path().join("target").join("out").display()
             ))
         );
+        // Bitcode objects are checked too, so cross-language LTO keeps the sharing.
+        let (ha, hb) = (
+            hash(&a, &["-C", "linker-plugin-lto"]),
+            hash(&b, &["-C", "linker-plugin-lto"]),
+        );
+        assert_eq!(ha.key, hb.key);
+        assert!(ha.compilation.out_dir_check().is_some());
         for extra in [
             &["--remap-path-prefix", "/x=y"][..],
             &["-Z", "remap-path-scope=object"],
-            &["-C", "linker-plugin-lto"],
         ] {
             let (ha, hb) = (hash(&a, extra), hash(&b, extra));
             assert!(ha.compilation.out_dir_check().is_none(), "{extra:?}");

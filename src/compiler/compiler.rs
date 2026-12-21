@@ -646,6 +646,14 @@ where
             if cache_control == CacheControl::ForceNoCache {
                 anyhow::Ok(Cache::None)
             } else if cache_control == CacheControl::ForceRecache {
+                // Store where a lookup from this folder reads: an entry that keeps the
+                // `OUT_DIR` of another folder is not overwritten.
+                if let Some(check) = &out_dir_check
+                    && let Ok(Cache::Hit(mut entry)) = storage.get(&key).await
+                    && check.elsewhere(&mut entry)
+                {
+                    key = check.own_key(&key);
+                }
                 Ok(Cache::Recache)
             } else {
                 let mut status = storage.get(&key).await?;

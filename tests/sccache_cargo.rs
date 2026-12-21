@@ -686,6 +686,90 @@ fn test_rust_cargo_basedirs_out_dir_as_data() -> Result<()> {
     Ok(())
 }
 
+/// With `lto = true`, cargo builds the dependencies with `-C linker-plugin-lto`, so their
+/// objects are LLVM bitcode. A crate that only `include!`s from `OUT_DIR` is still shared,
+/// and a crate that keeps its `OUT_DIR` as data still compiles again in the second checkout.
+#[test]
+fn test_rust_cargo_basedirs_out_dir_lto() -> Result<()> {
+    let test_info = SccacheTest::new(None)?;
+    let tempdir = real_tempdir(&test_info)?;
+    let [a, b] = ["a", "b"].map(|name| tempdir.join(name));
+    let basedirs = std::env::join_paths([&a, &b])?.into_string().unwrap();
+    restart_sccache(
+        &test_info,
+        Some(vec![("SCCACHE_BASEDIRS".into(), basedirs)]),
+    )?;
+    let build_rs = r#"fn main() {
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("answer.rs"), "42").unwrap();
+}
+"#;
+    for checkout in [&a, &b] {
+        for (name, lib) in [
+            (
+                "inc",
+                "pub fn answer() -> u32 { include!(concat!(env!(\"OUT_DIR\"), \"/answer.rs\")) }\n",
+            ),
+            (
+                "data",
+                "pub fn file() -> &'static str { concat!(env!(\"OUT_DIR\"), \"/answer.rs\") }\n",
+            ),
+        ] {
+            fs::create_dir_all(checkout.join(name).join("src"))?;
+            fs::write(
+                checkout.join(name).join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            )?;
+            fs::write(checkout.join(name).join("build.rs"), build_rs)?;
+            fs::write(checkout.join(name).join("src/lib.rs"), lib)?;
+        }
+        fs::create_dir_all(checkout.join("src"))?;
+        fs::write(
+            checkout.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\ninc = { path = \"inc\" }\ndata = { path = \"data\" }\n\n\
+             [profile.dev]\nlto = true\n",
+        )?;
+        fs::write(
+            checkout.join("src/main.rs"),
+            "fn main() { println!(\"{} {}\", inc::answer(), data::file()); }\n",
+        )?;
+    }
+
+    cargo_build(&test_info, &a)?;
+    sccache_command()
+        .arg("--zero-stats")
+        .assert()
+        .try_success()?;
+    let target_b = cargo_build(&test_info, &b)?;
+    // `inc` hits; `data` compiles again.
+    test_info
+        .show_stats()?
+        .try_stdout(
+            predicates::str::contains(
+                r#""cache_hits":{"counts":{"Rust":1},"adv_counts":{"rust":1}}"#,
+            )
+            .from_utf8(),
+        )?
+        .try_success()?;
+    let program = target_b
+        .join("debug")
+        .join(format!("app{}", std::env::consts::EXE_SUFFIX));
+    let output = Command::new(&program).output()?;
+    let printed = String::from_utf8(output.stdout)?;
+    assert!(printed.starts_with("42 "), "{printed}");
+    assert!(
+        !printed.contains(a.to_str().unwrap()),
+        "names checkout a: {printed}"
+    );
+    assert!(
+        printed.contains(b.to_str().unwrap()),
+        "does not name checkout b: {printed}"
+    );
+
+    Ok(())
+}
+
 /// `SCCACHE_BASEDIRS` set for each build rather than for the server: each checkout
 /// names only its own root and the second one still hits.
 #[test]
