@@ -524,6 +524,7 @@ where
                 preprocessor_cache_mode_config,
                 &direct_basedirs,
                 uses_git_root,
+                &self.parsed_args.dependency_args,
             )?
         } else {
             None

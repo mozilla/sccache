@@ -55,7 +55,7 @@ fn is_valid_result_digest(digest: &str) -> bool {
 
 /// The current format is 1 header byte for the version + bincode encoding
 /// of the [`PreprocessorCacheEntry`] struct.
-const FORMAT_VERSION: u8 = 2;
+const FORMAT_VERSION: u8 = 3;
 const MAX_PREPROCESSOR_CACHE_ENTRIES: usize = 100;
 const MAX_PREPROCESSOR_CACHE_FILE_INFO_ENTRIES: usize = 10000;
 
@@ -463,6 +463,7 @@ pub fn preprocessor_cache_entry_hash_key(
     config: PreprocessorCacheModeConfig,
     basedirs: &[Vec<u8>],
     git_root: bool,
+    dependency_args: &[OsString],
 ) -> anyhow::Result<Option<String>> {
     // If you change any of the inputs to the hash, you should change `FORMAT_VERSION`.
     let mut m = Digest::new();
@@ -482,6 +483,13 @@ pub fn preprocessor_cache_entry_hash_key(
         m.update(b"basedirs-git-root");
     }
     hash_arguments(&mut m, arguments, basedirs);
+    // A direct hit hands back the dependency output stored with the entry (the
+    // depfile, or the /showIncludes notes in the stored stdout), so an entry made
+    // without it must not serve a compile that asks for it.
+    if !dependency_args.is_empty() {
+        m.update(b"dependency-args");
+        hash_arguments(&mut m, dependency_args, basedirs);
+    }
     for hash in extra_hashes {
         m.update(hash.as_bytes());
     }
@@ -1417,11 +1425,13 @@ mod test {
         multiarch: bool,
         basedirs: &'a [Vec<u8>],
         git_root: bool,
+        dependency_args: &'a [&'a str],
     }
 
     impl EntryKey<'_> {
         fn of(&self, input: &Path) -> String {
             let arguments: Vec<_> = self.arguments.iter().map(OsString::from).collect();
+            let dependency_args: Vec<_> = self.dependency_args.iter().map(OsString::from).collect();
             preprocessor_cache_entry_hash_key(
                 "test_digest",
                 Language::C,
@@ -1435,6 +1445,7 @@ mod test {
                 PreprocessorCacheModeConfig::activated(),
                 self.basedirs,
                 self.git_root,
+                &dependency_args,
             )
             .unwrap()
             .expect("no time macros in the input")
@@ -1536,6 +1547,7 @@ mod test {
                 config,
                 &[],
                 false,
+                &[],
             )
             .unwrap()
             .unwrap()
@@ -1636,6 +1648,36 @@ mod test {
 
         let fat = ["-arch", "x86_64", "-arch", "arm64"];
         assert_ne!(key(&fat, true), key(&fat, false));
+    }
+
+    #[test]
+    fn test_preprocessor_cache_entry_hash_key_dependency_args() {
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("test.c");
+        std::fs::write(&file, b"int main() { return 0; }").unwrap();
+        let basedir = dir.path().to_string_lossy().into_owned().into_bytes();
+        #[cfg(target_os = "windows")]
+        let basedir = crate::util::normalize_win_path(&basedir);
+        let key = |dependency_args: &[&str]| {
+            EntryKey {
+                arguments: &["-c", "test.c"],
+                dependency_args,
+                basedirs: std::slice::from_ref(&basedir),
+                ..Default::default()
+            }
+            .of(&file)
+        };
+
+        let show_includes = key(&["/showIncludes"]);
+        assert_ne!(key(&[]), show_includes);
+        assert_eq!(show_includes, key(&["/showIncludes"]));
+
+        let depfile = key(&["-clang:-MD", "-clang:-MF", "test.d"]);
+        assert_ne!(key(&[]), depfile);
+        assert_ne!(show_includes, depfile);
+        assert_ne!(depfile, key(&["-clang:-MD", "-clang:-MF", "other.d"]));
     }
 
     #[test]
