@@ -407,6 +407,15 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
     }
 }
 
+/// Preprocessor cache mode trusts the line markers in the compiler's `-E`
+/// output to name every header it read. MSVC and clang-cl print none under
+/// `-EP`, and text such as `#pragma GCC pch_preprocess "file"` passes through
+/// and looks like a marker, so an entry would depend on a file it does not
+/// name. Only GCC and Clang are allowed, as docs/Local.md says.
+fn supports_preprocessor_cache_mode(kind: CCompilerKind) -> bool {
+    matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang)
+}
+
 #[async_trait]
 impl<T, I> CompilerHasher<T> for CCompilerHasher<I>
 where
@@ -466,7 +475,8 @@ where
         let use_preprocessor_cache_mode = if needs_preprocessing {
             let can_use_preprocessor_cache_mode = preprocessor_cache_mode_config
                 .use_preprocessor_cache_mode
-                && !too_hard_for_preprocessor_cache_mode;
+                && !too_hard_for_preprocessor_cache_mode
+                && supports_preprocessor_cache_mode(self.compiler.kind());
 
             let mut use_preprocessor_cache_mode = can_use_preprocessor_cache_mode;
 
@@ -1780,6 +1790,15 @@ mod test {
     use std::{collections::VecDeque, sync::Mutex};
 
     use super::*;
+
+    #[test]
+    fn test_preprocessor_cache_mode_only_for_gcc_and_clang() {
+        assert!(supports_preprocessor_cache_mode(CCompilerKind::Gcc));
+        assert!(supports_preprocessor_cache_mode(CCompilerKind::Clang));
+        assert!(!supports_preprocessor_cache_mode(CCompilerKind::Msvc));
+        assert!(!supports_preprocessor_cache_mode(CCompilerKind::Nvcc));
+        assert!(!supports_preprocessor_cache_mode(CCompilerKind::Diab));
+    }
 
     #[test]
     fn test_same_content() {
