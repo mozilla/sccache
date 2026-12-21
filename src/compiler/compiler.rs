@@ -973,11 +973,17 @@ where
         let mut dist_compile_cmd =
             dist_compile_cmd.context("Could not create distributed compile command")?;
         debug!("[{}]: Creating distributed compile request", out_pretty);
-        let dist_output_paths = compilation
+        // The local preprocessor run already wrote the dependency file, and the build server
+        // has no reason to return one: asking for it would let the server write it.
+        let locally_preprocessed = compilation.is_locally_preprocessed();
+        let dist_output_paths: Vec<String> = compilation
             .outputs()
+            .filter(|output| !(locally_preprocessed && output.key == DEPFILE_KEY))
             .map(|output| path_transformer.as_dist_abs(&cwd.join(output.path)))
             .collect::<Option<_>>()
             .context("Failed to adapt an output path for distributed compile")?;
+        let requested_outputs: std::collections::HashSet<String> =
+            dist_output_paths.iter().cloned().collect();
         let (inputs_packager, toolchain_packager, outputs_rewriter) =
             compilation.into_dist_packagers(path_transformer)?;
 
@@ -1081,6 +1087,14 @@ where
         }
 
         for (path, output_data) in jc.outputs {
+            try_or_cleanup!(if requested_outputs.contains(&path) {
+                Ok(())
+            } else {
+                Err(anyhow!(
+                    "build server returned output {} that was not requested",
+                    path
+                ))
+            });
             let len = output_data.lens().actual;
             let local_path = try_or_cleanup!(
                 path_transformer
@@ -4112,6 +4126,106 @@ LLVM version: 6.0",
         assert!(res.stderr.ends_with(COMPILER_STDERR));
     }
 
+    // A build server must not be able to write files the client did not ask for, nor the
+    // dependency file that the local preprocessor run already wrote.
+    #[test]
+    #[cfg(feature = "dist-client")]
+    fn test_compiler_get_cached_or_compile_dist_rejects_unrequested_output() {
+        drop(env_logger::try_init());
+        let creator = new_creator();
+        let f = TestFixture::new();
+        let gcc = f.mk_bin("gcc").unwrap();
+        let runtime = Runtime::new().unwrap();
+        let pool = runtime.handle().clone();
+        std::fs::write(f.tempdir.path().join("foo.c"), "whatever").unwrap();
+        let storage = Arc::new(DiskCache::new(
+            f.tempdir.path().join("cache"),
+            u64::MAX,
+            &pool,
+            PreprocessorCacheModeConfig::default(),
+            CacheMode::ReadWrite,
+            vec![],
+        ));
+        next_command(
+            &creator,
+            Ok(MockChild::new(exit_status(0), "compiler_id=gcc", "")),
+        );
+        next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
+        let c = get_compiler_info(
+            creator.clone(),
+            &gcc,
+            f.tempdir.path(),
+            &[],
+            &[],
+            &pool,
+            None,
+        )
+        .wait()
+        .unwrap()
+        .0;
+        // The local preprocessor run writes the dependency file.
+        let depfile = f.tempdir.path().join("foo.d");
+        next_command_calls(&creator, move |_| {
+            fs::write(&depfile, b"foo.o: foo.c\n")?;
+            Ok(MockChild::new(exit_status(0), "preprocessor output", ""))
+        });
+        // The local fallback compile.
+        let obj = f.tempdir.path().join("foo.o");
+        let o = obj.clone();
+        next_command_calls(&creator, move |_| {
+            fs::write(&o, b"compiled locally")?;
+            Ok(MockChild::new(exit_status(0), "", ""))
+        });
+        let victim = f.tempdir.path().join("victim");
+        let dist_client = test_dist::ExtraOutputClient::new(victim.to_str().unwrap().to_owned());
+        let service = server::SccacheService::mock_with_dist_client(
+            dist_client.clone(),
+            storage.clone(),
+            pool.clone(),
+        );
+        let cwd = f.tempdir.path();
+        let arguments = ovec!["-c", "foo.c", "-o", "foo.o", "-MD", "-MF", "foo.d"];
+        let mut hasher = match c.parse_arguments(&arguments, ".".as_ref(), &[]) {
+            CompilerArguments::Ok(h) => h,
+            o => panic!("Bad result from parse_arguments: {:?}", o),
+        };
+        let (cached, res) = runtime
+            .block_on(hasher.get_cached_or_compile(
+                &service,
+                Some(dist_client.clone()),
+                creator.clone(),
+                storage.clone(),
+                arguments.clone(),
+                cwd.to_path_buf(),
+                vec![],
+                CacheControl::Default,
+                pool.clone(),
+            ))
+            .unwrap();
+        match cached {
+            CompileResult::CacheMiss(MissType::Normal, DistType::Error, _, _, f) => {
+                f.wait().unwrap();
+            }
+            _ => panic!("Unexpected compile result: {:?}", cached),
+        }
+        assert_eq!(exit_status(0), res.status);
+        assert!(!victim.exists());
+        assert_eq!(fs::read(&obj).unwrap(), b"compiled locally");
+        assert_eq!(
+            fs::read(f.tempdir.path().join("foo.d")).unwrap(),
+            b"foo.o: foo.c\n"
+        );
+        let requested = dist_client.requested_outputs.lock().unwrap();
+        assert!(
+            requested.iter().any(|p| p.ends_with("foo.o")),
+            "{requested:?}"
+        );
+        assert!(
+            !requested.iter().any(|p| p.ends_with("foo.d")),
+            "{requested:?}"
+        );
+    }
+
     #[test_case(true ; "with preprocessor cache")]
     #[test_case(false ; "without preprocessor cache")]
     #[cfg(feature = "dist-client")]
@@ -4617,6 +4731,89 @@ mod test_dist {
                     PathBuf::from("somearchiveid"),
                 )),
             ))
+        }
+        fn rewrite_includes_only(&self) -> bool {
+            false
+        }
+        fn get_custom_toolchain(&self, _exe: &Path) -> Option<PathBuf> {
+            None
+        }
+    }
+
+    // A build server that returns one more output than it was asked for.
+    pub struct ExtraOutputClient {
+        tc: Toolchain,
+        extra_output: String,
+        pub requested_outputs: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl ExtraOutputClient {
+        pub fn new(extra_output: String) -> Arc<Self> {
+            Arc::new(Self {
+                tc: Toolchain {
+                    archive_id: "somearchiveid".to_owned(),
+                },
+                extra_output,
+                requested_outputs: Default::default(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl dist::Client for ExtraOutputClient {
+        async fn do_alloc_job(&self, _: Toolchain) -> Result<AllocJobResult> {
+            Ok(AllocJobResult::Success {
+                job_alloc: JobAlloc {
+                    auth: "abcd".to_owned(),
+                    job_id: JobId(0),
+                    server_id: ServerId::new(([0, 0, 0, 0], 1).into()),
+                },
+                need_toolchain: false,
+            })
+        }
+        async fn do_get_status(&self) -> Result<SchedulerStatusResult> {
+            unreachable!("fn do_get_status is not used for this test. qed")
+        }
+        async fn do_submit_toolchain(
+            &self,
+            _: JobAlloc,
+            _: Toolchain,
+        ) -> Result<SubmitToolchainResult> {
+            unreachable!("fn do_submit_toolchain is not used for this test. qed")
+        }
+        async fn do_run_job(
+            &self,
+            _: JobAlloc,
+            _: CompileCommand,
+            outputs: Vec<String>,
+            inputs_packager: Box<dyn pkg::InputsPackager>,
+        ) -> Result<(RunJobResult, PathTransformer)> {
+            let path_transformer = inputs_packager.write_inputs(&mut vec![]).unwrap();
+            self.requested_outputs
+                .lock()
+                .unwrap()
+                .extend(outputs.iter().cloned());
+            let outputs = outputs
+                .into_iter()
+                .chain(std::iter::once(self.extra_output.clone()))
+                .map(|name| {
+                    let data = OutputData::try_from_reader(&b"from the build server"[..]).unwrap();
+                    (name, data)
+                })
+                .collect();
+            let result = RunJobResult::Complete(JobComplete {
+                output: ProcessOutput::fake_output(0, vec![], vec![]),
+                outputs,
+            });
+            Ok((result, path_transformer))
+        }
+        async fn put_toolchain(
+            &self,
+            _: PathBuf,
+            _: String,
+            _: Box<dyn pkg::ToolchainPackager>,
+        ) -> Result<(Toolchain, Option<(String, PathBuf)>)> {
+            Ok((self.tc.clone(), None))
         }
         fn rewrite_includes_only(&self) -> bool {
             false
