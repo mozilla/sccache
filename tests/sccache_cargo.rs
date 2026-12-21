@@ -683,6 +683,25 @@ fn test_rust_cargo_basedirs_out_dir_as_data() -> Result<()> {
         )?
         .try_success()?;
 
+    // A recache in checkout b replaces the entry of b, not the one of a.
+    fs::remove_dir_all(&target_b)?;
+    cargo_build_with_env(&test_info, &b, &[("SCCACHE_RECACHE", OsStr::new("1"))])?;
+    sccache_command()
+        .arg("--zero-stats")
+        .assert()
+        .try_success()?;
+    fs::remove_dir_all(a.join("target"))?;
+    cargo_build(&test_info, &a)?;
+    test_info
+        .show_stats()?
+        .try_stdout(
+            predicates::str::contains(
+                r#""cache_hits":{"counts":{"Rust":2},"adv_counts":{"rust":2}}"#,
+            )
+            .from_utf8(),
+        )?
+        .try_success()?;
+
     Ok(())
 }
 
