@@ -2544,6 +2544,79 @@ fn test_basedirs_depfile_names_own_tree(name_b: &str, escaped_b: &str, hits: u64
     stop_local_daemon();
 }
 
+/// An object stored with a depfile must not serve a compile whose dependency arguments name a
+/// different target, and a preprocessor cache hit has to write the depfile back. The first
+/// compile stores a depfile naming main.o, the second names custom.o with the same outputs, and
+/// the third is a direct hit that restores the second's depfile.
+#[test]
+#[cfg(unix)]
+fn test_direct_hit_restores_depfile_asked_for() {
+    let _ = env_logger::try_init();
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache_system_test")
+        .tempdir()
+        .unwrap();
+
+    let Some(compiler) = find_gcc_or_clang() else {
+        return;
+    };
+
+    let dir = tempdir.path();
+    write_backdated(&dir.join("inc").join("cfg.h"), DEPFILE_HEADER);
+    write_backdated(&dir.join("main.c"), DEPFILE_SOURCE);
+
+    restart_local_daemon_with(dir, &sccache_client_cfg(dir, true));
+    zero_stats();
+
+    let compile = |extra_args: Vec<OsString>| {
+        sccache_command()
+            .args(compile_cmdline(
+                compiler.name,
+                &compiler.exe,
+                "main.c",
+                "main.o",
+                extra_args,
+            ))
+            .current_dir(dir)
+            .envs(compiler.env_vars.clone())
+            .assert()
+            .success();
+    };
+    // Plain -MD, and -MT naming another target. Both leave the depfile name and output set the
+    // same, so only the dependency arguments tell the two compiles apart.
+    let plain_md: Vec<OsString> = vec![OsString::from("-Iinc"), "-MD".into()];
+    let custom_target: Vec<OsString> = vec![
+        OsString::from("-Iinc"),
+        "-MD".into(),
+        "-MT".into(),
+        "custom.o".into(),
+    ];
+
+    // Stores an object together with its depfile, which names main.o.
+    compile(plain_md);
+    let plain_depfile = fs::read_to_string(dir.join("main.d")).unwrap();
+    assert!(plain_depfile.starts_with("main.o:"), "{plain_depfile}");
+    assert!(plain_depfile.contains("cfg.h"), "{plain_depfile}");
+
+    // Same object and outputs, different dependency arguments: must write a depfile naming
+    // custom.o, not the main.o the entry above stores.
+    fs::remove_file(dir.join("main.d")).unwrap();
+    compile(custom_target.clone());
+    let expected = fs::read_to_string(dir.join("main.d")).unwrap();
+    assert!(expected.starts_with("custom.o:"), "{expected}");
+
+    // A direct hit on the entry stored above, which has to write the depfile again.
+    fs::remove_file(dir.join("main.d")).unwrap();
+    compile(custom_target);
+    assert_eq!(fs::read_to_string(dir.join("main.d")).unwrap(), expected);
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_hits.all());
+        assert_eq!(2, info.stats.cache_misses.all());
+    });
+
+    stop_local_daemon();
+}
+
 /// A compilation outside every basedir has no tree root to put back into a
 /// dependency file stored from a tree, so a hit on such an entry is compiled
 /// instead.

@@ -720,6 +720,7 @@ where
             self.parsed_args.language,
             &self.parsed_args.input,
         ))
+        .with_dependency_args(&self.parsed_args.dependency_args)
         .compute();
 
         // Cache the preprocessing step
@@ -1718,6 +1719,7 @@ pub struct HashKeyParams<'a> {
     basedirs: &'a [Vec<u8>],
     assembler_digest: Option<&'a str>,
     input_file_name: Option<&'a OsStr>,
+    dependency_args: &'a [OsString],
 }
 
 impl<'a> HashKeyParams<'a> {
@@ -1747,6 +1749,7 @@ impl<'a> HashKeyParams<'a> {
             basedirs: &[],
             assembler_digest: None,
             input_file_name: None,
+            dependency_args: &[],
         }
     }
 
@@ -1786,6 +1789,12 @@ impl<'a> HashKeyParams<'a> {
         self
     }
 
+    /// Sets the dependency-output arguments (`/showIncludes`, `-MD`, `-MF`, ...) of the compile.
+    pub fn with_dependency_args(mut self, dependency_args: &'a [OsString]) -> Self {
+        self.dependency_args = dependency_args;
+        self
+    }
+
     /// Computes the hash key based on the configured parameters.
     ///
     /// If `basedirs` are provided, paths in the preprocessor output will be normalized by
@@ -1803,6 +1812,13 @@ impl<'a> HashKeyParams<'a> {
         m.update(CACHE_VERSION);
         m.update(self.language.as_str().as_bytes());
         hash_arguments(&mut m, self.arguments, self.basedirs);
+        // The stored object carries the dependency output its compile asked for (the depfile, or
+        // the /showIncludes notes in its stdout), so a compile asking for different dependency
+        // output needs an entry of its own. Left out when empty, so ordinary compiles keep their keys.
+        if !self.dependency_args.is_empty() {
+            m.update(b"dependency-args");
+            hash_arguments(&mut m, self.dependency_args, self.basedirs);
+        }
         for hash in self.extra_hashes {
             m.update(hash.as_bytes());
         }
@@ -1847,6 +1863,28 @@ mod test {
         let h1 = HashKeyParams::new("abcd", Language::C, &args, b"hello world").compute();
         let h2 = HashKeyParams::new("abcd", Language::C, &args, b"hello world").compute();
         assert_eq!(h1, h2);
+    }
+
+    #[test]
+    fn test_dependency_args_differ() {
+        let args = ovec!["a", "b", "c"];
+        let key = |dependency_args: &[&str]| {
+            let dependency_args: Vec<OsString> =
+                dependency_args.iter().map(OsString::from).collect();
+            HashKeyParams::new("abcd", Language::C, &args, b"hello world")
+                .with_dependency_args(&dependency_args)
+                .compute()
+        };
+        let plain = key(&[]);
+        let show_includes = key(&["/showIncludes"]);
+        let depfile = key(&["-MD", "-MF", "a.d"]);
+        // An object stored without dependency output must not serve a compile asking for it,
+        // and the other way round, so each pair differs.
+        assert_neq!(plain, show_includes);
+        assert_neq!(plain, depfile);
+        assert_neq!(show_includes, depfile);
+        assert_neq!(depfile, key(&["-MD", "-MF", "b.d"]));
+        assert_eq!(show_includes, key(&["/showIncludes"]));
     }
 
     #[test]
