@@ -33,7 +33,7 @@ use futures::TryFutureExt;
 use log::Level::Trace;
 use std::{
     collections::HashMap,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process,
 };
@@ -157,6 +157,22 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("-o", PathBuf, Separated, Output),
 ]);
 
+/// TASKING accepts any unique prefix of a long option, so an unknown `--`
+/// flag that is a proper prefix of a table entry is a real option we would
+/// otherwise hash as text (e.g. `--option=file` for `--option-file`).
+fn is_abbreviated_long_option(flag: &OsStr) -> bool {
+    let bytes = flag.as_encoded_bytes();
+    let name = bytes.split(|&b| b == b'=').next().unwrap_or(bytes);
+    name.len() > 2
+        && name.starts_with(b"--")
+        && ARGS.iter().any(|info| {
+            let long = match info {
+                ArgInfo::Flag(s, _) | ArgInfo::TakeArg(s, _, _) => s.as_bytes(),
+            };
+            long.len() > name.len() && long.starts_with(name)
+        })
+}
+
 /// Parse `arguments`, determining whether it is supported.
 ///
 /// If any of the entries in `arguments` result in a compilation that
@@ -205,7 +221,11 @@ where
                     }
                     input_arg = Some(val.clone());
                 }
-                Argument::UnknownFlag(_) => {}
+                Argument::UnknownFlag(ref flag) => {
+                    if is_abbreviated_long_option(flag) {
+                        cannot_cache!("abbreviated long option");
+                    }
+                }
                 _ => unreachable!(),
             },
         }
@@ -684,6 +704,23 @@ mod test {
         assert_eq!(
             CompilerArguments::NotCompilation,
             parse_arguments_(stringvec!["--link-only", "foo.o", "-o", "foo.so", "bar.o"])
+        );
+    }
+
+    #[test]
+    fn test_parse_abbreviated_long_option_is_cannot_cache() {
+        assert_eq!(
+            CompilerArguments::CannotCache("abbreviated long option", None),
+            parse_arguments_(stringvec!["--option=cc_options.txt", "-c", "foo.c"])
+        );
+        assert_eq!(
+            CompilerArguments::CannotCache("abbreviated long option", None),
+            parse_arguments_(stringvec!["--dry", "-c", "foo.c"])
+        );
+        // The full name is still refused by its own table entry.
+        assert_eq!(
+            CompilerArguments::CannotCache("--option-file", None),
+            parse_arguments_(stringvec!["--option-file=cc_options.txt", "-c", "foo.c"])
         );
     }
 
