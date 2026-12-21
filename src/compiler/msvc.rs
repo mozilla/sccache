@@ -2465,7 +2465,10 @@ mod test {
         // /showIncludes changes the stdout a cache hit must replay, so it belongs
         // in common_args, which is hashed into the cache key.
         assert!(dependency_args.is_empty());
-        assert_eq!(common_args, ovec!["/showIncludes", "/winsysroot../../some/dir"]);
+        assert_eq!(
+            common_args,
+            ovec!["/showIncludes", "/winsysroot../../some/dir"]
+        );
         assert!(msvc_show_includes);
     }
 
