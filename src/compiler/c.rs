@@ -989,12 +989,16 @@ fn process_preprocessor_line(
     // `start` points to the beginning of an include file path
     digest.update(&bytes[hash_start..start]);
     hash_start = start;
-    slice = &bytes[start..];
-    while start < total_len && slice[0] != b'"' {
-        start += 1;
-        if start < total_len {
-            slice = &bytes[start..];
+    // The compilers escape quotes, backslashes and newlines in the name, so an
+    // unescaped newline means this was not a line marker.
+    while start < total_len && bytes[start] != b'"' && bytes[start] != b'\n' {
+        if bytes[start] == b'\\' && bytes.get(start + 1).is_some_and(|&b| b != b'\n') {
+            start += 1;
         }
+        start += 1;
+    }
+    if start >= total_len || bytes[start] == b'\n' {
+        return Ok(ControlFlow::Break((start, hash_start, true)));
     }
     if start == hash_start {
         // Skip empty file name.
@@ -1022,14 +1026,15 @@ fn process_preprocessor_line(
             None => include_path,
         }
     } else {
-        let path_buf = decode_path(include_path)?;
+        let unescaped = unescape_line_marker_path(include_path);
+        let path_buf = decode_path(&unescaped)?;
         let normalized = normalize_path(&path_buf);
-        if normalized == path_buf {
-            // `None` is a marker that the normalization is the same
+        if normalized == path_buf && matches!(unescaped, Cow::Borrowed(_)) {
+            // `None` is a marker that unescaping and normalization changed nothing
             normalized_include_paths.insert(include_path.to_owned(), None);
             include_path
         } else {
-            let mut encoded = Vec::with_capacity(include_path.len());
+            let mut encoded = Vec::with_capacity(unescaped.len());
             encode_path(&mut encoded, &normalized)?;
             normalized_include_paths.insert(include_path.to_owned(), Some(encoded));
             // No entry API on hashmaps, so we need to query again
@@ -1056,6 +1061,35 @@ fn process_preprocessor_line(
     // Everything of interest between hash_start and start has been hashed now.
     hash_start = start;
     Ok(ControlFlow::Continue((start, hash_start)))
+}
+
+/// Undo the escaping that GCC and Clang apply to the file name in a line
+/// marker: `\\`, `\"`, `\n`, `\t` and three-digit octal bytes (Clang writes
+/// non-ASCII bytes that way). Anything else is left as it is.
+fn unescape_line_marker_path(path: &[u8]) -> Cow<'_, [u8]> {
+    if !path.contains(&b'\\') {
+        return Cow::Borrowed(path);
+    }
+    let mut out = Vec::with_capacity(path.len());
+    let mut rest = path;
+    while let Some(&first) = rest.first() {
+        let (byte, used) = match rest {
+            [b'\\', c @ (b'\\' | b'"'), ..] => (*c, 2),
+            [b'\\', b'n', ..] => (b'\n', 2),
+            [b'\\', b't', ..] => (b'\t', 2),
+            [
+                b'\\',
+                d0 @ b'0'..=b'3',
+                d1 @ b'0'..=b'7',
+                d2 @ b'0'..=b'7',
+                ..,
+            ] => (((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0'), 4),
+            _ => (first, 1),
+        };
+        out.push(byte);
+        rest = &rest[used..];
+    }
+    Cow::Owned(out)
 }
 
 /// Copied from cargo.
@@ -2312,6 +2346,185 @@ int value;
             include_files.get(&header).map(String::as_str),
             Some("a93900c371d997927c5bc568ea538bed59ae5c960021dcfe7b0b369da5267528")
         );
+    }
+
+    /// A filesystem where each of `paths` is a regular file with some contents.
+    fn fs_with_files(paths: &[PathBuf]) -> TestFs {
+        let meta = PreprocessorFileMetadata {
+            is_dir: false,
+            is_file: true,
+            modified: Some(Timestamp::new(12341234, 0)),
+            ctime_or_creation: None,
+        };
+        TestFs {
+            metadata_results: Mutex::new(paths.iter().map(|p| (p.clone(), meta.clone())).collect()),
+            open_results: Mutex::new(
+                paths
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.clone(),
+                            Box::new(&b"contents"[..]) as Box<dyn std::io::Read>,
+                        )
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    fn process_with_fs(
+        input: &[u8],
+        include_files: &mut HashMap<PathBuf, String>,
+        fs_impl: impl PreprocessorFSAbstraction,
+    ) -> bool {
+        let mut bytes = input.to_vec();
+        process_preprocessed_file(
+            Path::new("tests/test.c"),
+            Path::new(""),
+            &mut bytes,
+            include_files,
+            PreprocessorCacheModeConfig::activated(),
+            std::time::SystemTime::now(),
+            fs_impl,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_unescape_line_marker_path() {
+        let check = |input: &[u8], expected: &[u8]| {
+            assert_eq!(
+                unescape_line_marker_path(input).as_ref(),
+                expected,
+                "{}",
+                String::from_utf8_lossy(input)
+            );
+        };
+        check(b"plain/path.h", b"plain/path.h");
+        check(br"pol\303\255tica.h", "pol\u{ed}tica.h".as_bytes());
+        check(br"\377\376", &[0xff, 0xfe]);
+        check(br"a\\b", br"a\b");
+        check(br#"a\"b"#, br#"a"b"#);
+        check(br"a\nb", b"a\nb");
+        check(br"a\tb", b"a\tb");
+        // Not valid escapes: kept as they are.
+        check(br"a\qb", br"a\qb");
+        check(br"a\400", br"a\400");
+        check(br"a\38b", br"a\38b");
+        check(br"a\30", br"a\30");
+        check(br"a\", br"a\");
+        // An escaped backslash must not start another escape.
+        check(br"a\\303", br"a\303");
+        assert!(matches!(
+            unescape_line_marker_path(b"plain/path.h"),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_process_preprocessor_line_octal_escapes() {
+        let header = PathBuf::from("pol\u{ed}tica.h");
+        let fs_impl = fs_with_files(std::slice::from_ref(&header));
+        let mut include_files = HashMap::new();
+        assert!(matches!(
+            do_single_preprocessor_line_call(
+                br#"# 1 "./pol\303\255tica.h""#,
+                &mut include_files,
+                &fs_impl,
+                false,
+            ),
+            ControlFlow::Continue(_)
+        ));
+        assert!(include_files.contains_key(&header), "{include_files:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_process_preprocessor_line_escaped_backslash_and_quote() {
+        for (line, name) in [
+            (&br#"# 1 "a\\b.h""#[..], r"a\b.h"),
+            (&br#"# 1 "a\"b.h" 1"#[..], r#"a"b.h"#),
+            (&br#"# 1 "dir\"/\\x.h""#[..], r#"dir"/\x.h"#),
+            (&br#"# 1 "a\tb.h""#[..], "a\tb.h"),
+        ] {
+            let header = PathBuf::from(name);
+            let fs_impl = fs_with_files(std::slice::from_ref(&header));
+            let mut include_files = HashMap::new();
+            assert!(matches!(
+                do_single_preprocessor_line_call(line, &mut include_files, &fs_impl, false),
+                ControlFlow::Continue(_)
+            ));
+            assert!(
+                include_files.contains_key(&header),
+                "{name}: {include_files:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_process_preprocessor_line_invalid_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let header = PathBuf::from(OsStr::from_bytes(b"\xff\xfe.h"));
+        let fs_impl = fs_with_files(std::slice::from_ref(&header));
+        let mut include_files = HashMap::new();
+        assert!(process_with_fs(
+            b"# 1 \"\\377\\376.h\"\nint a;\n# 1 \"\xff\xfe.h\"\n",
+            &mut include_files,
+            fs_impl,
+        ));
+        assert!(include_files.contains_key(&header), "{include_files:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_process_preprocessed_file_repeated_escaped_header() {
+        // The second marker takes the cached path. If that were still the
+        // escaped one, it would look the header up under that name.
+        let header = PathBuf::from("pol\u{ed}tica.h");
+        let fs_impl = fs_with_files(std::slice::from_ref(&header));
+        let mut include_files = HashMap::new();
+        assert!(process_with_fs(
+            b"# 1 \"pol\\303\\255tica.h\"\nint a;\n# 2 \"pol\\303\\255tica.h\"\nint b;\n",
+            &mut include_files,
+            fs_impl,
+        ));
+        assert_eq!(include_files.len(), 1);
+        assert!(include_files.contains_key(&header), "{include_files:?}");
+    }
+
+    #[test]
+    fn test_process_preprocessed_file_unterminated_name_is_not_a_marker() {
+        // The last line of a C++ raw string: it has a quote but no name.
+        let header = PathBuf::from("tests/test.h");
+        let fs_impl = fs_with_files(std::slice::from_ref(&header));
+        let mut include_files = HashMap::new();
+        assert!(process_with_fs(
+            b"# 1 \"tests/test.c\"\nconst char *s = R\"(\n# 1 )\";\n# 1 \"tests/test.h\" 1\nint x;\n",
+            &mut include_files,
+            fs_impl,
+        ));
+        assert_eq!(include_files.len(), 1);
+        assert!(include_files.contains_key(&header), "{include_files:?}");
+    }
+
+    #[test]
+    fn test_process_preprocessed_file_unterminated_name_at_end() {
+        for input in [
+            &b"int x;\n# 1 \"tests/never-closed.h"[..],
+            b"int x;\n# 1 \"tests/never-closed.h\\",
+            b"int x;\n# 1 \"tests/never-closed.h\\\n",
+            b"int x;\n# 1 \"tests/never-closed.h\n",
+        ] {
+            let mut include_files = HashMap::new();
+            assert!(
+                process_with_fs(input, &mut include_files, PanicFs),
+                "{}",
+                String::from_utf8_lossy(input)
+            );
+            assert!(include_files.is_empty());
+        }
     }
 
     #[cfg(windows)]
