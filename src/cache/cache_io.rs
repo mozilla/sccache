@@ -262,8 +262,8 @@ impl CacheWrite {
                 optional,
             } in objects
             {
-                let f = fs::File::open(&path)
-                    .with_context(|| format!("failed to open file `{:?}`", path));
+                let f =
+                    open_output(&path).with_context(|| format!("failed to open file `{:?}`", path));
                 match (f, optional) {
                     (Ok(mut f), _) => {
                         let mode = get_file_mode(&f)?;
@@ -340,11 +340,59 @@ impl Default for CacheWrite {
     }
 }
 
-/// Whether `path` is a regular file or does not exist. A symlink or special file
-/// is not something the compiler wrote, and storing it would store whatever it
-/// points to, such as server state under /proc.
+/// Whether `path` is a regular file or does not exist, and no directory in it below the top level
+/// is a symbolic link. A link is not something the compiler wrote, and storing it would store
+/// whatever it points to, such as server state under /proc. The top level may be a link (macOS
+/// /tmp and /var are), so only links at least two components down count.
 pub fn is_regular_or_absent(path: &Path) -> bool {
-    fs::symlink_metadata(path).map_or(true, |meta| meta.is_file())
+    path_has_no_links(path) && fs::symlink_metadata(path).map_or(true, |meta| meta.is_file())
+}
+
+/// Whether no component of `path` from the second one down is a symbolic link.
+fn path_has_no_links(path: &Path) -> bool {
+    let mut prefix = PathBuf::new();
+    let mut normal = 0;
+    for component in path.components() {
+        prefix.push(component);
+        if let std::path::Component::Normal(_) = component {
+            normal += 1;
+            if normal >= 2
+                && fs::symlink_metadata(&prefix).is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Opens an output for storing. It must be a regular file, and nothing on its path may be a link,
+/// checked on the file that is opened rather than on an earlier look at its path.
+fn open_output(path: &Path) -> std::io::Result<fs::File> {
+    use std::io::{Error, ErrorKind};
+
+    if !path_has_no_links(path) {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "output path goes through a symbolic link",
+        ));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use fs_err::os::unix::fs::OpenOptionsExt;
+        // Refuses a link that was put in place after the check above.
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "output is not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -566,7 +614,7 @@ mod tests {
 
 #[cfg(all(test, unix))]
 mod symlink_tests {
-    use super::is_regular_or_absent;
+    use super::{CacheWrite, FileObjectSource, is_regular_or_absent};
 
     #[test]
     fn symlink_output_is_not_regular() {
@@ -579,5 +627,46 @@ mod symlink_tests {
         assert!(is_regular_or_absent(&file));
         assert!(!is_regular_or_absent(&link));
         assert!(is_regular_or_absent(&dir.path().join("missing.o")));
+    }
+
+    #[test]
+    fn output_below_a_symlinked_directory_is_not_regular() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("foo.o"), b"object").unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join("link")).unwrap();
+
+        assert!(is_regular_or_absent(&real.join("foo.o")));
+        assert!(!is_regular_or_absent(
+            &dir.path().join("link").join("foo.o")
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_self_output_is_not_regular() {
+        use std::path::Path;
+
+        // -fmodule-output=/proc/self/environ names a regular file in procfs, reached through a link.
+        assert!(!is_regular_or_absent(Path::new("/proc/self/environ")));
+    }
+
+    #[test]
+    fn storing_a_symlink_output_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("foo.o");
+        std::fs::write(&file, b"object").unwrap();
+        let link = dir.path().join("link.o");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let outputs = vec![FileObjectSource {
+            key: "obj".to_string(),
+            path: link,
+            optional: false,
+        }];
+        let result = runtime.block_on(CacheWrite::from_objects(outputs, runtime.handle()));
+        assert!(result.is_err());
     }
 }
