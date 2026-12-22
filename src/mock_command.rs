@@ -341,7 +341,7 @@ impl RunCommand for AsyncCommand {
         let child = inner
             .kill_on_drop(true)
             .spawn()
-            .with_context(|| format!("failed to spawn {:?}", inner))?;
+            .with_context(|| format!("failed to spawn {}", ProgramAndArgs(inner.as_std())))?;
         if shared {
             token.mark_shared();
         }
@@ -353,9 +353,26 @@ impl RunCommand for AsyncCommand {
     }
 }
 
+/// `Command`'s own `Debug` lists the environment on Unix, and the compile's
+/// environment can hold credentials that would end up in build logs.
+struct ProgramAndArgs<'a>(&'a Command);
+
+impl fmt::Display for ProgramAndArgs<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.0.get_program())?;
+        for arg in self.0.get_args() {
+            write!(f, " {arg:?}")?;
+        }
+        Ok(())
+    }
+}
+
 impl fmt::Debug for AsyncCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.inner.fmt(f)
+        match &self.inner {
+            Some(cmd) => write!(f, "{}", ProgramAndArgs(cmd)),
+            None => f.write_str("<spawned>"),
+        }
     }
 }
 
@@ -813,6 +830,27 @@ mod test {
                 (OsString::from("A"), OsString::from("3")),
             ]
         );
+    }
+
+    #[test]
+    fn spawn_error_omits_environment() {
+        let client = Client::new_num(1);
+        let mut creator = <ProcessCommandCreator as CommandCreator>::new(&client);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut cmd = creator.new_command("sccache-no-such-compiler");
+        cmd.args(&["-c", "foo.c"])
+            .env_clear()
+            .env("SCCACHE_TEST_SECRET", "sentinel-3171");
+        let logged = format!("{cmd:?}");
+        let err = match runtime.block_on(cmd.spawn()) {
+            Ok(_) => panic!("spawned a program that does not exist"),
+            Err(e) => format!("{e:?}"),
+        };
+        for msg in [logged, err] {
+            assert!(msg.contains("sccache-no-such-compiler"), "{msg}");
+            assert!(msg.contains("\"-c\" \"foo.c\""), "{msg}");
+            assert!(!msg.contains("sentinel-3171"), "{msg}");
+        }
     }
 
     /// The jobserver reaches a child through `CARGO_MAKEFLAGS`, so reading it
