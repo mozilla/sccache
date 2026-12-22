@@ -295,8 +295,6 @@ impl LruDiskCache {
         while self.size() + size > self.capacity() {
             let (rel_path, _) = self.lru.remove_lru().expect("Unexpectedly empty cache!");
             let remove_path = self.rel_to_abs_path(rel_path);
-            //TODO: check that files are removable during `init`, so that this is only
-            // due to outside interference.
             fs::remove_file(&remove_path).unwrap_or_else(|e| {
                 // Sometimes the file has already been removed
                 // this seems to happen when the max cache size has been reached
@@ -307,12 +305,12 @@ impl LruDiskCache {
                         remove_path
                     );
                 } else {
-                    panic!(
+                    error!(
                         "Error removing file from cache: `{:?}`: {}, {:?}",
                         remove_path,
                         e,
                         e.kind()
-                    )
+                    );
                 }
             });
         }
@@ -652,6 +650,24 @@ mod tests {
         c.insert_bytes("file3", &[3; 10]).unwrap();
         assert_eq!(c.size(), 20);
         assert!(!c.contains_key("file1"));
+    }
+
+    #[test]
+    fn test_insert_bytes_eviction_delete_error() {
+        let f = TestFixture::new();
+        let mut c = LruDiskCache::new(f.tmp(), 20).unwrap();
+        c.insert_bytes("file1", &[1; 5]).unwrap();
+        c.insert_bytes("file2", &[2; 15]).unwrap();
+        // `remove_file` fails on a directory, even for root.
+        let p = f.tmp().join("file1");
+        fs::remove_file(&p).unwrap();
+        fs::create_dir(&p).unwrap();
+        c.insert_bytes("file3", &[3; 20]).unwrap();
+        assert!(p.is_dir());
+        assert!(!c.contains_key("file1"));
+        assert!(!f.tmp().join("file2").exists());
+        assert_eq!(c.size(), 20);
+        assert_eq!(read_all(&mut c.get("file3").unwrap()).unwrap(), vec![3; 20]);
     }
 
     #[test]
