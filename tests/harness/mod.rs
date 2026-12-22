@@ -37,7 +37,7 @@ const DIST_CACHE_RELPATH: &str = "client-dist-cache";
 const DIST_SERVER_TOKEN: &str = "THIS IS THE TEST TOKEN";
 
 const CONFIGS_CONTAINER_PATH: &str = "/sccache-bits";
-const BUILD_DIR_CONTAINER_PATH: &str = "/sccache-bits/build-dir";
+const BUILD_DIR_CONTAINER_PATH: &str = "/var/lib/sccache-dist/build";
 #[cfg(feature = "dist-server")]
 const SERVER_CACHE_CONTAINER_PATH: &str = "/var/lib/sccache-dist/toolchains";
 
@@ -402,6 +402,10 @@ impl DistSystem {
                 "RUST_BACKTRACE=1",
                 "--network",
                 "host",
+                // The overlay can't be on the container's own overlayfs, and the server
+                // refuses directories under the bind mount, which the host user owns.
+                "--tmpfs",
+                "/var/lib/sccache-dist:exec,mode=755",
                 "-v",
                 &format!("{}:/sccache-dist:z", self.sccache_dist.to_str().unwrap()),
                 "-v",
