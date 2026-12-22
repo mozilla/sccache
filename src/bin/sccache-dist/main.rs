@@ -892,11 +892,12 @@ impl ServerIncoming for Server {
 
 // The server runs as root and follows paths inside cache_dir and build_dir, so
 // no other user may be able to rename or replace anything on the way to them.
-// Missing parents are created like ordinary system directories, each only once
-// the one above it has been checked. Returns the path with its parent resolved,
-// so callers use what was checked.
+// The parent is resolved here one component at a time, so every directory and
+// every symlink followed is checked, and a missing directory is created (as an
+// ordinary system directory) only once the one above it is checked. Returns
+// the resolved path, so callers use what was checked.
 fn safe_parent(what: &str, dir: &Path) -> Result<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
     let euid = nix::unistd::geteuid().as_raw();
     let check = |path: &Path, meta: &std::fs::Metadata| -> Result<()> {
@@ -915,15 +916,26 @@ fn safe_parent(what: &str, dir: &Path) -> Result<PathBuf> {
     let name = dir
         .file_name()
         .with_context(|| format!("{what} {} has no file name", dir.display()))?;
-    let parent =
+    let absolute =
         std::path::absolute(dir).with_context(|| format!("Failed to resolve {}", dir.display()))?;
-    let parent = parent.parent().unwrap_or(Path::new("/"));
-
-    // The path as written: a symlink planted by another user is refused here,
-    // before anything is resolved or created through it.
-    let mut path = PathBuf::new();
-    for component in parent.components() {
-        path.push(component);
+    let mut todo: Vec<std::ffi::OsString> = absolute
+        .parent()
+        .unwrap_or(Path::new("/"))
+        .components()
+        .rev()
+        .map(|c| c.as_os_str().to_owned())
+        .collect();
+    let mut resolved = PathBuf::new();
+    let mut links = 0;
+    while let Some(component) = todo.pop() {
+        if component == "." {
+            continue;
+        }
+        if component == ".." {
+            resolved.pop();
+            continue;
+        }
+        let path = resolved.join(&component);
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -931,23 +943,27 @@ fn safe_parent(what: &str, dir: &Path) -> Result<PathBuf> {
                     .mode(0o755)
                     .create(&path)
                     .with_context(|| format!("Failed to create {}", path.display()))?;
+                // Not left to the umask: the build user has to get through.
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
                 std::fs::symlink_metadata(&path)?
             }
             Err(e) => return Err(e).with_context(|| format!("Failed to stat {}", path.display())),
         };
         check(&path, &meta)?;
+        if meta.is_symlink() {
+            links += 1;
+            if links > 40 {
+                bail!("{what} {}: too many levels of symlinks", dir.display());
+            }
+            let target = std::fs::read_link(&path)
+                .with_context(|| format!("Failed to read {}", path.display()))?;
+            // An absolute target starts again from the root.
+            todo.extend(target.components().rev().map(|c| c.as_os_str().to_owned()));
+        } else {
+            resolved = path;
+        }
     }
-
-    // And where it leads, through the symlinks we accepted.
-    let parent = parent
-        .canonicalize()
-        .with_context(|| format!("Failed to resolve {}", parent.display()))?;
-    for ancestor in parent.ancestors() {
-        let meta = std::fs::symlink_metadata(ancestor)
-            .with_context(|| format!("Failed to stat {}", ancestor.display()))?;
-        check(ancestor, &meta)?;
-    }
-    Ok(parent.join(name))
+    Ok(resolved.join(name))
 }
 
 // cache_dir itself must also be a real directory that only we can write to:
@@ -1222,6 +1238,16 @@ mod private_cache_dir_tests {
         // Ours is fine.
         std::os::unix::fs::lchown(&link, Some(0), Some(0)).unwrap();
         private_cache_dir(&link.join("toolchains")).unwrap();
+
+        // Also further down a chain of links that starts with one of ours.
+        let first = td.path().join("first");
+        symlink(&link, &first).unwrap();
+        std::os::unix::fs::lchown(&link, Some(65534), Some(65534)).unwrap();
+        let err = private_cache_dir(&first.join("other"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("which another user can modify"), "{err}");
+        assert!(!target.join("other").exists());
     }
 
     #[test]
