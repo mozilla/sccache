@@ -3629,13 +3629,6 @@ pub fn is_rmeta_artifact_notification(line: &[u8]) -> bool {
 mod test {
     use super::*;
 
-    #[test]
-    fn test_dep_info_key_separates_cwd_components() {
-        let key = |cwd: &str| dep_info_key(&[], "1.0", &[], Path::new(cwd), &[]);
-        assert_eq!(key("crates/payments/auth"), key("crates/payments/auth"));
-        assert_ne!(key("crates/payments/auth"), key("cratespaym/ent/sauth"));
-    }
-
     use crate::compiler::*;
     use crate::mock_command::*;
     use crate::test::mock_storage::MockStorage;
@@ -3696,6 +3689,13 @@ mod test {
         );
         // Each entry in a Vec costs its own header, not only its contents.
         assert!(grows_by(|v| v.outputs = vec![String::new(); 10]) >= 10 * mem::size_of::<String>());
+    }
+
+    #[test]
+    fn test_dep_info_key_separates_cwd_components() {
+        let key = |cwd: &str| dep_info_key(&[], "1.0", &[], Path::new(cwd), &[]);
+        assert_eq!(key("crates/payments/auth"), key("crates/payments/auth"));
+        assert_ne!(key("crates/payments/auth"), key("cratespaym/ent/sauth"));
     }
 
     #[test]
