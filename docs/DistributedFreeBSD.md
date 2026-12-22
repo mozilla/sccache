@@ -35,8 +35,11 @@ Then, a server.conf like the one below is created, making use of the `pot`
 builder type (commented out options show defaults):
 
 ```toml
-# This is where client toolchains will be stored.
-cache_dir = "/tmp/toolchains"
+# This is where client toolchains will be stored. It must be owned by the user
+# running the server and not writable by anyone else, nor be inside a directory
+# others can modify (other than a sticky one such as /tmp). The server creates
+# it with mode 0700 if it is missing, and refuses to start otherwise.
+cache_dir = "/var/lib/sccache-dist/toolchains"
 # The maximum size of the toolchain cache, in bytes.
 # If unspecified the default is 10GB.
 # toolchain_cache_size = 10737418240
