@@ -3010,6 +3010,73 @@ LLVM version: 6.0",
         assert_ne!(results[0].key, results[1].key);
     }
 
+    /// nvcc's output has no line markers, so the preprocessor cache must not store an entry for it.
+    /// clang stores one for the same output, which shows the output does name the header.
+    #[test_case("nvcc", 0 ; "nvcc stores no preprocessor entry")]
+    #[test_case("clang", 1 ; "clang stores a preprocessor entry")]
+    fn test_preprocessor_entry_needs_line_markers(compiler_id: &str, entries: usize) {
+        let f = TestFixture::new();
+        let bin = f.mk_bin(compiler_id).unwrap();
+        let creator = new_creator();
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle();
+        let cwd = f.tempdir.path();
+        std::fs::write(cwd.join("foo.c"), "#include \"foo.h\"\n").unwrap();
+        std::fs::write(cwd.join("foo.h"), "int x;\n").unwrap();
+        // The cache does not record files modified during the compilation.
+        let backdated = filetime::FileTime::from_system_time(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(10),
+        );
+        for path in [cwd.join("foo.c"), cwd.join("foo.h")] {
+            filetime::set_file_times(&path, backdated, backdated).unwrap();
+        }
+
+        next_command(
+            &creator,
+            Ok(MockChild::new(
+                exit_status(0),
+                format!("compiler_id={compiler_id}\ncompiler_version=\"12.0.0\""),
+                "",
+            )),
+        );
+        let c = detect_compiler(creator.clone(), &bin, cwd, &[], &[], pool, None)
+            .wait()
+            .unwrap()
+            .0;
+        // Preprocessed output that names foo.h with a line marker.
+        next_command(
+            &creator,
+            Ok(MockChild::new(
+                exit_status(0),
+                "# 1 \"foo.h\"\nint x;\n",
+                "",
+            )),
+        );
+        let mut hasher = match c.parse_arguments(
+            &["-c", "foo.c", "-o", "foo.o"].map(OsString::from),
+            ".".as_ref(),
+            &[],
+        ) {
+            CompilerArguments::Ok(h) => h,
+            o => panic!("Bad result from parse_arguments: {:?}", o),
+        };
+        let storage = Arc::new(MockStorage::new(None, true));
+        hasher
+            .generate_hash_key(
+                &creator,
+                cwd.to_path_buf(),
+                vec![],
+                false,
+                pool,
+                false,
+                storage.clone(),
+                CacheControl::Default,
+            )
+            .wait()
+            .unwrap();
+        assert_eq!(storage.preprocessor_entries_put(), entries);
+    }
+
     #[test_case(true ; "with preprocessor cache")]
     #[test_case(false ; "without preprocessor cache")]
     fn test_multiarch_hash_covers_every_arch(preprocessor_cache_mode: bool) {

@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::channel::mpsc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::sleep;
@@ -32,6 +33,7 @@ pub struct MockStorage {
     delay: Option<Duration>,
     preprocessor_cache_mode: bool,
     basedirs: Vec<Vec<u8>>,
+    preprocessor_entries: AtomicUsize,
 }
 
 impl MockStorage {
@@ -47,7 +49,13 @@ impl MockStorage {
             raw_rx: Mutex::new(raw_rx),
             preprocessor_cache_mode,
             basedirs: vec![],
+            preprocessor_entries: AtomicUsize::new(0),
         }
+    }
+
+    /// The number of preprocessor cache entries put so far.
+    pub(crate) fn preprocessor_entries_put(&self) -> usize {
+        self.preprocessor_entries.load(Ordering::SeqCst)
     }
 
     pub(crate) fn with_basedirs(mut self, basedirs: Vec<Vec<u8>>) -> Self {
@@ -114,5 +122,14 @@ impl PreprocessorCacheStorage for MockStorage {
             use_preprocessor_cache_mode: self.preprocessor_cache_mode,
             ..Default::default()
         }
+    }
+
+    async fn put_preprocessor_cache_entry(
+        &self,
+        _key: &str,
+        _preprocessor_cache_entry: crate::compiler::PreprocessorCacheEntry,
+    ) -> Result<()> {
+        self.preprocessor_entries.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 }
