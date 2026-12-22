@@ -70,6 +70,9 @@ fn server_addr(uds: Option<OsString>, port: Option<String>) -> Result<crate::net
         return match uds.to_str() {
             Some(addr) => crate::net::SocketAddr::parse_uds(addr)
                 .with_context(|| format!("invalid SCCACHE_SERVER_UDS `{addr}`")),
+            None if uds.as_encoded_bytes().starts_with(b"\\x00") => {
+                bail!("invalid SCCACHE_SERVER_UDS: an abstract socket name must be UTF-8")
+            }
             None => Ok(crate::net::SocketAddr::Unix(PathBuf::from(uds))),
         };
     }
@@ -996,6 +999,8 @@ pub fn run_command(cmd: Command) -> Result<i32> {
         }
         Command::StartServer => {
             trace!("Command::StartServer");
+            // The server runs detached and could only report a bad address as a timeout.
+            get_addr()?;
             println!("sccache: Starting the server...");
             let startup =
                 run_server_process(startup_timeout).context("failed to start server process")?;
@@ -1238,6 +1243,14 @@ mod test {
     #[test]
     fn test_server_addr_rejects_bad_abstract_socket() {
         assert!(server_addr(Some(r"\x00bad\xZZ".into()), None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_server_addr_rejects_non_utf8_abstract_socket() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = OsStr::from_bytes(b"\\x00\xe9quipe");
+        assert!(server_addr(Some(name.to_owned()), None).is_err());
     }
 
     #[test]
