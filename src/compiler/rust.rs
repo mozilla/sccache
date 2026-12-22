@@ -540,16 +540,24 @@ impl Meter<String, RememberedDepInfo> for RememberedDepInfoSize {
     where
         String: std::borrow::Borrow<Q>,
     {
+        use std::mem;
+
         // The key (a hex digest) and the struct itself.
         const OVERHEAD: usize = 256;
         let (externs, libs, target) = &value.inputs;
-        let strings = |items: &[String]| items.iter().map(String::len).sum::<usize>();
+        // Each entry also costs its own header in the Vec, as DepsSize counts the strings of a Vec.
+        let strings = |items: &[String]| {
+            items
+                .iter()
+                .map(|item| mem::size_of::<String>() + item.len())
+                .sum::<usize>()
+        };
         OVERHEAD
             + value.dep_info.len()
             + value
                 .source_files
                 .iter()
-                .map(|path| path.as_os_str().len())
+                .map(|path| mem::size_of::<PathBuf>() + path.as_os_str().len())
                 .sum::<usize>()
             + strings(&value.source_hashes)
             + strings(&value.outputs)
@@ -559,7 +567,11 @@ impl Meter<String, RememberedDepInfo> for RememberedDepInfoSize {
             + value
                 .env_deps
                 .iter()
-                .map(|(var, val)| var.len() + val.as_ref().map_or(0, |val| val.len()))
+                .map(|(var, val)| {
+                    mem::size_of::<(OsString, Option<OsString>)>()
+                        + var.len()
+                        + val.as_ref().map_or(0, |val| val.len())
+                })
                 .sum::<usize>()
     }
 }
@@ -3596,15 +3608,34 @@ pub fn is_rmeta_artifact_notification(line: &[u8]) -> bool {
 mod test {
     use super::*;
 
-    #[test]
-    fn test_remembered_dep_info_is_bounded_in_bytes() {
-        let entry = |size: usize| RememberedDepInfo {
+    use crate::compiler::*;
+    use crate::mock_command::*;
+    use crate::test::mock_storage::MockStorage;
+    use crate::test::utils::*;
+    use fs::File;
+    use itertools::Itertools;
+    use std::ffi::OsStr;
+    use std::io::{self, Write};
+    use std::mem;
+    use std::sync::{Arc, Mutex};
+    use test_case::test_case;
+
+    fn empty_dep_info() -> RememberedDepInfo {
+        RememberedDepInfo {
             inputs: Default::default(),
             source_files: vec![],
             source_hashes: vec![],
             env_deps: vec![],
-            dep_info: "x".repeat(size),
+            dep_info: String::new(),
             outputs: vec![],
+        }
+    }
+
+    #[test]
+    fn test_remembered_dep_info_is_bounded_in_bytes() {
+        let entry = |size: usize| RememberedDepInfo {
+            dep_info: "x".repeat(size),
+            ..empty_dep_info()
         };
         let mut cache = LruCache::with_meter(1000, RememberedDepInfoSize);
         cache.insert("first".to_string(), entry(400));
@@ -3615,16 +3646,29 @@ mod test {
         assert!(cache.size() <= cache.capacity());
     }
 
-    use crate::compiler::*;
-    use crate::mock_command::*;
-    use crate::test::mock_storage::MockStorage;
-    use crate::test::utils::*;
-    use fs::File;
-    use itertools::Itertools;
-    use std::ffi::OsStr;
-    use std::io::{self, Write};
-    use std::sync::{Arc, Mutex};
-    use test_case::test_case;
+    #[test]
+    fn test_remembered_dep_info_counts_every_field() {
+        let key = "k".to_string();
+        let base = RememberedDepInfoSize.measure(&key, &empty_dep_info());
+        // How much the measure grows with one field holding 400 bytes of content.
+        let grows_by = |edit: fn(&mut RememberedDepInfo)| {
+            let mut value = empty_dep_info();
+            edit(&mut value);
+            RememberedDepInfoSize.measure(&key, &value) - base
+        };
+        assert!(grows_by(|v| v.dep_info = "x".repeat(400)) >= 400);
+        assert!(grows_by(|v| v.source_files = vec![PathBuf::from("s".repeat(400))]) >= 400);
+        assert!(grows_by(|v| v.source_hashes = vec!["h".repeat(400)]) >= 400);
+        assert!(grows_by(|v| v.outputs = vec!["o".repeat(400)]) >= 400);
+        assert!(grows_by(|v| v.inputs.0 = vec!["e".repeat(400)]) >= 400);
+        assert!(
+            grows_by(|v| v.env_deps =
+                vec![(OsString::from("VAR"), Some(OsString::from("v".repeat(400))))])
+                >= 400
+        );
+        // Each entry in a Vec costs its own header, not only its contents.
+        assert!(grows_by(|v| v.outputs = vec![String::new(); 10]) >= 10 * mem::size_of::<String>());
+    }
 
     #[test]
     fn rust_dist_toolchain_weak_key_tracks_sysroot_path() {
