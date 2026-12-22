@@ -688,7 +688,11 @@ where
             Some(s) if s.len() == 2 => NormalizedDisposition::Concatenated,
             _ => NormalizedDisposition::Separated,
         };
-        for arg in arg.normalize(norm).iter_os_strings() {
+        let arg = arg.normalize(norm);
+        if arg.iter_os_strings().skip(1).any(|s| s.starts_with("@")) {
+            cannot_cache!("@");
+        }
+        for arg in arg.iter_os_strings() {
             args.push("-Xclang".into());
             args.push(arg);
         }
@@ -2894,6 +2898,13 @@ mod test {
         assert_eq!(
             CompilerArguments::CannotCache("@", None),
             parse_arguments_(stringvec!["-c", "foo.c", "-o", "@foo"], false)
+        );
+        assert_eq!(
+            CompilerArguments::CannotCache("@", None),
+            parse_arguments_clang(
+                stringvec!["-c", "foo.c", "-Xclang", "-include@foo", "-o", "foo.o"],
+                false
+            )
         );
     }
 
