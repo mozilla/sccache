@@ -38,6 +38,8 @@ const DIST_SERVER_TOKEN: &str = "THIS IS THE TEST TOKEN";
 
 const CONFIGS_CONTAINER_PATH: &str = "/sccache-bits";
 const BUILD_DIR_CONTAINER_PATH: &str = "/sccache-bits/build-dir";
+#[cfg(feature = "dist-server")]
+const SERVER_CACHE_CONTAINER_PATH: &str = "/var/lib/sccache-dist/toolchains";
 
 const TC_CACHE_SIZE: u64 = 1024 * 1024 * 1024; // 1 gig
 
@@ -205,20 +207,18 @@ fn sccache_scheduler_cfg(port: u16) -> sccache::config::scheduler::Config {
 
 #[cfg(feature = "dist-server")]
 fn sccache_server_cfg(
-    tmpdir: &Path,
     scheduler_url: HTTPUrl,
     server_ip: IpAddr,
     port: u16,
 ) -> sccache::config::server::Config {
-    let relpath = "server-cache";
-    fs::create_dir(tmpdir.join(relpath)).unwrap();
-
     sccache::config::server::Config {
         builder: sccache::config::server::BuilderType::Overlay {
             build_dir: BUILD_DIR_CONTAINER_PATH.into(),
             bwrap_path: DIST_IMAGE_BWRAP_PATH.into(),
         },
-        cache_dir: Path::new(CONFIGS_CONTAINER_PATH).join(relpath),
+        // Not under the bind mount: the server, root in the container, refuses
+        // a cache dir owned by the user running the tests.
+        cache_dir: SERVER_CACHE_CONTAINER_PATH.into(),
         public_addr: SocketAddr::new(server_ip, port),
         bind_address: Some(SocketAddr::from(([0, 0, 0, 0], port))),
         scheduler_url,
@@ -430,12 +430,7 @@ impl DistSystem {
         check_output(&output);
 
         let server_ip = IpAddr::from_str("127.0.0.1").unwrap();
-        let server_cfg = sccache_server_cfg(
-            &self.tmpdir,
-            self.scheduler_url(),
-            server_ip,
-            self.server_port.port,
-        );
+        let server_cfg = sccache_server_cfg(self.scheduler_url(), server_ip, self.server_port.port);
         fs::File::create(&server_cfg_path)
             .unwrap()
             .write_all(&serde_json::to_vec(&server_cfg).unwrap())

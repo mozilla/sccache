@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
 use std::env;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -292,6 +292,7 @@ fn run(command: Command) -> Result<i32> {
                 }
             };
 
+            let cache_dir = private_cache_dir(&cache_dir)?;
             let server = Server::new(builder, &cache_dir, toolchain_cache_size)
                 .context("Failed to create sccache server instance")?;
             let http_server = dist::http::Server::new(
@@ -889,6 +890,61 @@ impl ServerIncoming for Server {
     }
 }
 
+// The server runs as root and follows paths inside its cache directory, so it
+// must not adopt one that another user created, can write to, or can swap out
+// by renaming one of its parents.
+fn private_cache_dir(dir: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    let euid = nix::unistd::geteuid().as_raw();
+    match std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+    {
+        Ok(()) => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("Failed to create {}", dir.display()));
+        }
+    }
+    let meta = std::fs::symlink_metadata(dir)
+        .with_context(|| format!("Failed to stat {}", dir.display()))?;
+    if !meta.is_dir() {
+        bail!("cache_dir {} is not a directory", dir.display());
+    }
+    if meta.uid() != euid {
+        bail!(
+            "cache_dir {} is owned by uid {}, expected {}",
+            dir.display(),
+            meta.uid(),
+            euid
+        );
+    }
+    if meta.mode() & 0o022 != 0 {
+        bail!(
+            "cache_dir {} is writable by other users (mode {:o})",
+            dir.display(),
+            meta.mode() & 0o7777
+        );
+    }
+    let dir = dir
+        .canonicalize()
+        .with_context(|| format!("Failed to resolve {}", dir.display()))?;
+    for parent in dir.ancestors().skip(1) {
+        let meta = std::fs::symlink_metadata(parent)
+            .with_context(|| format!("Failed to stat {}", parent.display()))?;
+        let sticky = meta.mode() & 0o1000 != 0;
+        if (meta.uid() != 0 && meta.uid() != euid) || (meta.mode() & 0o022 != 0 && !sticky) {
+            bail!(
+                "cache_dir {} is inside {}, which another user can modify",
+                dir.display(),
+                parent.display()
+            );
+        }
+    }
+    Ok(dir)
+}
+
 #[cfg(test)]
 mod scheduler_tests {
     use super::*;
@@ -1020,5 +1076,74 @@ mod jwt_tests {
             dangerous_insecure_extract_jwt_server_token(&tampered).unwrap(),
             server_id
         );
+    }
+}
+
+#[cfg(test)]
+mod private_cache_dir_tests {
+    use super::private_cache_dir;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn chmod(path: &std::path::Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    // tempdir's mode depends on the umask, and a group-writable parent is refused.
+    fn private_tempdir() -> tempfile::TempDir {
+        let td = tempfile::tempdir().unwrap();
+        chmod(td.path(), 0o700);
+        td
+    }
+
+    #[test]
+    fn creates_a_missing_dir_private() {
+        let td = private_tempdir();
+        let dir = td.path().join("a").join("toolchains");
+        let resolved = private_cache_dir(&dir).unwrap();
+        assert_eq!(resolved, dir.canonicalize().unwrap());
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        // A second start adopts the directory it created.
+        private_cache_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_symlink() {
+        let td = private_tempdir();
+        let target = td.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        chmod(&target, 0o700);
+        let link = td.path().join("toolchains");
+        symlink(&target, &link).unwrap();
+        assert!(private_cache_dir(&link).is_err());
+    }
+
+    #[test]
+    fn refuses_a_dir_others_can_write() {
+        let td = private_tempdir();
+        let dir = td.path().join("toolchains");
+        std::fs::create_dir(&dir).unwrap();
+        chmod(&dir, 0o777);
+        assert!(private_cache_dir(&dir).is_err());
+    }
+
+    #[test]
+    fn refuses_a_dir_in_a_parent_others_can_write() {
+        let td = private_tempdir();
+        let parent = td.path().join("shared");
+        std::fs::create_dir(&parent).unwrap();
+        chmod(&parent, 0o777);
+        assert!(private_cache_dir(&parent.join("toolchains")).is_err());
+        // The sticky bit, as on /tmp, stops others from renaming our directory.
+        chmod(&parent, 0o1777);
+        private_cache_dir(&parent.join("toolchains")).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_dir_owned_by_someone_else() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        assert!(private_cache_dir(std::path::Path::new("/usr")).is_err());
     }
 }
