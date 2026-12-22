@@ -1497,26 +1497,11 @@ pub fn basedir_prefix_len(path: &[u8], basedirs: &[Vec<u8>]) -> Option<usize> {
     #[cfg(target_os = "windows")]
     let haystack: &[u8] = &normalized;
 
-    let len = basedirs
+    basedirs
         .iter()
-        .filter(|basedir| haystack.starts_with(basedir))
+        .filter(|basedir| basedir.ends_with(b"/") && haystack.starts_with(basedir))
         .map(|basedir| basedir.len())
-        .max()?;
-    unnormalized_len(path, haystack, len)
-}
-
-/// The length of the prefix of `path` that normalizes to `normalized[..len]`,
-/// which ends in a separator. Lowercasing can change the byte length of a
-/// non-ASCII character, but normalizing neither adds nor removes separators,
-/// so count those.
-fn unnormalized_len(path: &[u8], normalized: &[u8], len: usize) -> Option<usize> {
-    let is_separator = |b: &u8| matches!(b, b'/' | b'\\');
-    let separators = normalized[..len].iter().filter(|b| is_separator(b)).count();
-    path.iter()
-        .enumerate()
-        .filter(|(_, b)| is_separator(b))
-        .nth(separators.checked_sub(1)?)
-        .map(|(i, _)| i + 1)
+        .max()
 }
 
 /// Strip the base directories from a single compiler argument, for hashing.
@@ -1732,8 +1717,11 @@ pub fn normalize_win_path(path: &[u8]) -> Vec<u8> {
         // Validate and decode the UTF-8 sequence
         match std::str::from_utf8(&path[i..i + char_len]) {
             Ok(s) => {
-                // Valid UTF-8, lowercase it
-                result.extend_from_slice(s.to_lowercase().as_bytes());
+                // Valid UTF-8, lowercase it. Callers use offsets in the result to cut the
+                // original, so keep a character whose lowercase form has another length.
+                let lower = s.to_lowercase();
+                let s = if lower.len() == s.len() { &lower } else { s };
+                result.extend_from_slice(s.as_bytes());
                 i += char_len;
             }
             Err(_) => {
@@ -2668,8 +2656,8 @@ mod tests {
         // Test with Turkish İ (special case)
         let input = "C:\\İstanbul\\DİREKTÖRY".as_bytes();
         let normalized = super::normalize_win_path(input);
-        // Turkish İ lowercases to i with dot
-        let expected = "c:/i\u{307}stanbul/di\u{307}rektöry".as_bytes();
+        // Turkish İ is kept, because its lowercase form is one byte longer
+        let expected = "c:/İstanbul/dİrektöry".as_bytes();
         assert_eq!(normalized, expected);
     }
 
@@ -2713,28 +2701,32 @@ mod tests {
     }
 
     #[test]
-    fn test_unnormalized_len_with_lowercase_of_different_length() {
-        // KELVIN SIGN lowercases to an ASCII 'k', and LATIN CAPITAL LETTER I
-        // WITH DOT ABOVE to two characters, three bytes in all.
-        for dir in ["C:\\\u{212A}\\", "C:\\\u{130}\\"] {
-            let path = format!("{dir}include\\x.h");
-            let normalized = super::normalize_win_path(path.as_bytes());
-            let basedir = super::normalize_win_path(dir.as_bytes());
-            assert!(normalized.starts_with(&basedir));
-            assert_ne!(basedir.len(), dir.len());
-            assert_eq!(
-                super::unnormalized_len(path.as_bytes(), &normalized, basedir.len()),
-                Some(dir.len())
-            );
-        }
-    }
-
-    #[test]
     fn test_basedir_prefix_len_without_trailing_separator() {
         assert_eq!(
             super::basedir_prefix_len(b"project/x.h", &[b"project".to_vec()]),
             None
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_strip_basedir_windows_lowercase_length_change() {
+        let basedir = b"c:/proj/".to_vec();
+        // The lowercase form of U+212A is shorter, the one of U+0130 is longer.
+        for c in ["\u{212A}", "\u{0130}"] {
+            let input = format!("\"{c}\"; int v = 1; \"C:/proj/a.c\"");
+            let expected = format!("\"{c}\"; int v = 1; \"a.c\"");
+            assert_eq!(
+                &*super::strip_basedirs(input.as_bytes(), std::slice::from_ref(&basedir)),
+                expected.as_bytes()
+            );
+            let arg = format!("-D{c}=C:\\proj\\a.c");
+            let expected = format!("-D{c}=a.c");
+            assert_eq!(
+                &*super::strip_basedirs_from_arg(arg.as_bytes(), std::slice::from_ref(&basedir)),
+                expected.as_bytes()
+            );
+        }
     }
 
     #[test]
