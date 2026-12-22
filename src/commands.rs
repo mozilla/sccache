@@ -54,7 +54,7 @@ pub const DEFAULT_PORT: u16 = 4226;
 /// The number of milliseconds to wait for server startup.
 const SERVER_STARTUP_TIMEOUT: Duration = Duration::from_millis(10000);
 
-/// Get the port on which the server should listen.
+/// Get the address on which the server should listen, or an error if it is invalid.
 fn get_addr() -> Result<crate::net::SocketAddr> {
     server_addr(
         env::var_os("SCCACHE_SERVER_UDS"),
@@ -68,6 +68,10 @@ fn server_addr(uds: Option<OsString>, port: Option<String>) -> Result<crate::net
     #[cfg(unix)]
     if let Some(uds) = uds {
         return match uds.to_str() {
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            Some(addr) if addr.starts_with("\\x00") => {
+                bail!("invalid SCCACHE_SERVER_UDS `{addr}`: abstract sockets need Linux")
+            }
             Some(addr) => crate::net::SocketAddr::parse_uds(addr)
                 .with_context(|| format!("invalid SCCACHE_SERVER_UDS `{addr}`")),
             None if uds.as_encoded_bytes().starts_with(b"\\x00") => {
@@ -1245,6 +1249,12 @@ mod test {
     #[test]
     fn test_server_addr_rejects_bad_abstract_socket() {
         assert!(server_addr(Some(r"\x00bad\xZZ".into()), None).is_err());
+    }
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    #[test]
+    fn test_server_addr_rejects_abstract_socket_without_linux() {
+        assert!(server_addr(Some(r"\x00name".into()), None).is_err());
     }
 
     #[cfg(unix)]
