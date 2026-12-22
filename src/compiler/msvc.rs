@@ -875,8 +875,14 @@ pub fn parse_arguments(
         ),
     ] {
         let it = gcc::ExpandIncludeFile::new(cwd, args);
+        let mut follows_plugin_arg = false;
         for arg in ArgsIter::new(it, (&gcc::ARGS[..], &clang::ARGS[..])) {
             let arg = try_or_cannot_cache!(arg, "argument parse");
+            // A raw value after -plugin-arg-NAME is the plugin's argument, as in gcc.rs.
+            let value_of_plugin_arg = std::mem::replace(
+                &mut follows_plugin_arg,
+                arg.flag_str() == Some("-plugin-arg"),
+            );
             // Eagerly bail if it looks like we need to do more complicated work
             use crate::compiler::gcc::ArgData::*;
             let args = match arg.get_data() {
@@ -902,6 +908,7 @@ pub fn parse_arguments(
                 // link), and it would be hashed as text. gcc::parse_arguments
                 // refuses it for the same reason.
                 None => match arg {
+                    Argument::Raw(_) if value_of_plugin_arg => &mut common_args,
                     Argument::Raw(_) | Argument::UnknownFlag(_) if !is_xclang => &mut common_args,
                     Argument::Raw(flag) | Argument::UnknownFlag(flag) => cannot_cache!(
                         "Can't handle Raw or UnknownFlag arguments with -Xclang",
@@ -2255,6 +2262,38 @@ mod test {
                 CompilerArguments::CannotCache(..)
             ));
         }
+    }
+
+    #[test]
+    fn test_parse_arguments_xclang_plugin_arg_value_cacheable() {
+        let a = match parse_arguments_clang(ovec![
+            "-c",
+            "-Xclang",
+            "-add-plugin",
+            "-Xclang",
+            "blink-gc-plugin",
+            "-Xclang",
+            "-plugin-arg-blink-gc-plugin",
+            "-Xclang",
+            "no-members-in-stack-allocated",
+            "foo.c"
+        ]) {
+            CompilerArguments::Ok(a) => a,
+            other => panic!("Unexpected parse result: {other:?}"),
+        };
+        assert_eq!(
+            ovec![
+                "-Xclang",
+                "-add-plugin",
+                "-Xclang",
+                "blink-gc-plugin",
+                "-Xclang",
+                "-plugin-arg-blink-gc-plugin",
+                "-Xclang",
+                "no-members-in-stack-allocated"
+            ],
+            a.common_args
+        );
     }
 
     #[test]
