@@ -35,10 +35,8 @@ impl<T: HttpTransport> HttpTransport for RedactedUrlTransport<T> {
             .map_err(|err| redact(&err, &url, "http::fetch"))?;
         let (mut parts, body) = response.into_parts();
         // Services quote this one in the errors they build from an HTTP status.
-        if let Some(clean) = parts
-            .extensions
-            .get::<Uri>()
-            .and_then(|uri| without_query(&uri.to_string()).parse::<Uri>().ok())
+        if let Some(uri) = parts.extensions.remove::<Uri>()
+            && let Ok(clean) = without_query(&uri.to_string()).parse::<Uri>()
         {
             parts.extensions.insert(clean);
         }
@@ -229,6 +227,50 @@ mod redaction_tests {
         let response = block_on(transport.fetch(req)).unwrap();
         let uri = response.extensions().get::<Uri>().unwrap();
         assert_eq!(uri.to_string(), CLEAN_URL);
+    }
+
+    // Through the real reqwest transport and the helper opendal services use to turn an HTTP
+    // status into an error.
+    #[test]
+    #[serial_test::serial(reqwest_tls_env)]
+    fn status_errors_do_not_show_the_query_string() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+
+        let client = new_reqwest_client_builder()
+            .unwrap()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let transport = RedactedUrlTransport(ReqwestTransport::new(client));
+        let req = Request::get(format!("http://127.0.0.1:{port}/blob?sig=SECRET"))
+            .body(Buffer::new())
+            .unwrap();
+        let response = block_on(transport.fetch(req)).unwrap();
+        server.join().unwrap();
+        assert_eq!(response.status(), 403);
+
+        let (parts, _) = response.into_parts();
+        let err = opendal::raw::with_error_response_context(
+            Error::new(opendal::ErrorKind::PermissionDenied, "forbidden"),
+            parts,
+        );
+        let shown = format!("{err} {err:?}");
+        assert!(!shown.contains("SECRET"), "{shown}");
+        assert!(shown.contains(&format!("127.0.0.1:{port}/blob")), "{shown}");
     }
 
     #[test]
