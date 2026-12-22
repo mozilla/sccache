@@ -84,23 +84,40 @@ fn open_entry<K: AsRef<OsStr>>(
     }
 }
 
+/// Validate that `key` is a single relative path component with at least
+/// `prefix_len` leading ASCII non-dot characters for the bucket directories.
+fn validate_key(key: &str, prefix_len: usize) -> Result<()> {
+    if key.len() < prefix_len
+        || !key.is_ascii()
+        || key.as_bytes()[..prefix_len].contains(&b'.')
+        || key
+            .bytes()
+            .any(|b| matches!(b, b'/' | b'\\' | b':' | b'\0'))
+    {
+        bail!("Invalid cache key: {key:?}");
+    }
+    Ok(())
+}
+
 /// Make a path to the cache entry with key `key`.
-fn make_key_path(key: &str) -> PathBuf {
-    Path::new(&key[0..1]).join(&key[1..2]).join(key)
+fn make_key_path(key: &str) -> Result<PathBuf> {
+    validate_key(key, 2)?;
+    Ok(Path::new(&key[0..1]).join(&key[1..2]).join(key))
 }
 
 /// The path of the preprocessor cache entry for `key`: `normalize_key`'s layout, joined with
 /// the platform separator, because a cache loaded from disk indexes entries by their relative
 /// path as the platform spells it.
-fn preprocessor_key_path(key: &str) -> PathBuf {
-    normalize_key(key).split('/').collect()
+fn preprocessor_key_path(key: &str) -> Result<PathBuf> {
+    validate_key(key, 3)?;
+    Ok(normalize_key(key).split('/').collect())
 }
 
 #[async_trait]
 impl CacheStorage for DiskCache {
     async fn get(&self, key: &str) -> Result<Cache> {
         trace!("DiskCache::get({})", key);
-        let path = make_key_path(key);
+        let path = make_key_path(key)?;
         let lru = self.lru.clone();
         let key = key.to_owned();
         let rw_mode = self.rw_mode;
@@ -143,7 +160,7 @@ impl CacheStorage for DiskCache {
 
     async fn get_raw(&self, key: &str) -> Result<Option<Bytes>> {
         trace!("DiskCache::get_raw({})", key);
-        let path = make_key_path(key);
+        let path = make_key_path(key)?;
         let lru = self.lru.clone();
         let key = key.to_owned();
         let rw_mode = self.rw_mode;
@@ -178,7 +195,7 @@ impl CacheStorage for DiskCache {
     }
 
     async fn get_path(&self, key: &str) -> Result<GetPathResult> {
-        let rel_path = make_key_path(key);
+        let rel_path = make_key_path(key)?;
         let lru = self.lru.clone();
         self.pool
             .spawn_blocking(move || {
@@ -210,7 +227,7 @@ impl CacheStorage for DiskCache {
         }
 
         let lru = self.lru.clone();
-        let key = make_key_path(key);
+        let key = make_key_path(key)?;
 
         self.pool
             .spawn_blocking(move || {
@@ -274,7 +291,7 @@ impl PreprocessorCacheStorage for DiskCache {
         self.preprocessor_cache_mode_config
     }
     async fn get_preprocessor_cache_entry(&self, key: &str) -> Result<Option<Box<dyn ReadSeek>>> {
-        let key = preprocessor_key_path(key);
+        let key = preprocessor_key_path(key)?;
         Ok(open_entry(
             self.preprocessor_cache
                 .lock()
@@ -294,7 +311,7 @@ impl PreprocessorCacheStorage for DiskCache {
             return Err(anyhow!("Cannot write to a read-only cache"));
         }
 
-        let key = preprocessor_key_path(key);
+        let key = preprocessor_key_path(key)?;
         let mut f = self
             .preprocessor_cache
             .lock()
@@ -374,7 +391,7 @@ mod tests {
                 runtime
                     .block_on(writer.put(KEY, CacheWrite::new()))
                     .unwrap();
-                dir.path().join(make_key_path(KEY))
+                dir.path().join(make_key_path(KEY).unwrap())
             }
             Stored::PreprocessorEntry => {
                 runtime
@@ -384,7 +401,7 @@ mod tests {
                     .unwrap();
                 dir.path()
                     .join("preprocessor")
-                    .join(preprocessor_key_path(KEY))
+                    .join(preprocessor_key_path(KEY).unwrap())
             }
         };
         let old = filetime::FileTime::from_unix_time(1_000_000_000, 0);
@@ -452,5 +469,81 @@ mod tests {
             .block_on(reader.get_preprocessor_cache_entry(KEY))
             .unwrap();
         assert!(found.is_some());
+    }
+
+    #[test]
+    fn test_make_key_path_rejects_invalid_keys() {
+        for bad in [
+            "",
+            "a",
+            "..",
+            "..foo",
+            "a.foo",
+            "/tmp/outside",
+            "ab/../../outside",
+            r"ab\..\..\outside",
+            "C:outside",
+            "ab\0cd",
+            "\u{e9}abcdef",
+        ] {
+            assert!(
+                make_key_path(bad).is_err(),
+                "make_key_path should reject {bad:?}"
+            );
+            assert!(
+                preprocessor_key_path(bad).is_err(),
+                "preprocessor_key_path should reject {bad:?}"
+            );
+        }
+        assert!(preprocessor_key_path("ab").is_err());
+        assert!(preprocessor_key_path("ab.foo").is_err());
+        assert_eq!(
+            make_key_path(KEY).unwrap(),
+            Path::new("0").join("1").join(KEY)
+        );
+        assert_eq!(
+            preprocessor_key_path(KEY).unwrap(),
+            Path::new("0").join("1").join("2").join(KEY)
+        );
+    }
+
+    #[test]
+    fn test_disk_cache_rejects_path_traversal_keys() {
+        let parent = tempfile::tempdir().unwrap();
+        let cache_dir = parent.path().join("cache");
+        let outside = parent.path().join("outside");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let cache = disk_cache(&cache_dir, &runtime, CacheMode::ReadWrite);
+
+        let abs_key = outside.to_string_lossy().into_owned();
+        let rel_key = "ab/../../../outside".to_owned();
+        for bad_key in [&abs_key, &rel_key] {
+            assert!(
+                runtime
+                    .block_on(cache.put_raw(bad_key, Bytes::from_static(b"data")))
+                    .is_err()
+            );
+            assert!(runtime.block_on(cache.get(bad_key)).is_err());
+            assert!(runtime.block_on(cache.get_raw(bad_key)).is_err());
+            assert!(runtime.block_on(cache.get_path(bad_key)).is_err());
+            assert!(
+                runtime
+                    .block_on(cache.get_preprocessor_cache_entry(bad_key))
+                    .is_err()
+            );
+            assert!(
+                runtime
+                    .block_on(
+                        cache.put_preprocessor_cache_entry(bad_key, PreprocessorCacheEntry::new())
+                    )
+                    .is_err()
+            );
+        }
+        assert!(
+            !outside.exists(),
+            "cache operation must not write outside the cache directory"
+        );
     }
 }
