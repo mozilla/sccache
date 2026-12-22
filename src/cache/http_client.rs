@@ -2,7 +2,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use futures::Stream;
-use http::{Request, Response};
+use http::{Request, Response, Uri};
 use opendal::{Buffer, Error, HttpBody, HttpTransport, HttpTransporter, Result};
 use opendal_http_transport_reqwest::ReqwestTransport;
 
@@ -33,7 +33,15 @@ impl<T: HttpTransport> HttpTransport for RedactedUrlTransport<T> {
             .fetch(req)
             .await
             .map_err(|err| redact(&err, &url, "http::fetch"))?;
-        let (parts, body) = response.into_parts();
+        let (mut parts, body) = response.into_parts();
+        // Services quote this one in the errors they build from an HTTP status.
+        if let Some(clean) = parts
+            .extensions
+            .get::<Uri>()
+            .and_then(|uri| without_query(&uri.to_string()).parse::<Uri>().ok())
+        {
+            parts.extensions.insert(clean);
+        }
         let body = body.map_inner(|stream| Box::new(RedactedStream { inner: stream, url }));
         Ok(Response::from_parts(parts, body))
     }
@@ -127,6 +135,17 @@ mod redaction_tests {
         }
     }
 
+    /// Succeeds, and records the full URL in the response like opendal's reqwest transport.
+    struct UriRecordingTransport;
+
+    impl HttpTransport for UriRecordingTransport {
+        async fn fetch(&self, req: Request<Buffer>) -> Result<Response<HttpBody>> {
+            let mut response = Response::new(HttpBody::new(futures::stream::empty(), None));
+            response.extensions_mut().insert(req.uri().clone());
+            Ok(response)
+        }
+    }
+
     /// A refused connection, the error a reqwest failure carries as its source.
     #[derive(Debug)]
     struct Refused;
@@ -201,6 +220,15 @@ mod redaction_tests {
         let shown = format!("{err} {err:?}");
         assert!(!shown.contains("SECRET"), "{shown}");
         assert!(shown.contains(CLEAN_URL), "{shown}");
+    }
+
+    #[test]
+    fn response_uri_does_not_show_the_query_string() {
+        let transport = RedactedUrlTransport(UriRecordingTransport);
+        let req = Request::get(SECRET_URL).body(Buffer::new()).unwrap();
+        let response = block_on(transport.fetch(req)).unwrap();
+        let uri = response.extensions().get::<Uri>().unwrap();
+        assert_eq!(uri.to_string(), CLEAN_URL);
     }
 
     #[test]
