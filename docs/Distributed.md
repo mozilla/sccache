@@ -357,8 +357,9 @@ type = "DANGEROUSLY_INSECURE"
 ```toml
 # This is where client toolchains will be stored. It must be owned by the user
 # running the server and not writable by anyone else, nor be inside a directory
-# others can modify (other than a sticky one such as /tmp). The server creates
-# it with mode 0700 if it is missing, and refuses to start otherwise.
+# others can modify (other than a sticky one such as /tmp), including through a
+# symlink another user owns. The server creates it with mode 0700 if it is
+# missing, and refuses to start otherwise.
 cache_dir = "/var/lib/sccache-dist/toolchains"
 # The maximum size of the toolchain cache, in bytes.
 # If unspecified the default is 10GB.
@@ -374,6 +375,8 @@ scheduler_url = "https://192.168.1.1"
 [builder]
 type = "overlay"
 # The directory under which a sandboxed filesystem will be created for builds.
+# The server deletes and recreates it at startup, so like cache_dir it must not
+# be inside a directory another user can modify.
 build_dir = "/var/lib/sccache-dist/build"
 # The path to the bubblewrap version 0.3.0+ `bwrap` binary.
 bwrap_path = "/usr/bin/bwrap"
@@ -396,6 +399,8 @@ type = "docker"
 [builder]
 type = "overlay"
 # The directory under which a sandboxed filesystem will be created for builds.
+# The server deletes and recreates it at startup, so like cache_dir it must not
+# be inside a directory another user can modify.
 build_dir = "/var/lib/sccache-dist/build"
 # The path to the bubblewrap version 0.3.0+ `bwrap` binary.
 bwrap_path = "/usr/bin/bwrap"

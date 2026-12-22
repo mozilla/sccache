@@ -892,38 +892,60 @@ impl ServerIncoming for Server {
 
 // The server runs as root and follows paths inside cache_dir and build_dir, so
 // no other user may be able to rename or replace anything on the way to them.
-// Missing parents are created like ordinary system directories. Returns the
-// path with its parent resolved, so callers use what was checked.
+// Missing parents are created like ordinary system directories, each only once
+// the one above it has been checked. Returns the path with its parent resolved,
+// so callers use what was checked.
 fn safe_parent(what: &str, dir: &Path) -> Result<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    let euid = nix::unistd::geteuid().as_raw();
+    let check = |path: &Path, meta: &std::fs::Metadata| -> Result<()> {
+        let others_can_write =
+            !meta.is_symlink() && meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0;
+        if (meta.uid() != 0 && meta.uid() != euid) || others_can_write {
+            bail!(
+                "{what} {} is inside {}, which another user can modify",
+                dir.display(),
+                path.display()
+            );
+        }
+        Ok(())
+    };
 
     let name = dir
         .file_name()
         .with_context(|| format!("{what} {} has no file name", dir.display()))?;
-    let parent = match dir.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(parent)
-        .with_context(|| format!("Failed to create {}", parent.display()))?;
+    let parent =
+        std::path::absolute(dir).with_context(|| format!("Failed to resolve {}", dir.display()))?;
+    let parent = parent.parent().unwrap_or(Path::new("/"));
+
+    // The path as written: a symlink planted by another user is refused here,
+    // before anything is resolved or created through it.
+    let mut path = PathBuf::new();
+    for component in parent.components() {
+        path.push(component);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                std::fs::DirBuilder::new()
+                    .mode(0o755)
+                    .create(&path)
+                    .with_context(|| format!("Failed to create {}", path.display()))?;
+                std::fs::symlink_metadata(&path)?
+            }
+            Err(e) => return Err(e).with_context(|| format!("Failed to stat {}", path.display())),
+        };
+        check(&path, &meta)?;
+    }
+
+    // And where it leads, through the symlinks we accepted.
     let parent = parent
         .canonicalize()
         .with_context(|| format!("Failed to resolve {}", parent.display()))?;
-    let euid = nix::unistd::geteuid().as_raw();
     for ancestor in parent.ancestors() {
         let meta = std::fs::symlink_metadata(ancestor)
             .with_context(|| format!("Failed to stat {}", ancestor.display()))?;
-        let sticky = meta.mode() & 0o1000 != 0;
-        if (meta.uid() != 0 && meta.uid() != euid) || (meta.mode() & 0o022 != 0 && !sticky) {
-            bail!(
-                "{what} {} is inside {}, which another user can modify",
-                dir.display(),
-                ancestor.display()
-            );
-        }
+        check(ancestor, &meta)?;
     }
     Ok(parent.join(name))
 }
@@ -1167,13 +1189,39 @@ mod private_cache_dir_tests {
         let parent = td.path().join("shared");
         std::fs::create_dir(&parent).unwrap();
         chmod(&parent, 0o777);
-        let err = private_cache_dir(&parent.join("toolchains"))
+        let err = private_cache_dir(&parent.join("a").join("toolchains"))
             .unwrap_err()
             .to_string();
         assert!(err.contains("which another user can modify"), "{err}");
+        // Nothing is created in there before the check.
+        assert!(!parent.join("a").exists());
         // The sticky bit, as on /tmp, stops others from renaming our directory.
         chmod(&parent, 0o1777);
         private_cache_dir(&parent.join("toolchains")).unwrap();
+    }
+
+    // A symlink another user planted is refused even if it leads somewhere safe:
+    // with build_dir = /tmp/x/build, /tmp/x -> /etc would make us delete /etc/build.
+    #[test]
+    fn refuses_a_symlinked_parent_owned_by_someone_else() {
+        if !nix::unistd::geteuid().is_root() {
+            // Only root can give a symlink to another user
+            return;
+        }
+        let td = private_tempdir();
+        let target = td.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = td.path().join("link");
+        symlink(&target, &link).unwrap();
+        std::os::unix::fs::lchown(&link, Some(65534), Some(65534)).unwrap();
+        let err = private_cache_dir(&link.join("toolchains"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("which another user can modify"), "{err}");
+        assert!(!target.join("toolchains").exists());
+        // Ours is fine.
+        std::os::unix::fs::lchown(&link, Some(0), Some(0)).unwrap();
+        private_cache_dir(&link.join("toolchains")).unwrap();
     }
 
     #[test]
