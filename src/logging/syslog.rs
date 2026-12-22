@@ -1,7 +1,5 @@
 use logforth::append::Filtered;
-use logforth::append::syslog::{
-    Facility, SocketSyslogBuilder, SyslogFormat, SyslogHeader, jiff::tz::TimeZone,
-};
+use logforth::append::syslog::{Facility, SocketSyslogBuilder, SyslogFormat, SyslogHeader};
 use logforth::error::Error;
 use logforth::filter::LevelFilter;
 use logforth::record::Level;
@@ -17,7 +15,7 @@ pub(super) fn connect(name: &str, level: Level) -> Result<Filtered, Error> {
 }
 
 fn appender(socket: SocketSyslogBuilder, level: Level) -> Filtered {
-    let appender = socket.format(SyslogFormat::Rfc3164(TimeZone::UTC)).build();
+    let appender = socket.format(SyslogFormat::rfc3164()).build();
     Filtered::new(appender).filter(LevelFilter::MoreSevereEqual(level))
 }
 
@@ -84,16 +82,44 @@ mod tests {
 
     #[test]
     fn uses_first_unix_socket_and_filters_by_level() {
+        // Isolate the process-wide time zone and its cache from other tests.
+        const TZ: &str = "NPT-5:45";
+        if std::env::var("TZ").as_deref() != Ok(TZ) {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "logging::syslog::tests::uses_first_unix_socket_and_filters_by_level",
+                ])
+                .env("TZ", TZ)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("dev-log");
         let second = dir.path().join("var-run-syslog");
         let socket = UnixDatagram::bind(&first).unwrap();
         let _fallback = UnixDatagram::bind(&second).unwrap();
+        let start = chrono::Utc::now().timestamp();
         send_records(&[&first, &second], 0, 0);
+        let end = chrono::Utc::now().timestamp();
         socket.set_nonblocking(true).unwrap();
         let mut bytes = [0; 256];
         let len = socket.recv(&mut bytes).unwrap();
         assert_record(&bytes[..len], "", "");
+        let wire = std::str::from_utf8(&bytes[..len]).unwrap();
+        let zone = chrono::FixedOffset::east_opt(5 * 3600 + 45 * 60).unwrap();
+        assert!(
+            (start..=end).any(|sec| {
+                let local = chrono::DateTime::from_timestamp_secs(sec)
+                    .unwrap()
+                    .with_timezone(&zone);
+                wire.starts_with(&format!("<28>{} ", local.format("%b %e %T")))
+            }),
+            "{wire:?}"
+        );
     }
 
     #[test]
