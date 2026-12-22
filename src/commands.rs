@@ -1149,6 +1149,8 @@ pub fn run_command(cmd: Command) -> Result<i32> {
                 });
 
             let jobserver = Client::from_env_fifo().unwrap_or_else(Client::new);
+            // Not covered by SCCACHE_IGNORE_SERVER_IO_ERROR: a socket setting we can't honour
+            // must be fixed, not worked around for every compile.
             let conn = match connect_or_start_server(&get_addr()?, startup_timeout) {
                 Ok(conn) => conn,
                 Err(error) if ignore_all_server_io_errors() => {
@@ -1255,10 +1257,11 @@ mod test {
 
     #[test]
     fn test_server_addr_defaults_to_tcp() {
-        match server_addr(None, Some("4321".into())).unwrap() {
-            crate::net::SocketAddr::Net(a) => assert_eq!(a.port(), 4321),
-            a => panic!("expected a TCP address, got {a:?}"),
-        }
+        let addr = server_addr(None, Some("4321".into())).unwrap();
+        assert!(
+            matches!(addr, crate::net::SocketAddr::Net(a) if a.port() == 4321),
+            "{addr:?}"
+        );
     }
 
     #[test]
