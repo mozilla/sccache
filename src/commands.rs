@@ -1357,9 +1357,7 @@ mod test {
 
         let tempdir = tempfile::tempdir().unwrap();
         let fifo = tempdir.path().join("jobserver");
-        let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
-        // SAFETY: a valid NUL-terminated path.
-        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        crate::util::make_fifo(&fifo);
         let out = tempdir.path().join("cargo_makeflags");
         let status = std::process::Command::new(env::current_exe().unwrap())
             .args([
