@@ -39,15 +39,17 @@ pub fn compile_uses_git_root(env_vars: &[(OsString, OsString)]) -> bool {
     }
 }
 
-/// `basedirs` and the root of the git working tree holding `dir`.
-pub fn with_worktree_root<'a>(basedirs: &'a [Vec<u8>], dir: &Path) -> Cow<'a, [Vec<u8>]> {
-    if let Some(root) = worktree_root(dir)
-        && let Ok(Some(root)) = normalize_basedirs(vec![root]).map(|mut roots| roots.pop())
-        && !basedirs.contains(&root)
-    {
-        return Cow::Owned([basedirs, &[root]].concat());
+/// `basedirs` and the roots of the git working trees holding `dirs`.
+pub fn with_worktree_roots<'a>(basedirs: &'a [Vec<u8>], dirs: &[&Path]) -> Cow<'a, [Vec<u8>]> {
+    let mut basedirs = Cow::Borrowed(basedirs);
+    for root in dirs.iter().filter_map(|dir| worktree_root(dir)) {
+        if let Ok(Some(root)) = normalize_basedirs(vec![root]).map(|mut roots| roots.pop())
+            && !basedirs.contains(&root)
+        {
+            basedirs.to_mut().push(root);
+        }
     }
-    Cow::Borrowed(basedirs)
+    basedirs
 }
 
 /// The basedirs for one compile: `SCCACHE_BASEDIRS` from its environment when set,
@@ -145,4 +147,40 @@ fn test_compile_uses_git_root() {
         assert!(!uses(value), "{value}");
     }
     assert!(!compile_uses_git_root(&[]));
+}
+
+#[test]
+fn test_with_worktree_roots() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let roots = |dirs: &[&Path]| with_worktree_roots(&[], dirs).into_owned();
+    let checkout = tempdir.path().join("checkout");
+    let nested = checkout.join("nested");
+    let target = nested.join("target");
+    let other = tempdir.path().join("other");
+    for dir in [&checkout, &nested, &other] {
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+    }
+    let output = checkout.join("target");
+    for dir in [&target, &output] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let [checkout_root, nested_root, other_root] =
+        [&checkout, &nested, &other].map(|dir| roots(&[dir]));
+    assert_eq!(checkout_root.len(), 1);
+    assert_eq!(roots(&[&target]), nested_root);
+    assert_ne!(nested_root, checkout_root);
+
+    // Output inside the checkout's own repository: one root.
+    assert_eq!(roots(&[&output, &checkout]), checkout_root);
+    // A repository between the two still adds the outer one.
+    assert_eq!(
+        roots(&[&target, &checkout]),
+        [nested_root.as_slice(), &checkout_root].concat()
+    );
+    // As does a current directory elsewhere.
+    assert_eq!(
+        roots(&[&target, &other]),
+        [nested_root, other_root].concat()
+    );
 }

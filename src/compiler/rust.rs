@@ -14,7 +14,7 @@
 
 use crate::cache::{FileObjectSource, Storage};
 use crate::compiler::args::*;
-use crate::compiler::basedirs::compile_basedirs;
+use crate::compiler::basedirs::{compile_basedirs, compile_uses_git_root, with_worktree_roots};
 use crate::compiler::{
     CCompileCommand, Cacheable, ColorMode, Compilation, CompileCommand, CompileCommandImpl,
     Compiler, CompilerArguments, CompilerHasher, CompilerKind, CompilerProxy, DirectCacheType,
@@ -2075,7 +2075,14 @@ where
         _cache_control: CacheControl,
     ) -> Result<HashResult<T>> {
         trace!("[{}]: generate_hash_key", self.parsed_args.crate_name);
+        let output_dir = cwd.join(&self.parsed_args.output_dir);
         let basedirs = compile_basedirs(&env_vars, storage.basedirs());
+        let uses_git_root = compile_uses_git_root(&env_vars);
+        let basedirs = if uses_git_root {
+            with_worktree_roots(&basedirs, &[&output_dir, &cwd])
+        } else {
+            Cow::Borrowed(&*basedirs)
+        };
         // Keep the incremental directory out of the key, and out of the dep-info and
         // file-names runs so they don't touch it.
         let incremental = self.parsed_args.arguments.iter().any(is_incremental_arg);
@@ -2309,16 +2316,17 @@ where
         //    outputs must not hit across checkouts. Stripped values start with a NUL, unlike these.
         //    With basedirs configured, the compile's Cargo build root counts as one more for
         //    env-deps: a build script's `OUT_DIR` lives there, outside any checkout.
+        //    Also with SCCACHE_BASEDIRS_GIT_ROOT on, even when it finds no root.
         env_deps.sort();
-        let verbatim = basedirs_verbatim_env_deps(&env_vars, &basedirs);
         let env_dep_basedirs: Cow<'_, [Vec<u8>]> = match &*basedirs {
             // No env-deps, nothing to strip: skip the stat calls.
-            all if all.is_empty() || env_deps.is_empty() => Cow::Borrowed(all),
-            all => match cargo_build_root_basedir(&cwd.join(&self.parsed_args.output_dir)) {
+            all if (all.is_empty() && !uses_git_root) || env_deps.is_empty() => Cow::Borrowed(all),
+            all => match cargo_build_root_basedir(&output_dir) {
                 Some(root) => Cow::Owned(all.iter().cloned().chain([root]).collect()),
                 None => Cow::Borrowed(all),
             },
         };
+        let verbatim = basedirs_verbatim_env_deps(&env_vars, &env_dep_basedirs);
         for (var, val) in env_deps.iter() {
             var.hash(&mut HashToDigest { digest: &mut m });
             let Some(val) = val else {

@@ -547,14 +547,16 @@ fn write_out_dir_dep(dir: &Path) -> Result<()> {
 }
 
 /// The test's tempdir by its real path, which is how cargo names it in `CARGO_MANIFEST_DIR`
-/// and `[env]` paths; on macOS the tempdir is under a symlink to /private.
+/// and `[env]` paths; on macOS the tempdir is under a symlink to /private. On Windows it can be
+/// under an 8.3 name like `RUNNER~1`, which the git root lookup expands.
 fn real_tempdir(test_info: &SccacheTest) -> Result<PathBuf> {
-    let path = test_info.tempdir.path();
-    if cfg!(unix) {
-        Ok(fs::canonicalize(path)?)
-    } else {
-        Ok(path.to_owned())
+    let real = fs::canonicalize(test_info.tempdir.path())?;
+    // `canonicalize` returns `\\?\C:\...`, which cargo doesn't use.
+    #[cfg(windows)]
+    if let Some(path) = real.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        return Ok(PathBuf::from(path));
     }
+    Ok(real)
 }
 
 /// A crate and its path dependency, built from two checkouts listed in `SCCACHE_BASEDIRS`,
@@ -634,6 +636,76 @@ fn assert_only_rust_hits(test_info: &SccacheTest, hits: u32) -> Result<()> {
         )?
         .try_success()?;
     Ok(())
+}
+
+/// With `SCCACHE_BASEDIRS_GIT_ROOT` a second checkout hits without naming its root, also for a
+/// dependency outside of it that reads `OUT_DIR`, like serde from the registry.
+#[test]
+fn test_rust_cargo_basedirs_git_root() -> Result<()> {
+    let test_info = SccacheTest::new(None)?;
+    let tempdir = real_tempdir(&test_info)?;
+    restart_sccache(&test_info, None)?;
+
+    write_out_dir_dep(&tempdir.join("dep"))?;
+    let git_root = [("SCCACHE_BASEDIRS_GIT_ROOT", OsStr::new("true"))];
+    for checkout in ["a", "b"].map(|name| tempdir.join(name)) {
+        write_out_dir_main(&checkout, "../dep")?;
+        fs::create_dir(checkout.join(".git"))?;
+        zero_stats()?;
+        cargo_build_with_env(&test_info, &checkout, &git_root)?;
+    }
+
+    assert_only_rust_hits(&test_info, 2)
+}
+
+/// With `SCCACHE_BASEDIRS_GIT_ROOT`, a dependency outside the checkout that reads `OUT_DIR` also
+/// hits when each checkout's target directory is outside of any repository.
+#[test]
+fn test_rust_cargo_basedirs_git_root_target_outside() -> Result<()> {
+    let test_info = SccacheTest::new(None)?;
+    let tempdir = real_tempdir(&test_info)?;
+    restart_sccache(&test_info, None)?;
+
+    write_out_dir_dep(&tempdir.join("dep"))?;
+    let git_root = [("SCCACHE_BASEDIRS_GIT_ROOT", OsStr::new("true"))];
+    for name in ["a", "b"] {
+        let checkout = tempdir.join(name);
+        write_out_dir_main(&checkout, "../dep")?;
+        fs::create_dir(checkout.join(".git"))?;
+        zero_stats()?;
+        let target_dir = tempdir.join(format!("target-{name}"));
+        cargo_build_into(&test_info, &checkout, &target_dir, &git_root)?;
+    }
+
+    assert_only_rust_hits(&test_info, 2)
+}
+
+/// With `SCCACHE_BASEDIRS_GIT_ROOT`, a second checkout that builds into the target directory of
+/// the first one hits. Not with a dependency that reads `OUT_DIR`: that misses with any basedirs.
+#[test]
+fn test_rust_cargo_basedirs_git_root_shared_target() -> Result<()> {
+    let test_info = SccacheTest::new(None)?;
+    let tempdir = real_tempdir(&test_info)?;
+    restart_sccache(&test_info, None)?;
+
+    let target_dir = tempdir.join("a").join("target");
+    let git_root = [("SCCACHE_BASEDIRS_GIT_ROOT", OsStr::new("true"))];
+    for checkout in ["a", "b"].map(|name| tempdir.join(name)) {
+        fs::create_dir_all(checkout.join("src"))?;
+        fs::write(
+            checkout.join("Cargo.toml"),
+            package_manifest("shared-target"),
+        )?;
+        fs::write(
+            checkout.join("src/lib.rs"),
+            "pub fn answer() -> u32 { 42 }\n",
+        )?;
+        fs::create_dir(checkout.join(".git"))?;
+        zero_stats()?;
+        cargo_build_into(&test_info, &checkout, &target_dir, &git_root)?;
+    }
+
+    assert_only_rust_hits(&test_info, 1)
 }
 
 /// Test that without `SCCACHE_ALLOW_INCREMENTAL`, enabling cargo's incremental
