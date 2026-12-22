@@ -3562,13 +3562,6 @@ pub fn is_rmeta_artifact_notification(line: &[u8]) -> bool {
 mod test {
     use super::*;
 
-    #[test]
-    fn test_dep_info_key_separates_cwd_components() {
-        let key = |cwd: &str| dep_info_key(&[], "1.0", &[], Path::new(cwd), &[]);
-        assert_eq!(key("crates/payments/auth"), key("crates/payments/auth"));
-        assert_ne!(key("crates/payments/auth"), key("cratespaym/ent/sauth"));
-    }
-
     use crate::compiler::*;
     use crate::mock_command::*;
     use crate::test::mock_storage::MockStorage;
@@ -3579,6 +3572,13 @@ mod test {
     use std::io::{self, Write};
     use std::sync::{Arc, Mutex};
     use test_case::test_case;
+
+    #[test]
+    fn test_dep_info_key_separates_cwd_components() {
+        let key = |cwd: &str| dep_info_key(&[], "1.0", &[], Path::new(cwd), &[]);
+        assert_eq!(key("crates/payments/auth"), key("crates/payments/auth"));
+        assert_ne!(key("crates/payments/auth"), key("cratespaym/ent/sauth"));
+    }
 
     #[test]
     fn rust_dist_toolchain_weak_key_tracks_sysroot_path() {
