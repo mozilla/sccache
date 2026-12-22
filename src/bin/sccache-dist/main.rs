@@ -143,7 +143,7 @@ fn check_jwt_server_token(
 
 fn run(command: Command) -> Result<i32> {
     if matches!(command, Command::Auth(_)) {
-        sccache::init_dist_logging(None)?;
+        sccache::init_dist_logging(None, startup::warn)?;
     }
     match command {
         Command::Auth(AuthSubcommand::Base64 { num_bytes }) => {
@@ -172,16 +172,23 @@ fn run(command: Command) -> Result<i32> {
                 server_auth,
             } = config;
             let insecure = matches!(server_auth, scheduler_config::ServerAuth::Insecure);
-            let init = |level: Option<_>| -> Result<()> {
-                sccache::init_dist_logging(level.map(|level| ("sccache-scheduler", level)))?;
+            let warn_insecure = || {
                 if insecure {
                     warn!("Scheduler starting with DANGEROUSLY_INSECURE server authentication");
                 }
+            };
+            let init_parent = || {
+                sccache::init_dist_logging(None, startup::warn)?;
+                warn_insecure();
                 Ok(())
             };
             let start = |notifier: &mut startup::StartupNotifier| {
                 // Daemonization closes inherited descriptors, including any syslog socket.
-                init(syslog)?;
+                sccache::init_dist_logging(
+                    syslog.map(|level| ("sccache-scheduler", level)),
+                    |message| notifier.warn(message),
+                )?;
+                warn_insecure();
                 let check_server_auth: dist::http::ServerAuthCheck = match server_auth {
                     scheduler_config::ServerAuth::Insecure => {
                         let token = INSECURE_DIST_SERVER_TOKEN;
@@ -234,11 +241,14 @@ fn run(command: Command) -> Result<i32> {
                 );
                 http_scheduler.start_with_ready(|| notifier.ready())
             };
-            startup::run(|| init(None), start)
+            startup::run(init_parent, start)
         }
 
         Command::Server(config, syslog) => {
-            sccache::init_dist_logging(syslog.map(|level| ("sccache-buildserver", level)))?;
+            sccache::init_dist_logging(
+                syslog.map(|level| ("sccache-buildserver", level)),
+                startup::warn,
+            )?;
             let server_config::Config {
                 builder,
                 cache_dir,

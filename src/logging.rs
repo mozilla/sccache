@@ -20,11 +20,16 @@ pub(crate) fn init(command: &cmdline::Command) -> anyhow::Result<()> {
 }
 
 #[cfg(all(feature = "dist-server", unix))]
-pub fn init_dist_logging(syslog: Option<(&str, Level)>) -> anyhow::Result<()> {
-    install(
-        false,
-        syslog.and_then(|(name, level)| syslog::connect(name, level)),
-    )
+pub fn init_dist_logging(
+    syslog: Option<(&str, Level)>,
+    warn: impl FnOnce(String),
+) -> anyhow::Result<()> {
+    let syslog = syslog.and_then(|(name, level)| {
+        syslog::connect(name, level)
+            .inspect_err(|err| warn(format!("--syslog disabled: {err:#}")))
+            .ok()
+    });
+    install(false, syslog)
 }
 
 fn install(compile: bool, syslog: Option<Filtered>) -> anyhow::Result<()> {

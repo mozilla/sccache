@@ -10,10 +10,10 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::path::Path;
 
-pub(super) fn connect(name: &str, level: Level) -> Option<Filtered> {
+pub(super) fn connect(name: &str, level: Level) -> Result<Filtered, Error> {
     let paths = ["/dev/log", "/var/run/syslog", "/var/run/log"].map(Path::new);
-    let socket = open(name, &paths, 601, 514).ok()?;
-    Some(appender(socket, level))
+    let socket = open(name, &paths, 601, 514)?;
+    Ok(appender(socket, level))
 }
 
 fn appender(socket: SocketSyslogBuilder, level: Level) -> Filtered {
