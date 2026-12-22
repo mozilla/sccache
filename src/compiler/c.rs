@@ -407,13 +407,12 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
     }
 }
 
-/// Preprocessor cache mode trusts the line markers in the compiler's `-E`
-/// output to name every header it read. MSVC and clang-cl print none under
-/// `-EP`, and text such as `#pragma GCC pch_preprocess "file"` passes through
-/// and looks like a marker, so an entry would depend on a file it does not
-/// name. Only GCC and Clang are allowed, as docs/Local.md says.
-fn supports_preprocessor_cache_mode(kind: CCompilerKind) -> bool {
-    matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang)
+/// Whether a line of preprocessed output is `#pragma GCC pch_preprocess`, which the preprocessor
+/// cache reads as a line marker naming an included file.
+fn has_gcc_pch_pragma(preprocessed: &[u8]) -> bool {
+    preprocessed
+        .split(|&b| b == b'\n')
+        .any(|line| line.starts_with(b"#pragma GCC pch_preprocess"))
 }
 
 #[async_trait]
@@ -475,8 +474,7 @@ where
         let use_preprocessor_cache_mode = if needs_preprocessing {
             let can_use_preprocessor_cache_mode = preprocessor_cache_mode_config
                 .use_preprocessor_cache_mode
-                && !too_hard_for_preprocessor_cache_mode
-                && supports_preprocessor_cache_mode(self.compiler.kind());
+                && !too_hard_for_preprocessor_cache_mode;
 
             let mut use_preprocessor_cache_mode = can_use_preprocessor_cache_mode;
 
@@ -659,6 +657,23 @@ where
 
             // Remember include files needed in this preprocessing step
             let mut include_files = HashMap::new();
+            // The preprocessor cache reads `#pragma GCC pch_preprocess` as a line marker. Only GCC and
+            // Clang write that pragma themselves. From MSVC or clang-cl it is text from the source, and
+            // the file it names was not necessarily read by the compiler, so this compile is not cached
+            // by its preprocessor entry. Other compilations keep the mode.
+            if preprocessor_key.is_some()
+                && !matches!(
+                    self.compiler.kind(),
+                    CCompilerKind::Gcc | CCompilerKind::Clang
+                )
+                && has_gcc_pch_pragma(&preprocessor_result.stdout)
+            {
+                debug!(
+                    "[{}]: `#pragma GCC pch_preprocess` in the output of a compiler that does not write it, not using preprocessor cache mode",
+                    self.parsed_args.output_pretty()
+                );
+                preprocessor_key = None;
+            }
             if preprocessor_key.is_some() {
                 // TODO how to propagate stats and which stats?
                 if !process_preprocessed_file(
@@ -1792,12 +1807,16 @@ mod test {
     use super::*;
 
     #[test]
-    fn test_preprocessor_cache_mode_only_for_gcc_and_clang() {
-        assert!(supports_preprocessor_cache_mode(CCompilerKind::Gcc));
-        assert!(supports_preprocessor_cache_mode(CCompilerKind::Clang));
-        assert!(!supports_preprocessor_cache_mode(CCompilerKind::Msvc));
-        assert!(!supports_preprocessor_cache_mode(CCompilerKind::Nvcc));
-        assert!(!supports_preprocessor_cache_mode(CCompilerKind::Diab));
+    fn test_has_gcc_pch_pragma() {
+        assert!(has_gcc_pch_pragma(
+            b"int a;\n#pragma GCC pch_preprocess \"x.h\"\n"
+        ));
+        assert!(has_gcc_pch_pragma(b"#pragma GCC pch_preprocess \"x.h\""));
+        // Indented, or written as another pragma, is not the marker.
+        assert!(!has_gcc_pch_pragma(
+            b"#    pragma GCC pch_preprocess \"x.h\"\n"
+        ));
+        assert!(!has_gcc_pch_pragma(b"#pragma once\n#line 1 \"x.h\"\n"));
     }
 
     #[test]
