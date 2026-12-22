@@ -64,6 +64,20 @@ fn test_server_conn_failure_errors() -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn test_start_server_reports_invalid_uds() -> Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    sccache_command()
+        .arg("--start-server")
+        .env("SCCACHE_DIR", tempdir.path())
+        .env("SCCACHE_SERVER_UDS", r"\x00bad\xZZ")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("invalid SCCACHE_SERVER_UDS"));
+    Ok(())
+}
+
 #[test]
 #[cfg(feature = "gcs")]
 fn test_gcp_arg_check() -> Result<()> {
