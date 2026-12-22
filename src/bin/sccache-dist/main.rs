@@ -891,11 +891,8 @@ impl ServerIncoming for Server {
 }
 
 // The server runs as root and follows paths inside cache_dir and build_dir, so
-// no other user may be able to rename or replace anything on the way to them.
-// The parent is resolved here one component at a time, so every directory and
-// every symlink followed is checked, and a missing directory is created (as an
-// ordinary system directory) only once the one above it is checked. Returns
-// the resolved path, so callers use what was checked.
+// check every directory and symlink on the way to them, creating missing parents
+// as we go. Returns the resolved path: callers must use what was checked.
 fn safe_parent(what: &str, dir: &Path) -> Result<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
@@ -944,8 +941,10 @@ fn safe_parent(what: &str, dir: &Path) -> Result<PathBuf> {
                     .create(&path)
                     .with_context(|| format!("Failed to create {}", path.display()))?;
                 // Not left to the umask: the build user has to get through.
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
-                std::fs::symlink_metadata(&path)?
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                    .with_context(|| format!("Failed to set the mode of {}", path.display()))?;
+                std::fs::symlink_metadata(&path)
+                    .with_context(|| format!("Failed to stat {}", path.display()))?
             }
             Err(e) => return Err(e).with_context(|| format!("Failed to stat {}", path.display())),
         };
@@ -981,7 +980,11 @@ fn private_cache_dir(dir: &Path) -> Result<PathBuf> {
     let meta = std::fs::symlink_metadata(&dir)
         .with_context(|| format!("Failed to stat {}", dir.display()))?;
     if !meta.is_dir() {
-        bail!("cache_dir {} is not a directory", dir.display());
+        bail!(
+            "cache_dir {} is not a directory (a symlink is not followed: point cache_dir \
+             at its target)",
+            dir.display()
+        );
     }
     let euid = nix::unistd::geteuid().as_raw();
     if meta.uid() != euid {
@@ -1248,6 +1251,26 @@ mod private_cache_dir_tests {
             .to_string();
         assert!(err.contains("which another user can modify"), "{err}");
         assert!(!target.join("other").exists());
+    }
+
+    #[test]
+    fn follows_relative_symlinks_and_refuses_loops() {
+        let td = private_tempdir();
+        std::fs::create_dir_all(td.path().join("real").join("sub")).unwrap();
+        chmod(&td.path().join("real"), 0o755);
+        chmod(&td.path().join("real").join("sub"), 0o755);
+        symlink("real/sub/..", td.path().join("rel")).unwrap();
+        let resolved = private_cache_dir(&td.path().join("rel").join("toolchains")).unwrap();
+        assert_eq!(
+            resolved,
+            td.path().canonicalize().unwrap().join("real/toolchains")
+        );
+
+        symlink("loop", td.path().join("loop")).unwrap();
+        let err = private_cache_dir(&td.path().join("loop").join("toolchains"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("too many levels of symlinks"), "{err}");
     }
 
     #[test]
