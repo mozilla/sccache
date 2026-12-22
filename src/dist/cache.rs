@@ -651,13 +651,19 @@ mod tc_cache_test {
             .collect()
     }
 
-    #[test]
-    fn test_insert_with_keeps_matching_upload() {
+    // An empty cache, and the toolchain whose archive is b"genuine toolchain".
+    fn genuine_toolchain_cache() -> (tempfile::TempDir, TcCache, Toolchain) {
         let td = tempfile::tempdir().unwrap();
-        let mut cache = TcCache::new(td.path(), 1024).unwrap();
+        let cache = TcCache::new(td.path(), 1024).unwrap();
         let tc = Toolchain {
             archive_id: file_key(&b"genuine toolchain"[..]).unwrap(),
         };
+        (td, cache, tc)
+    }
+
+    #[test]
+    fn test_insert_with_keeps_matching_upload() {
+        let (td, mut cache, tc) = genuine_toolchain_cache();
         upload(&mut cache, &tc, b"genuine toolchain").unwrap();
         assert!(cache.contains_toolchain(&tc));
         assert_eq!(cache_files(td.path()).len(), 1);
@@ -665,11 +671,7 @@ mod tc_cache_test {
 
     #[test]
     fn test_insert_with_drops_upload_failing_hash_check() {
-        let td = tempfile::tempdir().unwrap();
-        let mut cache = TcCache::new(td.path(), 1024).unwrap();
-        let tc = Toolchain {
-            archive_id: file_key(&b"genuine toolchain"[..]).unwrap(),
-        };
+        let (td, mut cache, tc) = genuine_toolchain_cache();
         assert!(upload(&mut cache, &tc, b"another client's toolchain").is_err());
         assert!(!cache.contains_toolchain(&tc));
         assert!(cache_files(td.path()).is_empty());
@@ -680,11 +682,7 @@ mod tc_cache_test {
 
     #[test]
     fn test_insert_with_drops_interrupted_upload() {
-        let td = tempfile::tempdir().unwrap();
-        let mut cache = TcCache::new(td.path(), 1024).unwrap();
-        let tc = Toolchain {
-            archive_id: file_key(&b"genuine toolchain"[..]).unwrap(),
-        };
+        let (td, mut cache, tc) = genuine_toolchain_cache();
         let res = cache.insert_with(&tc, |mut f| {
             f.write_all(b"genuine")?;
             Err(io::Error::new(io::ErrorKind::ConnectionReset, "reset"))
