@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::cache::{FileObjectSource, Storage};
-use crate::compiler::basedirs::{compile_basedirs, compile_uses_git_root, with_worktree_root};
+use crate::compiler::basedirs::{compile_basedirs, compile_uses_git_root, with_worktree_roots};
 use crate::compiler::preprocessor_cache::{
     compilation_tree_root, preprocessor_cache_entry_hash_key, time_macro_adjusted_digest,
 };
@@ -505,7 +505,7 @@ where
         let uses_git_root = compile_uses_git_root(&env_vars);
         let basedirs = if uses_git_root {
             let source_dir = absolute_input_path.parent().unwrap_or(&cwd);
-            with_worktree_root(&direct_basedirs, source_dir)
+            with_worktree_roots(&direct_basedirs, &[source_dir])
         } else {
             Cow::Borrowed(&*direct_basedirs)
         };

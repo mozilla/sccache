@@ -1825,6 +1825,16 @@ pub fn resolve_compiler_avoiding_wrapper(
     executable.to_path_buf()
 }
 
+/// Creates a named pipe at `path`, for tests of code that must not block on a FIFO.
+#[cfg(all(test, unix))]
+pub(crate) fn make_fifo(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_path` is a valid NUL-terminated string for the duration of the call.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
