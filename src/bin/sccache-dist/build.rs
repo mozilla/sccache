@@ -211,9 +211,9 @@ impl OverlayBuilder {
                 entry.build_count += 1;
                 entry.clone()
             } else {
-                trace!("Creating toolchain directory for {}", tc.archive_id);
-                fs::create_dir(&toolchain_dir)?;
-
+                // Before creating the directory: a toolchain whose upload was rejected or cut
+                // short is not in the cache, and an empty directory left behind would make
+                // every later job for it fail.
                 let mut tccache = tccache.lock().expect("tccache lock poisoned");
                 let toolchain_rdr = match tccache.get(tc) {
                     Ok(rdr) => rdr,
@@ -224,6 +224,9 @@ impl OverlayBuilder {
                         return Err(Error::from(e).context("failed to get toolchain from cache"));
                     }
                 };
+
+                trace!("Creating toolchain directory for {}", tc.archive_id);
+                fs::create_dir(&toolchain_dir)?;
 
                 run_in_root(&toolchain_dir, || {
                     tar::Archive::new(GzDecoder::new(toolchain_rdr))
@@ -922,14 +925,7 @@ mod tests {
     use sccache::util::Digest;
     use std::io::Write;
 
-    // A toolchain with an absolute symlink, followed by a file below that symlink,
-    // must end up entirely inside the toolchain directory
-    #[test]
-    fn overlay_toolchain_symlinks_resolve_inside_toolchain() {
-        if !nix::unistd::geteuid().is_root() {
-            // Toolchains are unpacked in a chroot
-            return;
-        }
+    fn test_builder() -> (tempfile::TempDir, OverlayBuilder, Mutex<TcCache>) {
         let tempdir = tempfile::Builder::new()
             .prefix("sccache_dist_overlay")
             .tempdir()
@@ -943,6 +939,33 @@ mod tests {
             toolchain_dir_map: Mutex::new(HashMap::new()),
         };
         let tccache = Mutex::new(TcCache::new(&tempdir.path().join("tc"), u64::MAX).unwrap());
+        (tempdir, builder, tccache)
+    }
+
+    // A job can still be run after its toolchain upload was rejected. It must fail without
+    // leaving anything that breaks the jobs after it.
+    #[test]
+    fn overlay_missing_toolchain_leaves_nothing_behind() {
+        let (_tempdir, builder, tccache) = test_builder();
+        let tc = Toolchain {
+            archive_id: "rejected".to_owned(),
+        };
+        for _ in 0..2 {
+            let err = builder.prepare_overlay_dirs(&tc, &tccache).unwrap_err();
+            assert!(err.to_string().contains("not available"), "{err:?}");
+        }
+        assert!(!builder.dir.join("toolchains").join("rejected").exists());
+    }
+
+    // A toolchain with an absolute symlink, followed by a file below that symlink,
+    // must end up entirely inside the toolchain directory
+    #[test]
+    fn overlay_toolchain_symlinks_resolve_inside_toolchain() {
+        if !nix::unistd::geteuid().is_root() {
+            // Toolchains are unpacked in a chroot
+            return;
+        }
+        let (tempdir, builder, tccache) = test_builder();
 
         // A directory that exists on the host, and under the same name in the toolchain
         let host_dir = tempdir.path().join("host");
