@@ -78,7 +78,7 @@ impl AzureBlobCache {
                 // names, plain http included. Refuse rather than do that.
                 if !connection_string_has_credentials(connection_string) {
                     bail!(
-                        "Azure connection string has neither AccountKey nor SharedAccessSignature; add one, or use the Entra ID settings instead."
+                        "Azure connection string needs AccountName with AccountKey, or a SharedAccessSignature; add one, or use the Entra ID settings instead."
                     );
                 }
                 Azblob::from_connection_string(connection_string)?
@@ -334,8 +334,27 @@ mod test {
         .unwrap_err();
         assert!(
             err.to_string()
-                .contains("neither AccountKey nor SharedAccessSignature")
+                .contains("needs AccountName with AccountKey, or a SharedAccessSignature")
         );
+    }
+
+    #[test]
+    fn test_build_rejects_account_key_without_account_name_with_matching_message() {
+        let err = AzureBlobCache::build(
+            Some("DefaultEndpointsProtocol=https;AccountKey=a2V5;EndpointSuffix=core.windows.net"),
+            "container",
+            "prefix",
+            None,
+            None,
+        )
+        .unwrap_err();
+        // The key is there, so the message must not say it is missing.
+        let message = err.to_string();
+        assert!(
+            message.contains("needs AccountName with AccountKey"),
+            "{message}"
+        );
+        assert!(!message.contains("neither"), "{message}");
     }
 
     #[test]
