@@ -297,6 +297,35 @@ fn starts_comma_item_with_at(items: &[u8]) -> bool {
         .any(|item| item.starts_with(b"@"))
 }
 
+/// The path `p` names once symbolic links are followed. A link that dangles, because its
+/// target is not written yet, is followed too: its target is taken as it is written.
+fn resolve_path(p: &Path, depth: u32) -> PathBuf {
+    if let Ok(resolved) = fs::canonicalize(p) {
+        return resolved;
+    }
+    if depth < 40
+        && let Ok(target) = fs::read_link(p)
+    {
+        let target = match p.parent() {
+            Some(dir) if target.is_relative() => dir.join(target),
+            _ => target,
+        };
+        return resolve_path(&target, depth + 1);
+    }
+    // Not a link, or a link to nothing: resolve the directory and keep the name.
+    match (p.parent(), p.file_name()) {
+        (Some(dir), Some(name)) => fs::canonicalize(dir)
+            .map(|dir| dir.join(name))
+            .unwrap_or_else(|_| p.to_path_buf()),
+        _ => p.to_path_buf(),
+    }
+}
+
+/// Whether `a` and `b` name the same file, literally or through symbolic links, which may dangle.
+fn same_file(cwd: &Path, a: &Path, b: &Path) -> bool {
+    a == b || resolve_path(&cwd.join(a), 0) == resolve_path(&cwd.join(b), 0)
+}
+
 /// Parse `arguments`, determining whether it is supported.
 ///
 /// If any of the entries in `arguments` result in a compilation that
@@ -306,18 +335,6 @@ fn starts_comma_item_with_at(items: &[u8]) -> bool {
 /// Otherwise, return `CompilerArguments::Ok(ParsedArguments)`, with
 /// the `ParsedArguments` struct containing information parsed from
 /// `arguments`.
-/// Whether `a` and `b` name the same file, literally or through a symlink that
-/// exists right now.
-fn same_file(cwd: &Path, a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (fs::canonicalize(cwd.join(a)), fs::canonicalize(cwd.join(b))) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
-}
-
 pub fn parse_arguments<S>(
     arguments: &[OsString],
     cwd: &Path,
@@ -842,6 +859,20 @@ where
             optional: false,
         },
     );
+
+    // Two declared outputs that are the same file overwrite each other, and the entry would
+    // hold whichever was written last. Such a compile is not cached.
+    let declared: Vec<(&str, &Path)> = outputs
+        .iter()
+        .map(|(key, artifact)| (*key, artifact.path.as_path()))
+        .collect();
+    for (i, (key_a, path_a)) in declared.iter().enumerate() {
+        for (key_b, path_b) in &declared[i + 1..] {
+            if same_file(cwd, path_a, path_b) {
+                cannot_cache!("outputs name the same file", format!("{key_a} and {key_b}"));
+            }
+        }
+    }
 
     CompilerArguments::Ok(ParsedArguments {
         input: input.into(),
@@ -2857,6 +2888,55 @@ mod test {
                 false
             )
         );
+    }
+
+    fn parse_in(dir: &Path, args: &[&str]) -> CompilerArguments<ParsedArguments> {
+        let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+        parse_arguments(&args, dir, &ARGS[..], false, CCompilerKind::Gcc)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_parse_arguments_split_dwarf_object_dangling_link_to_dwo_not_cacheable() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // The object is a link to the .dwo, which a clean tree has not written yet.
+        std::os::unix::fs::symlink("x.dwo", dir.path().join("x.o")).unwrap();
+        assert_eq!(
+            CompilerArguments::CannotCache(
+                "-gsplit-dwarf writes the object to the .dwo path",
+                None
+            ),
+            parse_in(dir.path(), &["-c", "foo.cpp", "-o", "x.o", "-gsplit-dwarf"])
+        );
+    }
+
+    #[test]
+    fn test_parse_arguments_gcno_and_object_same_file_not_cacheable() {
+        let dir = tempfile::TempDir::new().unwrap();
+        assert!(matches!(
+            parse_in(dir.path(), &["-c", "foo.c", "-o", "x.gcno", "--coverage"]),
+            CompilerArguments::CannotCache("outputs name the same file", _)
+        ));
+    }
+
+    #[test]
+    fn test_parse_arguments_depfile_and_object_same_file_not_cacheable() {
+        let dir = tempfile::TempDir::new().unwrap();
+        assert!(matches!(
+            parse_in(
+                dir.path(),
+                &["-c", "foo.c", "-o", "foo.o", "-MD", "-MF", "foo.o"]
+            ),
+            CompilerArguments::CannotCache("outputs name the same file", _)
+        ));
+        // Distinct outputs are still cached.
+        assert!(matches!(
+            parse_in(
+                dir.path(),
+                &["-c", "foo.c", "-o", "foo.o", "-MD", "-MF", "foo.d"]
+            ),
+            CompilerArguments::Ok(_)
+        ));
     }
 
     #[test]
