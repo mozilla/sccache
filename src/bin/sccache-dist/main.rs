@@ -236,6 +236,7 @@ fn run(command: Command) -> Result<i32> {
             scheduler_auth,
             toolchain_cache_size,
         }) => {
+            let cache_dir = private_cache_dir(&cache_dir)?;
             let builder: Box<dyn dist::BuilderIncoming> = match builder {
                 #[cfg(not(target_os = "freebsd"))]
                 server_config::BuilderType::Docker => {
@@ -246,7 +247,7 @@ fn run(command: Command) -> Result<i32> {
                     bwrap_path,
                     build_dir,
                 } => Box::new(
-                    build::OverlayBuilder::new(bwrap_path, build_dir)
+                    build::OverlayBuilder::new(bwrap_path, safe_parent("build_dir", &build_dir)?)
                         .context("Overlay builder failed to start")?,
                 ),
                 #[cfg(target_os = "freebsd")]
@@ -292,7 +293,6 @@ fn run(command: Command) -> Result<i32> {
                 }
             };
 
-            let cache_dir = private_cache_dir(&cache_dir)?;
             let server = Server::new(builder, &cache_dir, toolchain_cache_size)
                 .context("Failed to create sccache server instance")?;
             let http_server = dist::http::Server::new(
@@ -890,28 +890,62 @@ impl ServerIncoming for Server {
     }
 }
 
-// The server runs as root and follows paths inside its cache directory, so it
-// must not adopt one that another user created, can write to, or can swap out
-// by renaming one of its parents.
+// The server runs as root and follows paths inside cache_dir and build_dir, so
+// no other user may be able to rename or replace anything on the way to them.
+// Missing parents are created like ordinary system directories. Returns the
+// path with its parent resolved, so callers use what was checked.
+fn safe_parent(what: &str, dir: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    let name = dir
+        .file_name()
+        .with_context(|| format!("{what} {} has no file name", dir.display()))?;
+    let parent = match dir.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(parent)
+        .with_context(|| format!("Failed to create {}", parent.display()))?;
+    let parent = parent
+        .canonicalize()
+        .with_context(|| format!("Failed to resolve {}", parent.display()))?;
+    let euid = nix::unistd::geteuid().as_raw();
+    for ancestor in parent.ancestors() {
+        let meta = std::fs::symlink_metadata(ancestor)
+            .with_context(|| format!("Failed to stat {}", ancestor.display()))?;
+        let sticky = meta.mode() & 0o1000 != 0;
+        if (meta.uid() != 0 && meta.uid() != euid) || (meta.mode() & 0o022 != 0 && !sticky) {
+            bail!(
+                "{what} {} is inside {}, which another user can modify",
+                dir.display(),
+                ancestor.display()
+            );
+        }
+    }
+    Ok(parent.join(name))
+}
+
+// cache_dir itself must also be a real directory that only we can write to:
+// the server used to adopt whatever was there, e.g. under /tmp.
 fn private_cache_dir(dir: &Path) -> Result<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
-    let euid = nix::unistd::geteuid().as_raw();
-    match std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-    {
-        Ok(()) => {}
-        Err(e) => {
+    let dir = safe_parent("cache_dir", dir)?;
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
             return Err(e).with_context(|| format!("Failed to create {}", dir.display()));
         }
+        _ => {}
     }
-    let meta = std::fs::symlink_metadata(dir)
+    let meta = std::fs::symlink_metadata(&dir)
         .with_context(|| format!("Failed to stat {}", dir.display()))?;
     if !meta.is_dir() {
         bail!("cache_dir {} is not a directory", dir.display());
     }
+    let euid = nix::unistd::geteuid().as_raw();
     if meta.uid() != euid {
         bail!(
             "cache_dir {} is owned by uid {}, expected {}",
@@ -926,21 +960,6 @@ fn private_cache_dir(dir: &Path) -> Result<PathBuf> {
             dir.display(),
             meta.mode() & 0o7777
         );
-    }
-    let dir = dir
-        .canonicalize()
-        .with_context(|| format!("Failed to resolve {}", dir.display()))?;
-    for parent in dir.ancestors().skip(1) {
-        let meta = std::fs::symlink_metadata(parent)
-            .with_context(|| format!("Failed to stat {}", parent.display()))?;
-        let sticky = meta.mode() & 0o1000 != 0;
-        if (meta.uid() != 0 && meta.uid() != euid) || (meta.mode() & 0o022 != 0 && !sticky) {
-            bail!(
-                "cache_dir {} is inside {}, which another user can modify",
-                dir.display(),
-                parent.display()
-            );
-        }
     }
     Ok(dir)
 }
@@ -1081,7 +1100,7 @@ mod jwt_tests {
 
 #[cfg(test)]
 mod private_cache_dir_tests {
-    use super::private_cache_dir;
+    use super::{private_cache_dir, safe_parent};
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn chmod(path: &std::path::Path, mode: u32) {
@@ -1103,6 +1122,12 @@ mod private_cache_dir_tests {
         assert_eq!(resolved, dir.canonicalize().unwrap());
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
+        // Parents are ordinary directories, so other dirs can live next to it.
+        let mode = std::fs::metadata(td.path().join("a"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755);
         // A second start adopts the directory it created.
         private_cache_dir(&dir).unwrap();
     }
@@ -1115,7 +1140,15 @@ mod private_cache_dir_tests {
         chmod(&target, 0o700);
         let link = td.path().join("toolchains");
         symlink(&target, &link).unwrap();
-        assert!(private_cache_dir(&link).is_err());
+        let err = private_cache_dir(&link).unwrap_err().to_string();
+        assert!(err.contains("is not a directory"), "{err}");
+        // A trailing slash would make lstat follow the link.
+        let mut with_slash = link.into_os_string();
+        with_slash.push("/");
+        let err = private_cache_dir(with_slash.as_ref())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is not a directory"), "{err}");
     }
 
     #[test]
@@ -1124,7 +1157,8 @@ mod private_cache_dir_tests {
         let dir = td.path().join("toolchains");
         std::fs::create_dir(&dir).unwrap();
         chmod(&dir, 0o777);
-        assert!(private_cache_dir(&dir).is_err());
+        let err = private_cache_dir(&dir).unwrap_err().to_string();
+        assert!(err.contains("writable by other users"), "{err}");
     }
 
     #[test]
@@ -1133,7 +1167,10 @@ mod private_cache_dir_tests {
         let parent = td.path().join("shared");
         std::fs::create_dir(&parent).unwrap();
         chmod(&parent, 0o777);
-        assert!(private_cache_dir(&parent.join("toolchains")).is_err());
+        let err = private_cache_dir(&parent.join("toolchains"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("which another user can modify"), "{err}");
         // The sticky bit, as on /tmp, stops others from renaming our directory.
         chmod(&parent, 0o1777);
         private_cache_dir(&parent.join("toolchains")).unwrap();
@@ -1144,6 +1181,30 @@ mod private_cache_dir_tests {
         if nix::unistd::geteuid().is_root() {
             return;
         }
-        assert!(private_cache_dir(std::path::Path::new("/usr")).is_err());
+        let err = private_cache_dir(std::path::Path::new("/usr"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is owned by uid"), "{err}");
+    }
+
+    #[test]
+    fn build_dir_parent_is_created_and_checked() {
+        let td = private_tempdir();
+        let build_dir = td.path().join("var").join("build");
+        let resolved = safe_parent("build_dir", &build_dir).unwrap();
+        assert_eq!(
+            resolved,
+            td.path().canonicalize().unwrap().join("var/build")
+        );
+        assert!(td.path().join("var").is_dir());
+        assert!(!build_dir.exists());
+
+        let shared = td.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        chmod(&shared, 0o777);
+        let err = safe_parent("build_dir", &shared.join("build"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("which another user can modify"), "{err}");
     }
 }
