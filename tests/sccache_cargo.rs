@@ -281,19 +281,7 @@ fn test_rust_cargo_cmd_readonly(cmd: &str, test_info: SccacheTest) -> Result<()>
         .try_stderr(predicates::str::contains("\x1b[").from_utf8())?
         .try_success()?;
 
-    test_info
-        .show_stats()?
-        .try_stdout(
-            predicates::str::contains(
-                r#""cache_hits":{"counts":{"Rust":2},"adv_counts":{"rust":2}}"#,
-            )
-            .from_utf8(),
-        )?
-        .try_stdout(
-            predicates::str::contains(r#""cache_misses":{"counts":{},"adv_counts":{}}"#)
-                .from_utf8(),
-        )?
-        .try_success()?;
+    assert_only_rust_hits(&test_info, 2)?;
 
     Ok(())
 }
@@ -420,18 +408,28 @@ fn cargo_build_with_env(
     env: &[(&str, &OsStr)],
 ) -> Result<PathBuf> {
     let target_dir = checkout.join("target");
+    cargo_build_into(test_info, checkout, &target_dir, env)?;
+    Ok(target_dir)
+}
+
+fn cargo_build_into(
+    test_info: &SccacheTest,
+    checkout: &Path,
+    target_dir: &Path,
+    env: &[(&str, &OsStr)],
+) -> Result<()> {
     Command::new(CARGO.as_os_str())
         // `--target-dir` rather than `CARGO_TARGET_DIR`,
         // since cargo forwards `CARGO_*` to rustc and sccache hashes them.
         .args(["build", "--color=never", "--target-dir"])
-        .arg(&target_dir)
+        .arg(target_dir)
         .envs(test_info.env.iter().cloned())
-        .env("CARGO_BUILD_BUILD_DIR", &target_dir)
+        .env("CARGO_BUILD_BUILD_DIR", target_dir)
         .envs(env.iter().copied())
         .current_dir(checkout)
         .assert()
         .try_success()?;
-    Ok(target_dir)
+    Ok(())
 }
 
 /// Read the dep-info file cargo keeps for the crate `name` under `target_dir`.
@@ -502,26 +500,39 @@ fn test_rust_cargo_dep_info_from_other_checkout() -> Result<()> {
     Ok(())
 }
 
+fn package_manifest(name: &str) -> String {
+    format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+}
+
 /// Write a crate to `checkout` whose path dependency includes build script output,
 /// so the checkout's path reaches both crates' keys through the cwd,
 /// `CARGO_MANIFEST_DIR` and the dependency's `OUT_DIR` env-dep.
 fn write_out_dir_crate(checkout: &Path) -> Result<()> {
-    let package = |name: &str| {
-        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
-    };
+    write_out_dir_dep(&checkout.join("dep"))?;
+    write_out_dir_main(checkout, "dep")
+}
+
+/// The crate of [`write_out_dir_crate`], with its dependency at `dep`, relative to `checkout`.
+fn write_out_dir_main(checkout: &Path, dep: &str) -> Result<()> {
     fs::create_dir_all(checkout.join("src"))?;
-    fs::create_dir_all(checkout.join("dep/src"))?;
     fs::write(
         checkout.join("Cargo.toml"),
-        package("out-dir-test") + "\n[dependencies]\ndep = { path = \"dep\" }\n",
+        package_manifest("out-dir-test")
+            + &format!("\n[dependencies]\ndep = {{ path = \"{dep}\" }}\n"),
     )?;
     fs::write(
         checkout.join("src/lib.rs"),
         "pub fn answer() -> u32 { dep::ANSWER }\n",
     )?;
-    fs::write(checkout.join("dep/Cargo.toml"), package("dep"))?;
+    Ok(())
+}
+
+/// The dependency of [`write_out_dir_crate`], whose build script writes to `OUT_DIR`.
+fn write_out_dir_dep(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir.join("src"))?;
+    fs::write(dir.join("Cargo.toml"), package_manifest("dep"))?;
     fs::write(
-        checkout.join("dep/build.rs"),
+        dir.join("build.rs"),
         r#"fn main() {
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(out.join("answer.rs"), "pub const ANSWER: u32 = 42;").unwrap();
@@ -529,7 +540,7 @@ fn write_out_dir_crate(checkout: &Path) -> Result<()> {
 "#,
     )?;
     fs::write(
-        checkout.join("dep/src/lib.rs"),
+        dir.join("src/lib.rs"),
         "include!(concat!(env!(\"OUT_DIR\"), \"/answer.rs\"));\n",
     )?;
     Ok(())
@@ -561,26 +572,11 @@ fn test_rust_cargo_basedirs_other_checkout() -> Result<()> {
 
     write_out_dir_crate(&a)?;
     cargo_build(&test_info, &a)?;
-    sccache_command()
-        .arg("--zero-stats")
-        .assert()
-        .try_success()?;
+    zero_stats()?;
     write_out_dir_crate(&b)?;
     let target_b = cargo_build(&test_info, &b)?;
 
-    test_info
-        .show_stats()?
-        .try_stdout(
-            predicates::str::contains(
-                r#""cache_hits":{"counts":{"Rust":2},"adv_counts":{"rust":2}}"#,
-            )
-            .from_utf8(),
-        )?
-        .try_stdout(
-            predicates::str::contains(r#""cache_misses":{"counts":{},"adv_counts":{}}"#)
-                .from_utf8(),
-        )?
-        .try_success()?;
+    assert_only_rust_hits(&test_info, 2)?;
 
     let dep_info = read_dep_info(&target_b, "dep")?;
     assert!(
@@ -606,19 +602,30 @@ fn test_rust_cargo_basedirs_from_compile_env() -> Result<()> {
 
     write_out_dir_crate(&a)?;
     cargo_build_with_env(&test_info, &a, &[("SCCACHE_BASEDIRS", a.as_os_str())])?;
+    zero_stats()?;
+    write_out_dir_crate(&b)?;
+    cargo_build_with_env(&test_info, &b, &[("SCCACHE_BASEDIRS", b.as_os_str())])?;
+
+    assert_only_rust_hits(&test_info, 2)?;
+
+    Ok(())
+}
+
+fn zero_stats() -> Result<()> {
     sccache_command()
         .arg("--zero-stats")
         .assert()
         .try_success()?;
-    write_out_dir_crate(&b)?;
-    cargo_build_with_env(&test_info, &b, &[("SCCACHE_BASEDIRS", b.as_os_str())])?;
+    Ok(())
+}
 
+fn assert_only_rust_hits(test_info: &SccacheTest, hits: u32) -> Result<()> {
     test_info
         .show_stats()?
         .try_stdout(
-            predicates::str::contains(
-                r#""cache_hits":{"counts":{"Rust":2},"adv_counts":{"rust":2}}"#,
-            )
+            predicates::str::contains(format!(
+                r#""cache_hits":{{"counts":{{"Rust":{hits}}},"adv_counts":{{"rust":{hits}}}}}"#
+            ))
             .from_utf8(),
         )?
         .try_stdout(
@@ -626,7 +633,6 @@ fn test_rust_cargo_basedirs_from_compile_env() -> Result<()> {
                 .from_utf8(),
         )?
         .try_success()?;
-
     Ok(())
 }
 
