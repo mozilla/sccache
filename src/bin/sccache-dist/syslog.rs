@@ -7,7 +7,6 @@ use std::env;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, TcpStream};
 use std::path::Path;
-use std::time::SystemTime;
 
 pub fn init(name: &str, level: Option<Level>, warn: impl FnOnce(String)) -> bool {
     // SCCACHE_LOG installs the stderr logger before parsing the command line.
@@ -75,16 +74,12 @@ fn logger(target: Target, header: SyslogHeader, level: Level) -> Builder {
                 Level::Info => Severity::Informational,
                 Level::Debug | Level::Trace => Severity::Debug,
             };
+            let now = chrono::Local::now();
+            let offset =
+                UtcOffset::from_seconds(now.offset().local_minus_utc()).unwrap_or(UtcOffset::UTC);
             let mut prefix = Vec::with_capacity(128);
-            format_rfc3164(
-                &mut prefix,
-                &header,
-                severity,
-                SystemTime::now(),
-                UtcOffset::UTC,
-                b"",
-            )
-            .map_err(io::Error::other)?;
+            format_rfc3164(&mut prefix, &header, severity, now.into(), offset, b"")
+                .map_err(io::Error::other)?;
             buf.write_all(&prefix)?;
             write!(buf, "{}", record.args())
         });
@@ -132,16 +127,44 @@ mod tests {
 
     #[test]
     fn uses_first_unix_socket_and_filters_by_level() {
+        // Isolate the process-wide time zone and its cache from other tests.
+        const TZ: &str = "NPT-5:45";
+        if std::env::var("TZ").as_deref() != Ok(TZ) {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "syslog::tests::uses_first_unix_socket_and_filters_by_level",
+                ])
+                .env("TZ", TZ)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("dev-log");
         let second = dir.path().join("var-run-syslog");
         let socket = UnixDatagram::bind(&first).unwrap();
         let _fallback = UnixDatagram::bind(&second).unwrap();
+        let start = chrono::Utc::now().timestamp();
         send_records(&[&first, &second], 0, 0);
+        let end = chrono::Utc::now().timestamp();
         socket.set_nonblocking(true).unwrap();
         let mut bytes = [0; 256];
         let len = socket.recv(&mut bytes).unwrap();
         assert_record(&bytes[..len], "", "");
+        let wire = std::str::from_utf8(&bytes[..len]).unwrap();
+        let zone = chrono::FixedOffset::east_opt(5 * 3600 + 45 * 60).unwrap();
+        assert!(
+            (start..=end).any(|sec| {
+                let local = chrono::DateTime::from_timestamp_secs(sec)
+                    .unwrap()
+                    .with_timezone(&zone);
+                wire.starts_with(&format!("<28>{} ", local.format("%b %e %T")))
+            }),
+            "{wire:?}"
+        );
     }
 
     #[test]
