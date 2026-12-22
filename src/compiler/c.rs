@@ -325,6 +325,7 @@ where
     fn search_hip_device_libs(
         common_args: &[OsString],
         env_vars: &[(OsString, OsString)],
+        cwd: &Path,
     ) -> Vec<PathBuf> {
         let rocm_path_arg: Option<PathBuf> = Self::extract_rocm_arg(common_args, "--rocm-path=");
         let hip_device_lib_path_arg: Option<PathBuf> =
@@ -333,12 +334,15 @@ where
         let hip_device_lib_path_env: Option<PathBuf> =
             Self::extract_rocm_env(env_vars, "HIP_DEVICE_LIB_PATH");
 
-        let hip_device_lib_path: PathBuf = hip_device_lib_path_arg
-            .or(hip_device_lib_path_env)
-            .or(rocm_path_arg.map(|path| path.join("amdgcn").join("bitcode")))
-            .or(rocm_path_env.map(|path| path.join("amdgcn").join("bitcode")))
-            // This is the default location in official AMD packages and containers.
-            .unwrap_or(PathBuf::from("/opt/rocm/amdgcn/bitcode"));
+        // A relative path is relative to the compile's directory, not the server's.
+        let hip_device_lib_path: PathBuf = cwd.join(
+            hip_device_lib_path_arg
+                .or(hip_device_lib_path_env)
+                .or(rocm_path_arg.map(|path| path.join("amdgcn").join("bitcode")))
+                .or(rocm_path_env.map(|path| path.join("amdgcn").join("bitcode")))
+                // This is the default location in official AMD packages and containers.
+                .unwrap_or(PathBuf::from("/opt/rocm/amdgcn/bitcode")),
+        );
 
         hip_device_lib_path
             .read_dir()
@@ -393,9 +397,13 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
                 //
                 // In reality, not every available bitcode library is needed, but that is
                 // too much to handle on our side so we just hash every bitcode library we find.
-                if args.language == Language::Hip || targets_amdgcn(arguments) {
-                    args.extra_hash_files
-                        .extend(Self::search_hip_device_libs(&args.common_args, env_vars));
+                // Checked on the expanded arguments, so an --offload-arch in an @file counts.
+                if args.language == Language::Hip || targets_amdgcn(&args.common_args) {
+                    args.extra_hash_files.extend(Self::search_hip_device_libs(
+                        &args.common_args,
+                        env_vars,
+                        cwd,
+                    ));
                 }
 
                 CompilerArguments::Ok(Box::new(CCompilerHasher {
@@ -1885,8 +1893,46 @@ mod test {
         let libs = CCompiler::<crate::compiler::gcc::Gcc>::search_hip_device_libs(
             std::slice::from_ref(&rocm_path),
             &[],
+            dir.path(),
         );
         assert_eq!(libs, vec![bitcode.join("ockl.bc"), bitcode.join("ocml.bc")]);
+    }
+
+    #[test]
+    fn test_search_hip_device_libs_relative_rocm_path_uses_compile_cwd() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bitcode = dir.path().join("rocm").join("amdgcn").join("bitcode");
+        std::fs::create_dir_all(&bitcode).unwrap();
+        std::fs::write(bitcode.join("ocml.bc"), b"ocml").unwrap();
+        let rocm_path = OsString::from("--rocm-path=rocm");
+        let libs = CCompiler::<crate::compiler::gcc::Gcc>::search_hip_device_libs(
+            std::slice::from_ref(&rocm_path),
+            &[],
+            dir.path(),
+        );
+        assert_eq!(libs, vec![bitcode.join("ocml.bc")]);
+    }
+
+    #[test]
+    fn test_amdgcn_target_in_response_file_is_hashed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("args.rsp"), "--offload-arch=gfx90a\n").unwrap();
+        let args = ovec!["-c", "k.cpp", "@args.rsp"];
+        let parsed = match crate::compiler::gcc::parse_arguments(
+            &args,
+            dir.path(),
+            &crate::compiler::gcc::ARGS[..],
+            true,
+            CCompilerKind::Gcc,
+        ) {
+            CompilerArguments::Ok(parsed) => parsed,
+            other => panic!("Unexpected parse result: {other:?}"),
+        };
+        assert!(
+            targets_amdgcn(&parsed.common_args),
+            "{:?}",
+            parsed.common_args
+        );
     }
 
     #[test]
