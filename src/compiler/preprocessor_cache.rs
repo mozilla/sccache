@@ -45,6 +45,14 @@ use crate::{
 use super::Language;
 use super::c::hash_arguments;
 
+/// Returns true if `digest` is a lowercase BLAKE3 hex digest as produced by `Digest::finish`.
+fn is_valid_result_digest(digest: &str) -> bool {
+    digest.len() == blake3::OUT_LEN * 2
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// The current format is 1 header byte for the version + bincode encoding
 /// of the [`PreprocessorCacheEntry`] struct.
 const FORMAT_VERSION: u8 = 2;
@@ -255,6 +263,10 @@ impl PreprocessorCacheEntry {
         };
         // Check newest result first since it's more likely to match.
         for (digest, result) in self.results.iter().rev() {
+            if !is_valid_result_digest(digest) {
+                debug!("Ignoring invalid result digest {digest:?} in preprocessor cache entry");
+                continue;
+            }
             if !result.valid_for.admits(comparable_root.as_deref()) {
                 debug!("{digest} was recorded for another tree than this compilation's");
                 continue;
@@ -1166,6 +1178,9 @@ mod test {
         Digest::reader_sync(std::fs::File::open(path).unwrap()).unwrap()
     }
 
+    const TEST_RESULT_KEY: &str =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
     fn entry_with_header(
         header: &Path,
         basedirs: &[Vec<u8>],
@@ -1174,7 +1189,7 @@ mod test {
         let mut entry = PreprocessorCacheEntry::new();
         entry.add_result(
             SystemTime::now(),
-            "object_key",
+            TEST_RESULT_KEY,
             [(contents_digest(header), header.to_path_buf())],
             basedirs,
             tree_root,
@@ -1185,7 +1200,7 @@ mod test {
     fn hits(entry: &PreprocessorCacheEntry, tree_root: Option<&Path>) -> bool {
         let digest =
             entry.lookup_result_digest(PreprocessorCacheModeConfig::activated(), tree_root);
-        digest.as_deref() == Some("object_key")
+        digest.as_deref() == Some(TEST_RESULT_KEY)
     }
 
     /// Two checkouts listed as basedirs share a preprocessor cache entry, so an
@@ -1824,5 +1839,61 @@ mod test {
         let mut buf = vec![];
         entry.serialize_to(&mut buf).unwrap();
         assert_eq!(PreprocessorCacheEntry::read(&buf).unwrap(), entry);
+    }
+
+    #[test]
+    fn test_lookup_result_digest_rejects_invalid_keys() {
+        let config = PreprocessorCacheModeConfig::activated();
+        let invalid_keys = [
+            "",
+            "a",
+            "..",
+            "/tmp/outside",
+            "ab/../../outside",
+            r"ab\..\..\outside",
+            "not-a-digest",
+            "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde",
+        ];
+
+        for key in invalid_keys {
+            let mut entry = PreprocessorCacheEntry::new();
+            entry.results.insert(
+                key.to_owned(),
+                ResultEntry {
+                    valid_for: ValidFor::AnyTree,
+                    includes: vec![],
+                },
+            );
+            let mut buf = vec![];
+            entry.serialize_to(&mut buf).unwrap();
+            let decoded = PreprocessorCacheEntry::read(&buf).unwrap();
+            assert_eq!(
+                decoded.lookup_result_digest(config, None),
+                None,
+                "invalid key {key:?} should not be returned"
+            );
+        }
+
+        // A corrupt key that sorts after a valid digest must be skipped in favor of the valid one.
+        let mut mixed = PreprocessorCacheEntry::new();
+        mixed.results.insert(
+            TEST_RESULT_KEY.to_owned(),
+            ResultEntry {
+                valid_for: ValidFor::AnyTree,
+                includes: vec![],
+            },
+        );
+        mixed.results.insert(
+            "zz/../../outside".to_owned(),
+            ResultEntry {
+                valid_for: ValidFor::AnyTree,
+                includes: vec![],
+            },
+        );
+        assert_eq!(
+            mixed.lookup_result_digest(config, None).as_deref(),
+            Some(TEST_RESULT_KEY)
+        );
     }
 }

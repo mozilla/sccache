@@ -2161,10 +2161,11 @@ mod test {
         let files = included_files
             .into_iter()
             .map(|(path, digest)| (digest, path));
-        entry.add_result(later, "result", files, &[], None);
+        let result_key = Digest::reader_sync(&b"result"[..]).unwrap();
+        entry.add_result(later, &result_key, files, &[], None);
         assert_eq!(
             entry.lookup_result_digest(config, None).as_deref(),
-            Some("result")
+            Some(result_key.as_str())
         );
     }
 
