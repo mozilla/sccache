@@ -166,9 +166,7 @@ fn is_abbreviated_long_option(flag: &OsStr) -> bool {
     name.len() > 2
         && name.starts_with(b"--")
         && ARGS.iter().any(|info| {
-            let long = match info {
-                ArgInfo::Flag(s, _) | ArgInfo::TakeArg(s, _, _) => s.as_bytes(),
-            };
+            let long = info.flag_str().as_bytes();
             long.len() > name.len() && long.starts_with(name)
         })
 }
@@ -722,6 +720,11 @@ mod test {
             CompilerArguments::CannotCache("--option-file", None),
             parse_arguments_(stringvec!["--option-file=cc_options.txt", "-c", "foo.c"])
         );
+        // An unknown long option that is no prefix of any table entry is still cached.
+        assert!(matches!(
+            parse_arguments_(stringvec!["--foo=bar", "-c", "foo.c"]),
+            CompilerArguments::Ok(_)
+        ));
     }
 
     #[test]
