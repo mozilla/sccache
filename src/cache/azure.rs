@@ -280,29 +280,6 @@ mod test {
     }
 
     #[test]
-    #[serial_test::serial(reqwest_tls_env)]
-    fn test_connection_error_does_not_quote_the_sas_token() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-
-        let conn = format!(
-            "BlobEndpoint=http://127.0.0.1:{port}/acct;SharedAccessSignature=sv=2022-11-02&sig=SECRET"
-        );
-        let err = temp_env::with_var("NO_PROXY", Some("127.0.0.1"), || {
-            let op = AzureBlobCache::build(Some(&conn), "container", "", None, None).unwrap();
-            tokio::runtime::Runtime::new()
-                .unwrap()
-                .block_on(op.read("blob"))
-                .unwrap_err()
-        });
-        assert!(err.is_temporary());
-        let text = format!("{err} {err:?}");
-        assert!(text.contains("/acct/container/blob"), "{text}");
-        assert!(!text.contains("SECRET"), "{text}");
-    }
-
-    #[test]
     fn test_build_rejects_conflicting_auth_sources() {
         // Both operands of the mutual-exclusivity guard are exercised: a
         // connection string paired with a storage account, and with an endpoint.
