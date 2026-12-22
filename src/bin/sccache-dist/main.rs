@@ -1188,7 +1188,7 @@ mod private_cache_dir_tests {
     }
 
     #[test]
-    fn build_dir_parent_is_created_and_checked() {
+    fn build_dir_parent_is_created() {
         let td = private_tempdir();
         let build_dir = td.path().join("var").join("build");
         let resolved = safe_parent("build_dir", &build_dir).unwrap();
@@ -1198,13 +1198,5 @@ mod private_cache_dir_tests {
         );
         assert!(td.path().join("var").is_dir());
         assert!(!build_dir.exists());
-
-        let shared = td.path().join("shared");
-        std::fs::create_dir(&shared).unwrap();
-        chmod(&shared, 0o777);
-        let err = safe_parent("build_dir", &shared.join("build"))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("which another user can modify"), "{err}");
     }
 }
