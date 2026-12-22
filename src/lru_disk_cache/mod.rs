@@ -879,17 +879,9 @@ mod tests {
 #[cfg(all(test, unix))]
 mod fifo_tests {
     use super::{CACHEDIR_TAG_FILE_NAME, LruDiskCache};
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
+    use crate::util::make_fifo;
     use std::sync::mpsc;
     use std::time::Duration;
-
-    fn make_fifo(path: &Path) {
-        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
-        // SAFETY: `c_path` is a valid NUL-terminated string for the duration of the call.
-        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
-    }
 
     #[test]
     fn entry_replaced_by_fifo_is_a_miss_not_a_block() {
