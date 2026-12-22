@@ -9,14 +9,20 @@ use std::net::{Ipv4Addr, TcpStream};
 use std::path::Path;
 use std::time::SystemTime;
 
-pub fn init(name: &str, level: Option<Level>) -> bool {
+pub fn init(name: &str, level: Option<Level>, warn: impl FnOnce(String)) -> bool {
     // SCCACHE_LOG installs the stderr logger before parsing the command line.
     let Some(level) = level.filter(|_| env::var(sccache::LOGGING_ENV).is_err()) else {
         return false;
     };
     let paths = ["/dev/log", "/var/run/syslog", "/var/run/log"].map(Path::new);
-    let Ok((target, header)) = connect(&paths, 601, 514) else {
-        return false;
+    let (target, header) = match connect(&paths, 601, 514) {
+        Ok(socket) => socket,
+        Err(err) => {
+            warn(format!(
+                "--syslog disabled: failed to open syslog socket: {err}"
+            ));
+            return false;
+        }
     };
     logger(target, header.with_app_name(name), level)
         .try_init()

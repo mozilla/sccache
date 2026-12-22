@@ -182,7 +182,9 @@ fn run(command: Command) -> Result<i32> {
             startup::run(|notifier| {
                 // Daemonization closes inherited sockets. Send the warning to syslog
                 // only if it became the logger after that cleanup.
-                if syslog::init("sccache-scheduler", syslog) {
+                if syslog::init("sccache-scheduler", syslog, |message| {
+                    notifier.warn(message);
+                }) {
                     warn_insecure();
                 }
                 let check_server_auth: dist::http::ServerAuthCheck = match server_auth {
@@ -246,7 +248,7 @@ fn run(command: Command) -> Result<i32> {
         }
 
         Command::Server(config, syslog) => {
-            syslog::init("sccache-buildserver", syslog);
+            syslog::init("sccache-buildserver", syslog, startup::warn);
             let server_config::Config {
                 builder,
                 cache_dir,

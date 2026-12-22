@@ -14,6 +14,7 @@ const STARTUP_ACK: u8 = 1;
 
 #[derive(Serialize, Deserialize)]
 enum StartupStatus {
+    Warning(String),
     Ready { pid: u32 },
     Error(Vec<String>),
 }
@@ -47,6 +48,15 @@ impl StartupNotifier {
         Ok(())
     }
 
+    pub fn warn(&mut self, message: String) {
+        if self.stream.is_some() {
+            // The daemon's stderr already points to /dev/null.
+            let _ = self.send(StartupStatus::Warning(message));
+        } else {
+            warn(message);
+        }
+    }
+
     pub fn ready(&mut self) -> Result<()> {
         self.send(StartupStatus::Ready {
             pid: std::process::id(),
@@ -64,6 +74,9 @@ impl StartupNotifier {
             stream
                 .write_all(&message)
                 .context("failed to report scheduler startup status")?;
+            if matches!(status, StartupStatus::Warning(_)) {
+                self.stream = Some(stream);
+            }
         }
         Ok(())
     }
@@ -114,12 +127,15 @@ pub fn run(initialize: impl FnOnce(&mut StartupNotifier) -> Result<Infallible>) 
     }
 }
 
-fn wait_for_startup(mut stream: UnixStream, timeout: Duration) -> Result<()> {
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
+pub fn warn(message: String) {
+    let _ = writeln!(std::io::stderr(), "sccache-dist: warning: {message}");
+}
+
+fn read_status(reader: &mut impl BufRead) -> Result<StartupStatus> {
     let mut message = Vec::new();
-    if let Err(error) =
-        BufReader::new((&mut stream).take(MAX_RESPONSE_SIZE + 1)).read_until(b'\n', &mut message)
+    if let Err(error) = reader
+        .take(MAX_RESPONSE_SIZE + 1)
+        .read_until(b'\n', &mut message)
     {
         let context = if matches!(
             error.kind(),
@@ -137,28 +153,38 @@ fn wait_for_startup(mut stream: UnixStream, timeout: Duration) -> Result<()> {
     if message.len() as u64 > MAX_RESPONSE_SIZE {
         bail!("scheduler startup response exceeds size limit");
     }
-    match serde_json::from_slice(&message).context("invalid scheduler startup response")? {
-        StartupStatus::Ready { pid } => {
-            debug!("Scheduler daemon ready (pid {pid})");
-            stream
-                .write_all(&[STARTUP_ACK])
-                .context("failed to acknowledge scheduler startup")?;
-            let mut confirmation = [0];
-            stream
-                .read_exact(&mut confirmation)
-                .context("scheduler exited before confirming startup")?;
-            if confirmation[0] != STARTUP_ACK {
-                bail!("invalid scheduler startup confirmation");
+    serde_json::from_slice(&message).context("invalid scheduler startup response")
+}
+
+fn wait_for_startup(mut stream: UnixStream, timeout: Duration) -> Result<()> {
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let mut reader = BufReader::new(&stream);
+    loop {
+        match read_status(&mut reader)? {
+            StartupStatus::Warning(message) => warn(message),
+            StartupStatus::Ready { pid } => {
+                debug!("Scheduler daemon ready (pid {pid})");
+                stream
+                    .write_all(&[STARTUP_ACK])
+                    .context("failed to acknowledge scheduler startup")?;
+                let mut confirmation = [0];
+                stream
+                    .read_exact(&mut confirmation)
+                    .context("scheduler exited before confirming startup")?;
+                if confirmation[0] != STARTUP_ACK {
+                    bail!("invalid scheduler startup confirmation");
+                }
+                return Ok(());
             }
-            Ok(())
-        }
-        StartupStatus::Error(messages) => {
-            let mut messages = messages.into_iter().rev();
-            let mut error = anyhow!(messages.next().context("empty scheduler startup error")?);
-            for message in messages {
-                error = error.context(message);
+            StartupStatus::Error(messages) => {
+                let mut messages = messages.into_iter().rev();
+                let mut error = anyhow!(messages.next().context("empty scheduler startup error")?);
+                for message in messages {
+                    error = error.context(message);
+                }
+                return Err(error);
             }
-            Err(error)
         }
     }
 }
@@ -218,7 +244,25 @@ mod tests {
     }
 
     #[test]
-    fn ready_reports_success() {
+    fn launcher_reports_warning_and_acknowledges_readiness() {
+        const CHILD_ENV: &str = "SCCACHE_TEST_STARTUP_WARNING";
+        if env::var_os(CHILD_ENV).is_none() {
+            let output = run_test_subprocess(
+                Command::new(env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "startup::tests::launcher_reports_warning_and_acknowledges_readiness",
+                        "--nocapture",
+                    ])
+                    .env(CHILD_ENV, "1"),
+            );
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(
+                output.stderr,
+                b"sccache-dist: warning: syslog unavailable\n"
+            );
+            return;
+        }
         let (launcher, daemon) = UnixStream::pair().unwrap();
         let mut acknowledgment = daemon.try_clone().unwrap();
         acknowledgment
@@ -230,11 +274,11 @@ mod tests {
             assert_eq!(ack, [STARTUP_ACK]);
             acknowledgment.write_all(&[STARTUP_ACK]).unwrap();
         });
-        StartupNotifier {
+        let mut notifier = StartupNotifier {
             stream: Some(daemon),
-        }
-        .ready()
-        .unwrap();
+        };
+        notifier.warn("syslog unavailable".into());
+        notifier.ready().unwrap();
         wait_for_startup(launcher, Duration::from_secs(1)).unwrap();
         watchdog.join().unwrap();
     }
