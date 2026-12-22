@@ -1913,7 +1913,14 @@ fn parse_arguments(
         // strip colors if necessary.
         match arg.get_data() {
             Some(Color(_)) => {}
-            _ => args.push(arg.normalize(NormalizedDisposition::Separated)),
+            _ => {
+                let arg = arg.normalize(NormalizedDisposition::Separated);
+                // Re-emitting a joined option as `--flag @file` makes rustc expand the file.
+                if arg.iter_os_strings().skip(1).any(|s| s.starts_with("@")) {
+                    cannot_cache!("@");
+                }
+                args.push(arg);
+            }
         }
     }
 
@@ -6301,6 +6308,51 @@ foo.rs:
         assert_eq!(parsed.output_dir.to_str(), Some("out"));
         assert!(parsed.dep_info.is_some());
         assert!(parsed.externs.is_empty());
+    }
+
+    #[test]
+    fn test_parse_arguments_split_option_at_file() {
+        for arg in [
+            "--diagnostic-width=@args",
+            "--out-dir=@args",
+            "--check-cfg=@args",
+            "-l@args",
+        ] {
+            let args = ovec![
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "lib",
+                "--emit",
+                "link",
+                "--out-dir",
+                "out",
+                arg,
+                "foo.rs"
+            ];
+            assert_eq!(
+                CompilerArguments::CannotCache("@", None),
+                parse_arguments(&args, Path::new("."), &[], TEST_HOST),
+                "{arg}"
+            );
+        }
+        // `-L@args` is emitted as `-L all=@args`, which rustc does not expand.
+        let args = ovec![
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+            "--emit",
+            "link",
+            "--out-dir",
+            "out",
+            "-L@args",
+            "foo.rs"
+        ];
+        assert!(matches!(
+            parse_arguments(&args, Path::new("."), &[], TEST_HOST),
+            CompilerArguments::Ok(_)
+        ));
     }
 
     #[test]

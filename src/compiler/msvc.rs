@@ -820,10 +820,14 @@ pub fn parse_arguments(
                         .iter_os_strings(),
                 );
             }
-            Some(ExternalIncludePath(_)) => common_args.extend(
-                arg.normalize(NormalizedDisposition::Separated)
-                    .iter_os_strings(),
-            ),
+            Some(ExternalIncludePath(_)) => {
+                let arg = arg.normalize(NormalizedDisposition::Separated);
+                // Splitting `/external:I@file` makes clang-cl expand the file.
+                if arg.iter_os_strings().skip(1).any(|s| s.starts_with("@")) {
+                    cannot_cache!("@");
+                }
+                common_args.extend(arg.iter_os_strings());
+            }
             // We ignore -MP and -FS and never pass them down to the compiler.
             //
             // -MP tells the compiler to build with multiple processes and is used
@@ -956,7 +960,11 @@ pub fn parse_arguments(
                 Some(s) if s.len() == 2 => NormalizedDisposition::Concatenated,
                 _ => NormalizedDisposition::Separated,
             };
-            for arg in arg.normalize(norm).iter_os_strings() {
+            let arg = arg.normalize(norm);
+            if arg.iter_os_strings().skip(1).any(|s| s.starts_with("@")) {
+                cannot_cache!("@");
+            }
+            for arg in arg.iter_os_strings() {
                 append_fn(arg, args);
             }
         }
@@ -2805,6 +2813,21 @@ mod test {
         assert!(preprocessor_args.is_empty());
         assert_eq!(common_args, ovec!["-Zi", "-Fdoutput/foo"]);
         assert!(!msvc_show_includes);
+    }
+
+    #[test]
+    fn test_parse_arguments_split_option_at_file() {
+        for args in [
+            ovec!["-c", "foo.c", "-Fofoo.obj", "-external:I@rsp"],
+            ovec!["-c", "foo.c", "-Fofoo.obj", "-Xclang", "-include@rsp"],
+            ovec!["-c", "foo.c", "-Fofoo.obj", "-clang:-include@rsp"],
+        ] {
+            assert_eq!(
+                CompilerArguments::CannotCache("@", None),
+                parse_arguments(args.clone()),
+                "{args:?}"
+            );
+        }
     }
 
     #[test]
