@@ -15,8 +15,6 @@
 
 use crate::cache::CacheMode;
 use crate::errors::*;
-use base64::Engine;
-use base64::prelude::BASE64_STANDARD;
 use opendal::Operator;
 use opendal::{OperationContext, services::Gcs};
 use opendal_layer_logging::LoggingLayer;
@@ -60,10 +58,31 @@ impl GCSCache {
             builder = builder.service_account(service_account);
         }
 
+        // The TaskCluster token comes first, as docs/Gcs.md says. A credential file is only used
+        // when there is no token, so a file cannot take precedence over the token.
+        let token = match credential_url {
+            Some(cred_url) => {
+                let _ = Url::parse(cred_url)
+                    .map_err(|err| anyhow!("gcs credential url is invalid: {err:?}"))?;
+
+                // For TaskCluster integration, fetch token directly and provide it to OpenDAL
+                let token = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| anyhow!("Failed to create runtime for token fetch: {e}"))?
+                    .block_on(fetch_taskcluster_token(cred_url, rw_to_scope(rw_mode)))
+                    .map_err(|e| anyhow!("Failed to fetch TaskCluster token: {e}"))?;
+                Some(token)
+            }
+            None => None,
+        };
+
         let env_cred_path = std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
             .ok()
             .filter(|s| !s.is_empty());
-        if let Some(path) = cred_path.or(env_cred_path.as_deref()) {
+        if let Some(token) = token {
+            builder = builder.token(token);
+        } else if let Some(path) = cred_path.or(env_cred_path.as_deref()) {
             builder = if is_service_account_key(path) {
                 // Given the key, reqsign exchanges it for a new token on every
                 // request (https://github.com/apache/reqsign/issues/931): hand
@@ -77,27 +96,11 @@ impl GCSCache {
             } else {
                 match credential_with_default_format(path) {
                     Some(credential) => builder.credential_provider(RedactedCredential(
-                        StaticCredentialProvider::from_base64(&credential)
-                            .map_err(|err| anyhow!("gcs credential is invalid: {err}"))?
-                            .with_scope(rw_to_scope(rw_mode)),
+                        StaticCredentialProvider::new(credential).with_scope(rw_to_scope(rw_mode)),
                     )),
                     None => builder.credential_path(path),
                 }
             };
-        }
-
-        if let Some(cred_url) = credential_url {
-            let _ = Url::parse(cred_url)
-                .map_err(|err| anyhow!("gcs credential url is invalid: {err:?}"))?;
-
-            // For TaskCluster integration, fetch token directly and provide it to OpenDAL
-            let token = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| anyhow!("Failed to create runtime for token fetch: {e}"))?
-                .block_on(fetch_taskcluster_token(cred_url, rw_to_scope(rw_mode)))
-                .map_err(|e| anyhow!("Failed to fetch TaskCluster token: {e}"))?;
-            builder = builder.token(token);
         }
 
         let op = Operator::new(builder)?
@@ -138,6 +141,8 @@ impl ProvideCredential for RedactedCredential {
 // Default omitted file/URL formats to text per AIP-4117 until OpenDAL ships
 // the reqsign-google fix:
 // https://github.com/apache/reqsign/pull/910
+/// The credential JSON at `path` with the text format filled in, or `None` when the file needs
+/// no rewrite.
 fn credential_with_default_format(path: &str) -> Option<String> {
     let content = std::fs::read(path).ok()?;
     let mut credential: serde_json::Value = serde_json::from_slice(&content).ok()?;
@@ -152,7 +157,7 @@ fn credential_with_default_format(path: &str) -> Option<String> {
         return None;
     }
     source.insert("format".to_owned(), serde_json::json!({"type": "text"}));
-    Some(BASE64_STANDARD.encode(serde_json::to_vec(&credential).ok()?))
+    serde_json::to_string(&credential).ok()
 }
 
 /// Fetch token from TaskCluster for GCS authentication
@@ -197,6 +202,7 @@ struct TaskClusterToken {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
     use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter};
     use serde_json::json;
     use std::collections::HashMap;
@@ -331,11 +337,90 @@ mod tests {
         }
     }
 
+    /// Every log record of the test binary, so a test can read what was logged.
+    static CAPTURED_LOGS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+    struct CaptureLogs;
+
+    impl log::Log for CaptureLogs {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if let Ok(mut logs) = CAPTURED_LOGS.lock() {
+                logs.push_str(&format!("{} {}\n", record.level(), record.args()));
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    fn capture_logs() {
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            if log::set_boxed_logger(Box::new(CaptureLogs)).is_ok() {
+                log::set_max_level(log::LevelFilter::Trace);
+            }
+        });
+    }
+
+    /// Every request fails, so the credential is asked for and the read fails.
+    struct OfflineTransport;
+
+    impl HttpTransport for OfflineTransport {
+        async fn fetch(
+            &self,
+            _req: http::Request<Buffer>,
+        ) -> opendal::Result<http::Response<HttpBody>> {
+            Err(opendal::Error::new(
+                opendal::ErrorKind::Unexpected,
+                "offline",
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_build_keeps_external_account_secret_out_of_logs() {
+        capture_logs();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credential.json");
+        std::fs::write(
+            &path,
+            json!({
+                "type": "external_account",
+                "audience": "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/x",
+                "subject_token_type": "urn:ietf:params:oauth:token-type:id_token",
+                "token_url": "https://sts.googleapis.com/v1/token",
+                "credential_source": {
+                    "url": "https://issuer.example/token",
+                    "headers": {"Authorization": "Bearer LOGGEDSECRET"}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let op = GCSCache::build(
+            "test-bucket",
+            "",
+            path.to_str(),
+            None,
+            CacheMode::ReadOnly,
+            None,
+        )
+        .unwrap()
+        .with_context(
+            OperationContext::new().with_http_transport(HttpTransporter::new(OfflineTransport)),
+        );
+        let _ = op.read(".sccache_check").await;
+        let logs = CAPTURED_LOGS.lock().unwrap().clone();
+        assert!(!logs.contains("LOGGEDSECRET"), "{logs}");
+    }
+
     #[test]
     fn test_redacted_credential_debug_hides_key_material() {
         let content = r#"{"type":"external_account","token":"TOPSECRET"}"#;
-        let provider = StaticCredentialProvider::from_base64(BASE64_STANDARD.encode(content))
-            .expect("valid base64");
+        let provider = StaticCredentialProvider::new(content);
         let shown = format!("{:?}", RedactedCredential(provider));
         assert_eq!(shown, "RedactedCredential");
     }
