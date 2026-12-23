@@ -52,7 +52,7 @@ use std::mem;
 use std::os::android::net::SocketAddrExt;
 #[cfg(target_os = "linux")]
 use std::os::linux::net::SocketAddrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{ExitStatus, Output};
 use std::sync::Arc;
@@ -1295,7 +1295,8 @@ where
         let exe = compile.exe;
         let cmd = compile.args;
         let cwd: PathBuf = compile.cwd.into();
-        let env_vars = compile.env_vars;
+        let mut env_vars = compile.env_vars;
+        drop_nested_sccache(&mut env_vars);
         let me = self.clone();
 
         let info = self
@@ -2644,6 +2645,15 @@ fn fatal_error_message(err: &anyhow::Error) -> String {
     message
 }
 
+/// Keep emcc from running sccache again: it would wait for a job token that this compile holds.
+fn drop_nested_sccache(env_vars: &mut [(OsString, OsString)]) {
+    for (k, v) in env_vars {
+        if k == "EM_COMPILER_WRAPPER" && Path::new(v).file_stem() == Some("sccache".as_ref()) {
+            v.clear();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2670,6 +2680,19 @@ mod tests {
     impl ServerStatsWriter for StringWriter {
         fn write(&mut self, text: &str) {
             self.buffer.push_str(&format!("{}\n", text));
+        }
+    }
+
+    #[test]
+    fn test_drop_nested_sccache() {
+        for (wrapper, kept) in [
+            ("/bin/sccache", ""),
+            ("sccache.exe", ""),
+            ("distcc", "distcc"),
+        ] {
+            let mut env = [("EM_COMPILER_WRAPPER".into(), wrapper.into())];
+            drop_nested_sccache(&mut env);
+            assert_eq!(kept, env[0].1);
         }
     }
 
