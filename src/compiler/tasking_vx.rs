@@ -625,6 +625,16 @@ mod test {
     }
 
     #[test]
+    fn test_parse_arguments_library_path_value_is_concatenated() {
+        let args = stringvec!["-c", "foo.c", "-Ldir", "-o", "foo.o"];
+        let parsed = match parse_arguments_(args) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_eq!(ovec!["-Ldir"], parsed.common_args);
+    }
+
+    #[test]
     fn test_parse_arguments_explicit_dep_target() {
         let args = stringvec!["-c", "foo.c", "--dep-file=depfile", "-fabc", "-o", "foo.o"];
         let ParsedArguments {
