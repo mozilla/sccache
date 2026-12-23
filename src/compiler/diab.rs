@@ -162,6 +162,14 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("-t", OsString, Separated, PassThrough),
 ]);
 
+/// Whether a `-W` value has the documented form `x,arguments`, with `x` a single tool letter.
+fn is_tool_arguments(value: &OsStr) -> bool {
+    value
+        .to_str()
+        .and_then(|value| value.split_once(','))
+        .is_some_and(|(tool, _)| tool.len() == 1)
+}
+
 /// Parse `arguments`, determining whether it is supported.
 ///
 /// If any of the entries in `arguments` result in a compilation that
@@ -171,14 +179,6 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
 /// Otherwise, return `CompilerArguments::Ok(ParsedArguments)`, with
 /// the `ParsedArguments` struct containing information parsed from
 /// `arguments`.
-/// Whether a `-W` value has the documented form `x,arguments`, with `x` a single tool letter.
-fn is_tool_arguments(value: &OsStr) -> bool {
-    value
-        .to_str()
-        .and_then(|value| value.split_once(','))
-        .is_some_and(|(tool, _)| tool.len() == 1)
-}
-
 pub fn parse_arguments<S>(
     arguments: &[OsString],
     cwd: &Path,
