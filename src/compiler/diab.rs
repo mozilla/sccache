@@ -437,8 +437,8 @@ impl Iterator for ExpandAtArgs<'_> {
             //
             // [1]: http://www.vxdev.com/docs/vx55man/diab5.0ppc/c-invoke.htm#3000619
             //
-            // The client's environment is passed along, so a variable of this name wins over a
-            // file. The driver's value isn't known here, so leave the argument unexpanded.
+            // A variable of this name in the client's environment wins over a file. Expanding its
+            // value isn't supported, so leave the argument as it is: this results in a CannotCache.
             let name = value.to_string_lossy();
             if self
                 .env_vars
