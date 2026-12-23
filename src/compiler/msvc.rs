@@ -669,6 +669,13 @@ fn without_cl_env_vars(env_vars: &[(OsString, OsString)]) -> Vec<(OsString, OsSt
         .collect()
 }
 
+fn strip_colon(path: &Path) -> PathBuf {
+    match path.as_os_str().split_prefix(":") {
+        Some(stripped) => PathBuf::from(stripped),
+        None => path.to_owned(),
+    }
+}
+
 pub fn parse_arguments(
     arguments: &[OsString],
     cwd: &Path,
@@ -723,19 +730,31 @@ pub fn parse_arguments(
                 common_args.push(arg.to_os_string());
             }
             Some(Output(out)) => {
-                output_arg = Some(out.clone());
+                let out = match arg.flag_str() {
+                    Some("-Fo" | "/Fo") => strip_colon(out),
+                    _ => out.clone(),
+                };
+                if out.as_os_str().is_empty() || out.as_os_str().starts_with(":") {
+                    cannot_cache!("unusable output path")
+                }
                 // Can't usefully cache output that goes to nul anyway,
                 // and it breaks reading entries from cache.
                 if out.as_os_str() == "nul" {
                     cannot_cache!("output to nul")
                 }
+                output_arg = Some(out);
             }
             Some(DepFile(p)) => {
                 depfile = Some(p.clone());
                 // The preprocessor writes the dependency file, and a preprocessor cache hit skips it.
                 too_hard_for_preprocessor_cache_mode = Some(arg.to_os_string());
             }
-            Some(ProgramDatabase(p)) => pdb = Some(p.clone()),
+            Some(ProgramDatabase(p)) => {
+                if !is_clang && p.as_os_str() == ":" {
+                    cannot_cache!("bare -Fd:")
+                }
+                pdb = Some(strip_colon(p));
+            }
             Some(DebugInfo) => debug_info = true,
             Some(PreprocessorArgument(_))
             | Some(PreprocessorArgumentPath(_))
@@ -1089,7 +1108,9 @@ pub fn parse_arguments(
                 // inside that directory, like the -Fd-less case below, so the
                 // program database cannot be tracked as a per-compilation
                 // artifact.
-                if p.as_os_str().to_string_lossy().ends_with(['\\', '/']) {
+                if p.as_os_str().is_empty()
+                    || p.as_os_str().to_string_lossy().ends_with(['\\', '/'])
+                {
                     cannot_cache!("shared pdb");
                 }
                 // Append the default .pdb prefix if none was given, like how MSVC does.
@@ -2609,6 +2630,62 @@ mod test {
     }
 
     #[test]
+    fn test_parse_arguments_output_colon() {
+        for parse in [parse_arguments, parse_arguments_clang] {
+            for (flag, obj) in [
+                ("/Fo:bar.obj", "bar.obj"),
+                ("-Fo:bar.obj", "bar.obj"),
+                ("/Fo:bar", "bar.obj"),
+                ("/Fo:out/", "out/foo.obj"),
+                ("/Fo:C:/out/bar.obj", "C:/out/bar.obj"),
+                ("/FoC:/out/bar.obj", "C:/out/bar.obj"),
+            ] {
+                let ParsedArguments {
+                    outputs,
+                    common_args,
+                    ..
+                } = match parse(ovec!["-c", "foo.c", flag]) {
+                    CompilerArguments::Ok(args) => args,
+                    o => panic!("Got unexpected parse result: {:?}", o),
+                };
+                assert_map_contains!(
+                    outputs,
+                    (
+                        "obj",
+                        ArtifactDescriptor {
+                            path: PathBuf::from(obj),
+                            optional: false
+                        }
+                    )
+                );
+                assert!(common_args.is_empty());
+            }
+
+            assert_eq!(
+                CompilerArguments::CannotCache("output to nul", None),
+                parse(ovec!["-c", "foo.c", "/Fo:nul"])
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_arguments_unusable_output() {
+        for parse in [parse_arguments, parse_arguments_clang] {
+            for args in [
+                ovec!["-c", "foo.c", "/Fo"],
+                ovec!["-c", "/Fo:", "foo.c"],
+                ovec!["-c", "foo.c", "/Fo::bar.obj"],
+                ovec!["-c", "foo.c", "-o", ":bar.obj"],
+            ] {
+                assert_eq!(
+                    CompilerArguments::CannotCache("unusable output path", None),
+                    parse(args)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_parse_arguments_pdb() {
         let args = ovec!["-c", "foo.c", "-Zi", "-Fdfoo.pdb", "-Fofoo.obj"];
         let ParsedArguments {
@@ -3716,6 +3793,42 @@ mod test {
             CompilerArguments::CannotCache("shared pdb", None),
             parse_arguments(ovec!["-c", "foo.c", "-ZI", "-Fofoo.obj"])
         );
+    }
+
+    #[test]
+    fn test_parse_arguments_pdb_colon() {
+        let a = match parse_arguments(ovec!["-c", "foo.c", "-Zi", "-Fd:foo.pdb", "-Fofoo.obj"]) {
+            CompilerArguments::Ok(a) => a,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_eq!(Path::new("foo.pdb"), a.outputs["pdb"].path);
+        assert_eq!(a.common_args, ovec!["-Zi", "-Fd:foo.pdb"]);
+    }
+
+    #[test]
+    fn test_parse_arguments_empty_pdb() {
+        assert_eq!(
+            CompilerArguments::CannotCache("shared pdb", None),
+            parse_arguments(ovec!["-c", "foo.c", "-Zi", "-Fd", "-Fofoo.obj"])
+        );
+        for args in [
+            ovec!["-c", "foo.c", "-Fd:", "-DX"],
+            ovec!["-c", "foo.c", "-Zi", "-Fd:", "-DX"],
+        ] {
+            assert_eq!(
+                CompilerArguments::CannotCache("bare -Fd:", None),
+                parse_arguments(args)
+            );
+        }
+
+        assert!(matches!(
+            parse_arguments(ovec!["-c", "foo.c", "-Fd", "-DX"]),
+            CompilerArguments::Ok(_)
+        ));
+        assert!(matches!(
+            parse_arguments_clang(ovec!["-c", "foo.c", "-Fd:", "-DX"]),
+            CompilerArguments::Ok(_)
+        ));
     }
 
     #[test]
