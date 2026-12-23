@@ -17,6 +17,7 @@ use blake3::Hasher as blake3_Hasher;
 use byteorder::{BigEndian, ByteOrder};
 use fs::File;
 use fs_err as fs;
+use memchr::memmem;
 use object::read::archive::ArchiveFile;
 use object::read::macho::{FatArch, MachOFatFile32, MachOFatFile64};
 use object::{Object as _, ObjectSection as _};
@@ -30,6 +31,7 @@ use std::io::prelude::*;
 use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
 use std::str;
+use std::sync::LazyLock;
 use std::time::Duration;
 use std::time::{self, SystemTime};
 
@@ -323,20 +325,50 @@ impl TimeMacroFinder {
     }
 
     fn find_macros(&self, buffer: &[u8]) {
-        // TODO
-        // This could be made more efficient, either by using a regex for all
-        // three patterns, or by doing some SIMD trickery like `ccache` does.
-        //
-        // `ccache` reads the file twice, so we might actually already be
-        // winning in most cases... though they have an inode cache.
-        // In any case, let's only improve this if it ends up being slow.
-        if memchr::memmem::find(buffer, b"__TIMESTAMP__").is_some() {
-            self.found_timestamp.set(true);
+        // `__TIME` starts both `__TIME__` and `__TIMESTAMP__`, so one pass
+        // finds both. Headers are scanned on every compilation that misses
+        // the digest cache, and each pass costs about half as much as hashing.
+        // Once one of them is found, only the other is looked for, so that a
+        // file using one of them a lot does not stop at each use.
+        static TIME_PREFIX: LazyLock<memmem::Finder<'static>> =
+            LazyLock::new(|| memmem::Finder::new(b"__TIME"));
+        static TIME: LazyLock<memmem::Finder<'static>> =
+            LazyLock::new(|| memmem::Finder::new(b"__TIME__"));
+        static TIMESTAMP: LazyLock<memmem::Finder<'static>> =
+            LazyLock::new(|| memmem::Finder::new(b"__TIMESTAMP__"));
+        static DATE: LazyLock<memmem::Finder<'static>> =
+            LazyLock::new(|| memmem::Finder::new(b"__DATE__"));
+
+        let mut rest = buffer;
+        loop {
+            match (self.found_time.get(), self.found_timestamp.get()) {
+                (true, true) => break,
+                (true, false) => {
+                    if TIMESTAMP.find(rest).is_some() {
+                        self.found_timestamp.set(true);
+                    }
+                    break;
+                }
+                (false, true) => {
+                    if TIME.find(rest).is_some() {
+                        self.found_time.set(true);
+                    }
+                    break;
+                }
+                (false, false) => {
+                    let Some(pos) = TIME_PREFIX.find(rest) else {
+                        break;
+                    };
+                    rest = &rest[pos + b"__TIME".len()..];
+                    if rest.starts_with(b"__") {
+                        self.found_time.set(true);
+                    } else if rest.starts_with(b"STAMP__") {
+                        self.found_timestamp.set(true);
+                    }
+                }
+            }
         }
-        if memchr::memmem::find(buffer, b"__TIME__").is_some() {
-            self.found_time.set(true);
-        }
-        if memchr::memmem::find(buffer, b"__DATE__").is_some() {
+        if !self.found_date.get() && DATE.find(buffer).is_some() {
             self.found_date.set(true);
         }
     }
@@ -433,6 +465,10 @@ pub async fn hash_all_archives(
             let mut m = Digest::new();
             let archive_file = File::open(&path)
                 .with_context(|| format!("Failed to open file for hashing: {:?}", path))?;
+            // SAFETY: the mapping is private and read-only, so we never see our
+            // own writes. Truncating the file while it is mapped would raise
+            // SIGBUS; these are toolchain archives, not files rewritten while
+            // a compile that uses them is hashing them.
             let archive_mmap =
                 unsafe { memmap2::MmapOptions::new().map_copy_read_only(&archive_file)? };
 
@@ -453,17 +489,17 @@ pub async fn hash_all_archives(
         })
     });
 
-    let mut hashes = futures::future::try_join_all(iter).await?;
-    if let Some(i) = hashes.iter().position(|res| res.is_err()) {
-        return Err(hashes.swap_remove(i).unwrap_err());
-    }
+    let hashes = futures::future::try_join_all(iter)
+        .await?
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
 
     trace!(
         "Hashed {} files in {}",
         count,
         fmt_duration_as_secs(&start.elapsed())
     );
-    Ok(hashes.into_iter().map(|res| res.unwrap()).collect())
+    Ok(hashes)
 }
 
 /// Calculate the digest of each `--extern` input in `files`. A dylib, which is how a proc-macro
@@ -830,6 +866,9 @@ pub fn wide_char_to_multi_byte(wide_char_str: &[u16]) -> std::io::Result<Vec<u8>
     if wide_char_str.is_empty() {
         return Ok(Vec::new());
     }
+    // SAFETY: the input pointer and length come from a live slice, the output
+    // buffer has the capacity the first call reported, and `set_len` only
+    // covers the bytes WideCharToMultiByte says it wrote.
     unsafe {
         // Get length of multibyte string
         let len = WideCharToMultiByte(
@@ -884,6 +923,9 @@ pub fn multi_byte_to_wide_char(
     if multi_byte_str.is_empty() {
         return Ok(vec![]);
     }
+    // SAFETY: the input pointer and length come from a live slice, the output
+    // buffer has the capacity the first call reported, and `set_len` only
+    // covers the characters MultiByteToWideChar says it wrote (0 on failure).
     unsafe {
         // Get length of UTF-16 string
         let len = MultiByteToWideChar(
@@ -1040,6 +1082,8 @@ fn close_inherited_fds(preserve: &[std::os::unix::io::RawFd]) {
     match victims {
         Some(fds) => {
             for fd in fds {
+                // SAFETY: called before anything else runs in the daemon, so no
+                // Rust object owns these inherited descriptors.
                 unsafe { libc::close(fd) };
             }
         }
@@ -1047,6 +1091,7 @@ fn close_inherited_fds(preserve: &[std::os::unix::io::RawFd]) {
         // range. Bounded by the soft limit rather than the hard one to keep
         // this from turning into a million syscalls.
         None => {
+            // SAFETY: sysconf has no preconditions.
             let max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
             let max = if max < 0 {
                 4096
@@ -1055,6 +1100,8 @@ fn close_inherited_fds(preserve: &[std::os::unix::io::RawFd]) {
             };
             for fd in (libc::STDERR_FILENO + 1)..max {
                 if !keep(fd) {
+                    // SAFETY: as above; closing an fd that isn't open is
+                    // harmless (EBADF).
                     unsafe { libc::close(fd) };
                 }
             }
@@ -1108,6 +1155,9 @@ pub fn daemonize_cleanup(preserve_fds: &[std::os::unix::io::RawFd]) -> Result<()
     // In order to assist with debugging crashes of the server we configure our
     // rlimit to allow runtime dumps and we also install a signal handler for
     // segfaults which at least prints out what just happened.
+    // SAFETY: this runs once, single-threaded, before the server starts, so
+    // nothing else touches the PREV_* statics; they are leaked so the handler
+    // can read them for the life of the process. A zeroed sigaction is valid.
     unsafe {
         match env::var("SCCACHE_ALLOW_CORE_DUMPS") {
             Ok(ref val) if val == "1" => {
@@ -1144,6 +1194,8 @@ pub fn daemonize_cleanup(preserve_fds: &[std::os::unix::io::RawFd]) -> Result<()
 
         impl Write for Stderr {
             fn write_str(&mut self, s: &str) -> Result {
+                // SAFETY: the pointer and length come from a live `&str`;
+                // write(2) is async-signal-safe.
                 unsafe {
                     let bytes = s.as_bytes();
                     libc::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len());
@@ -1152,6 +1204,8 @@ pub fn daemonize_cleanup(preserve_fds: &[std::os::unix::io::RawFd]) -> Result<()
             }
         }
 
+        // SAFETY: the PREV_* statics were set before the handler was installed
+        // and are never written again.
         unsafe {
             let _ = writeln!(Stderr, "signal {} received", signum);
 
@@ -1199,7 +1253,7 @@ pub(crate) fn new_reqwest_client_builder() -> reqwest::Result<reqwest::ClientBui
 /// Create a blocking reqwest client builder using the platform verifier, augmented with
 /// Mozilla roots when the verifier supports additional trust anchors.
 #[cfg(any_dist)]
-pub(crate) fn new_reqwest_blocking_builder() -> reqwest::Result<reqwest::blocking::ClientBuilder> {
+pub fn new_reqwest_blocking_builder() -> reqwest::Result<reqwest::blocking::ClientBuilder> {
     let builder = reqwest::blocking::Client::builder();
 
     // See `new_reqwest_client_builder`: Android cannot merge extra verifier roots.
@@ -1320,12 +1374,21 @@ pub fn num_cpus() -> usize {
 /// Only paths that start with one of the basedirs are modified. The paths are expected to be
 /// in the format found in preprocessor output (e.g., `# 1 "/path/to/file"`).
 pub fn strip_basedirs<'a>(preprocessor_output: &'a [u8], basedirs: &[Vec<u8>]) -> Cow<'a, [u8]> {
+    replace_basedirs(preprocessor_output, basedirs, b"")
+}
+
+/// Like [`strip_basedirs`], but put `replacement` where each basedir was.
+pub fn replace_basedirs<'a>(
+    preprocessor_output: &'a [u8],
+    basedirs: &[Vec<u8>],
+    replacement: &[u8],
+) -> Cow<'a, [u8]> {
     if basedirs.is_empty() || preprocessor_output.is_empty() {
         return Cow::Borrowed(preprocessor_output);
     }
 
     trace!(
-        "Stripping basedirs from preprocessor output with length {}",
+        "Replacing basedirs in output with length {}",
         preprocessor_output.len(),
     );
 
@@ -1405,8 +1468,9 @@ pub fn strip_basedirs<'a>(preprocessor_output: &'a [u8], basedirs: &[Vec<u8>]) -
     for (match_pos, match_len) in filtered_matches {
         // Copy everything before the match
         result.extend_from_slice(&preprocessor_output[current_pos..match_pos]);
-        // Replace the basedir is removed completely, including trailing slash (it is expected, see
+        // The basedir is replaced including its trailing slash (it is expected, see
         // Config::basedir)
+        result.extend_from_slice(replacement);
         current_pos = match_pos + match_len;
     }
 
@@ -1433,26 +1497,11 @@ pub fn basedir_prefix_len(path: &[u8], basedirs: &[Vec<u8>]) -> Option<usize> {
     #[cfg(target_os = "windows")]
     let haystack: &[u8] = &normalized;
 
-    let len = basedirs
+    basedirs
         .iter()
-        .filter(|basedir| haystack.starts_with(basedir))
+        .filter(|basedir| basedir.ends_with(b"/") && haystack.starts_with(basedir))
         .map(|basedir| basedir.len())
-        .max()?;
-    unnormalized_len(path, haystack, len)
-}
-
-/// The length of the prefix of `path` that normalizes to `normalized[..len]`,
-/// which ends in a separator. Lowercasing can change the byte length of a
-/// non-ASCII character, but normalizing neither adds nor removes separators,
-/// so count those.
-fn unnormalized_len(path: &[u8], normalized: &[u8], len: usize) -> Option<usize> {
-    let is_separator = |b: &u8| matches!(b, b'/' | b'\\');
-    let separators = normalized[..len].iter().filter(|b| is_separator(b)).count();
-    path.iter()
-        .enumerate()
-        .filter(|(_, b)| is_separator(b))
-        .nth(separators.checked_sub(1)?)
-        .map(|(i, _)| i + 1)
+        .max()
 }
 
 /// Strip the base directories from a single compiler argument, for hashing.
@@ -1668,8 +1717,11 @@ pub fn normalize_win_path(path: &[u8]) -> Vec<u8> {
         // Validate and decode the UTF-8 sequence
         match std::str::from_utf8(&path[i..i + char_len]) {
             Ok(s) => {
-                // Valid UTF-8, lowercase it
-                result.extend_from_slice(s.to_lowercase().as_bytes());
+                // Valid UTF-8, lowercase it. Callers use offsets in the result to cut the
+                // original, so keep a character whose lowercase form has another length.
+                let lower = s.to_lowercase();
+                let s = if lower.len() == s.len() { &lower } else { s };
+                result.extend_from_slice(s.as_bytes());
                 i += char_len;
             }
             Err(_) => {
@@ -1759,6 +1811,16 @@ pub fn resolve_compiler_avoiding_wrapper(
 
     // No valid match found, return the original
     executable.to_path_buf()
+}
+
+/// Creates a named pipe at `path`, for tests of code that must not block on a FIFO.
+#[cfg(all(test, unix))]
+pub(crate) fn make_fifo(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_path` is a valid NUL-terminated string for the duration of the call.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
 }
 
 #[cfg(test)]
@@ -1861,6 +1923,23 @@ mod tests {
             .unwrap();
         assert_eq!(hashes[0], hashes[1]);
         assert_ne!(hashes[0], hashes[2]);
+    }
+
+    #[test]
+    fn test_hash_all_archives_reports_unreadable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good.lib");
+        std::fs::write(&good, coff_archive(&[("foo.obj/", b"code")])).unwrap();
+        let missing = dir.path().join("missing.lib");
+
+        let runtime = single_threaded_runtime();
+        let err = runtime
+            .block_on(hash_all_archives(&[good, missing], runtime.handle()))
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("missing.lib"),
+            "the error should name the file that failed: {err:#}"
+        );
     }
 
     #[test]
@@ -2577,8 +2656,8 @@ mod tests {
         // Test with Turkish İ (special case)
         let input = "C:\\İstanbul\\DİREKTÖRY".as_bytes();
         let normalized = super::normalize_win_path(input);
-        // Turkish İ lowercases to i with dot
-        let expected = "c:/i\u{307}stanbul/di\u{307}rektöry".as_bytes();
+        // Turkish İ is kept, because its lowercase form is one byte longer
+        let expected = "c:/İstanbul/dİrektöry".as_bytes();
         assert_eq!(normalized, expected);
     }
 
@@ -2622,28 +2701,32 @@ mod tests {
     }
 
     #[test]
-    fn test_unnormalized_len_with_lowercase_of_different_length() {
-        // KELVIN SIGN lowercases to an ASCII 'k', and LATIN CAPITAL LETTER I
-        // WITH DOT ABOVE to two characters, three bytes in all.
-        for dir in ["C:\\\u{212A}\\", "C:\\\u{130}\\"] {
-            let path = format!("{dir}include\\x.h");
-            let normalized = super::normalize_win_path(path.as_bytes());
-            let basedir = super::normalize_win_path(dir.as_bytes());
-            assert!(normalized.starts_with(&basedir));
-            assert_ne!(basedir.len(), dir.len());
-            assert_eq!(
-                super::unnormalized_len(path.as_bytes(), &normalized, basedir.len()),
-                Some(dir.len())
-            );
-        }
-    }
-
-    #[test]
     fn test_basedir_prefix_len_without_trailing_separator() {
         assert_eq!(
             super::basedir_prefix_len(b"project/x.h", &[b"project".to_vec()]),
             None
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_strip_basedir_windows_lowercase_length_change() {
+        let basedir = b"c:/proj/".to_vec();
+        // The lowercase form of U+212A is shorter, the one of U+0130 is longer.
+        for c in ["\u{212A}", "\u{0130}"] {
+            let input = format!("\"{c}\"; int v = 1; \"C:/proj/a.c\"");
+            let expected = format!("\"{c}\"; int v = 1; \"a.c\"");
+            assert_eq!(
+                &*super::strip_basedirs(input.as_bytes(), std::slice::from_ref(&basedir)),
+                expected.as_bytes()
+            );
+            let arg = format!("-D{c}=C:\\proj\\a.c");
+            let expected = format!("-D{c}=a.c");
+            assert_eq!(
+                &*super::strip_basedirs_from_arg(arg.as_bytes(), std::slice::from_ref(&basedir)),
+                expected.as_bytes()
+            );
+        }
     }
 
     #[test]

@@ -62,9 +62,13 @@ impl IpcStorage {
 
     async fn rpc(&self, req: Request) -> Result<Response> {
         let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || conn.lock().unwrap().request(req))
-            .await
-            .context("spawn_blocking panicked")?
+        tokio::task::spawn_blocking(move || {
+            conn.lock()
+                .expect("server connection lock poisoned")
+                .request(req)
+        })
+        .await
+        .context("spawn_blocking panicked")?
     }
 }
 

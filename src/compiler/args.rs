@@ -482,7 +482,7 @@ impl<T: ArgumentValue> ArgInfo<T> {
         }
     }
 
-    fn flag_str(&self) -> &'static str {
+    pub fn flag_str(&self) -> &'static str {
         match self {
             &ArgInfo::Flag(s, _) | &ArgInfo::TakeArg(s, _, _) => s,
         }

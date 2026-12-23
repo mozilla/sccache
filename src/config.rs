@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use crate::cache::CacheMode;
-use crate::util::env_var_name_matches;
 #[cfg(target_os = "windows")]
 use crate::util::normalize_win_path;
 use directories::ProjectDirs;
@@ -29,7 +28,6 @@ use serde::{
 use serial_test::serial;
 use std::borrow::Cow;
 use std::env;
-use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -164,6 +162,19 @@ where
     D: Deserializer<'de>,
 {
     deserializer.deserialize_any(StringOrU64Visitor)
+}
+
+/// Like `deserialize_size_from_str`, for optional fields. An explicit null (as
+/// JSON configs emit for `None`) is `None`.
+fn deserialize_opt_size_from_str<'de, D>(deserializer: D) -> StdResult<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct Size(#[serde(deserialize_with = "deserialize_size_from_str")] u64);
+
+    Ok(Option::<Size>::deserialize(deserializer)?.map(|Size(size)| size))
 }
 
 pub fn parse_size(val: &str) -> Option<u64> {
@@ -638,7 +649,7 @@ impl CacheConfigs {
             .or_else(|| redis.map(CacheType::Redis))
             .or_else(|| memcached.map(CacheType::Memcached))
             .or_else(|| gcs.map(CacheType::GCS))
-            .or_else(|| gha.map(CacheType::GHA))
+            .or_else(|| gha.filter(|gha| gha.enabled).map(CacheType::GHA))
             .or_else(|| azure.map(CacheType::Azure))
             .or_else(|| webdav.map(CacheType::Webdav))
             .or_else(|| oss.map(CacheType::OSS))
@@ -663,7 +674,11 @@ impl CacheConfigs {
             #[cfg(feature = "gcs")]
             "gcs" => Ok(self.gcs.clone().map(CacheType::GCS)),
             #[cfg(feature = "gha")]
-            "gha" => Ok(self.gha.clone().map(CacheType::GHA)),
+            "gha" => Ok(self
+                .gha
+                .clone()
+                .filter(|gha| gha.enabled)
+                .map(CacheType::GHA)),
             #[cfg(feature = "azure")]
             "azure" => Ok(self.azure.clone().map(CacheType::Azure)),
             #[cfg(feature = "webdav")]
@@ -858,6 +873,8 @@ pub struct FileConfig {
     pub cache: CacheConfigs,
     pub dist: DistConfig,
     pub server_startup_timeout_ms: Option<u64>,
+    #[serde(deserialize_with = "deserialize_opt_size_from_str")]
+    pub error_log_max_size: Option<u64>,
     /// Base directories to strip from paths for cache key computation.
     pub basedirs: Vec<String>,
     pub client_side_mode: bool,
@@ -903,6 +920,7 @@ pub struct EnvConfig {
     basedirs: Option<Vec<String>>,
     dist_cache_dir: Option<PathBuf>,
     client_side_mode: Option<bool>,
+    error_log_max_size: Option<u64>,
 }
 
 fn string_from_env_var(env_var_name: &str) -> Option<String> {
@@ -941,15 +959,36 @@ where
         .into()
 }
 
+pub(crate) fn parse_bool(value: &str) -> Option<bool> {
+    match value.to_lowercase().as_str() {
+        "true" | "on" | "1" => Some(true),
+        "false" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 fn bool_from_env_var(env_var_name: &str) -> Result<Option<bool>> {
     string_from_env_var(env_var_name)
-        .map(|value| match value.to_lowercase().as_str() {
-            "true" | "on" | "1" => Ok(true),
-            "false" | "off" | "0" => Ok(false),
-            _ => bail!(
+        .map(|value| match parse_bool(&value) {
+            Some(value) => Ok(value),
+            None => bail!(
                 "{} must be 'true', 'on', '1', 'false', 'off' or '0'.",
                 env_var_name
             ),
+        })
+        .transpose()
+}
+
+fn size_from_env_var(env_var_name: &str) -> Result<Option<u64>> {
+    string_from_env_var(env_var_name)
+        .map(|value| {
+            parse_size(&value).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{} must be a byte count or a size with a K/M/G/T suffix (like '20G'), got '{}'.",
+                    env_var_name,
+                    value
+                )
+            })
         })
         .transpose()
 }
@@ -1129,24 +1168,18 @@ fn config_from_env() -> Result<EnvConfig> {
     // ======= GHA =======
     let gha_rw_mode: CacheModeConfig =
         cache_mode_from_env_var("SCCACHE_GHA_RW_MODE").unwrap_or(CacheModeConfig::ReadWrite);
-    let gha = if let Some(version) = string_from_env_var("SCCACHE_GHA_VERSION") {
-        // If SCCACHE_GHA_VERSION has been set, we don't need to check
-        // SCCACHE_GHA_ENABLED's value anymore.
-        Some(GHACacheConfig {
-            enabled: true,
-            version,
+    // A version alone enables the cache. An explicit SCCACHE_GHA_ENABLED=false
+    // still yields a (disabled) config, so that it also overrides [cache.gha].
+    let gha = match (
+        bool_from_env_var("SCCACHE_GHA_ENABLED")?,
+        string_from_env_var("SCCACHE_GHA_VERSION"),
+    ) {
+        (None, None) => None,
+        (enabled, version) => Some(GHACacheConfig {
+            enabled: enabled.unwrap_or(true),
+            version: version.unwrap_or_default(),
             rw_mode: gha_rw_mode,
-        })
-    } else if bool_from_env_var("SCCACHE_GHA_ENABLED")?.unwrap_or(false) {
-        // If only SCCACHE_GHA_ENABLED has been set to the true value, enable with
-        // default version.
-        Some(GHACacheConfig {
-            enabled: true,
-            version: String::new(),
-            rw_mode: gha_rw_mode,
-        })
-    } else {
-        None
+        }),
     };
 
     // ======= Azure =======
@@ -1343,6 +1376,7 @@ fn config_from_env() -> Result<EnvConfig> {
 
     let dist_cache_dir = env::var_os("SCCACHE_DIST_CLIENT_CACHE_DIR").map(PathBuf::from);
     let client_side_mode = bool_from_env_var("SCCACHE_CLIENT_SIDE")?;
+    let error_log_max_size = size_from_env_var("SCCACHE_ERROR_LOG_MAX_SIZE")?;
 
     Ok(EnvConfig {
         cache,
@@ -1350,11 +1384,12 @@ fn config_from_env() -> Result<EnvConfig> {
         basedirs,
         dist_cache_dir,
         client_side_mode,
+        error_log_max_size,
     })
 }
 
 /// Split a `SCCACHE_BASEDIRS` value on `;` on Windows and `:` elsewhere, like `PATH`.
-fn split_basedirs(value: &str) -> Vec<String> {
+pub(crate) fn split_basedirs(value: &str) -> Vec<String> {
     #[cfg(target_os = "windows")]
     let split_symbol = ';';
     #[cfg(not(target_os = "windows"))]
@@ -1369,7 +1404,7 @@ fn split_basedirs(value: &str) -> Vec<String> {
 /// Normalize basedirs into the form `strip_basedirs` matches against: absolute,
 /// without `.` and `..`, with a trailing `/`, and on Windows with forward slashes
 /// and lowercase.
-fn normalize_basedirs(raw: Vec<String>) -> Result<Vec<Vec<u8>>> {
+pub(crate) fn normalize_basedirs(raw: Vec<String>) -> Result<Vec<Vec<u8>>> {
     let mut basedirs = Vec::with_capacity(raw.len());
     for d in raw {
         let p = Utf8TypedPathBuf::from(d);
@@ -1388,42 +1423,14 @@ fn normalize_basedirs(raw: Vec<String>) -> Result<Vec<Vec<u8>>> {
     Ok(basedirs)
 }
 
-fn basedirs_display(basedirs: &[Vec<u8>]) -> Vec<Cow<'_, str>> {
+pub(crate) fn basedirs_display(basedirs: &[Vec<u8>]) -> Vec<Cow<'_, str>> {
     basedirs
         .iter()
         .map(|b| String::from_utf8_lossy(b))
         .collect()
 }
 
-/// The basedirs for one compile: `SCCACHE_BASEDIRS` from its environment when set,
-/// else the configured ones. An invalid value is ignored.
-pub fn compile_basedirs<'a>(
-    env_vars: &[(OsString, OsString)],
-    configured: &'a [Vec<u8>],
-) -> Cow<'a, [Vec<u8>]> {
-    const VAR: &str = "SCCACHE_BASEDIRS";
-    let Some((_, value)) = env_vars.iter().find(|(k, _)| env_var_name_matches(k, VAR)) else {
-        return Cow::Borrowed(configured);
-    };
-    let Some(value) = value.to_str() else {
-        warn!("Ignoring {VAR}: not valid UTF-8: {value:?}");
-        return Cow::Borrowed(configured);
-    };
-    match normalize_basedirs(split_basedirs(value)) {
-        Ok(basedirs) if basedirs == configured => Cow::Borrowed(configured),
-        Ok(basedirs) => {
-            debug!(
-                "Using basedirs from the compile environment: {:?}",
-                basedirs_display(&basedirs)
-            );
-            Cow::Owned(basedirs)
-        }
-        Err(e) => {
-            warn!("Ignoring {VAR}={value:?}: {e}");
-            Cow::Borrowed(configured)
-        }
-    }
-}
+pub const BASEDIRS_GIT_ROOT_VAR: &str = "SCCACHE_BASEDIRS_GIT_ROOT";
 
 // The directories crate changed the location of `config_dir` on macos in version 3,
 // so we also check the config in `preference_dir` (new in that version), which
@@ -1455,6 +1462,7 @@ pub struct Config {
     pub fallback_cache: DiskCacheConfig,
     pub dist: DistConfig,
     pub server_startup_timeout: Option<std::time::Duration>,
+    pub error_log_max_size: Option<u64>,
     pub skip_cache_check: bool,
     /// Base directory (or directories) to strip from paths for cache key computation.
     /// Similar to ccache's CCACHE_BASEDIR.
@@ -1484,6 +1492,7 @@ impl Config {
             cache,
             mut dist,
             server_startup_timeout_ms,
+            error_log_max_size: file_error_log_max_size,
             basedirs: file_basedirs,
             client_side_mode: file_client_side_mode,
         } = file_conf;
@@ -1498,6 +1507,7 @@ impl Config {
             basedirs: env_basedirs,
             dist_cache_dir: env_dist_cache_dir,
             client_side_mode: env_client_side_mode,
+            error_log_max_size: env_error_log_max_size,
         } = env_conf;
         conf_caches.merge(cache);
 
@@ -1509,6 +1519,8 @@ impl Config {
             };
             gcs.fallback = Some(fallback);
         }
+
+        let error_log_max_size = env_error_log_max_size.or(file_error_log_max_size);
 
         if let Some(cache_dir) = env_dist_cache_dir {
             dist.cache_dir = cache_dir;
@@ -1545,6 +1557,7 @@ impl Config {
             fallback_cache,
             dist,
             server_startup_timeout,
+            error_log_max_size,
             skip_cache_check: false,
             basedirs,
             client_side_mode,
@@ -1571,7 +1584,7 @@ pub struct CachedConfig(());
 
 impl CachedConfig {
     pub fn load() -> Result<Self> {
-        let mut cached_file_config = CACHED_CONFIG.lock().unwrap();
+        let mut cached_file_config = CACHED_CONFIG.lock().expect("cached config lock poisoned");
 
         if cached_file_config.is_none() {
             let cfg = Self::load_file_config().context("Unable to initialise cached config")?;
@@ -1581,20 +1594,24 @@ impl CachedConfig {
     }
     pub fn reload() -> Result<Self> {
         {
-            let mut cached_file_config = CACHED_CONFIG.lock().unwrap();
+            let mut cached_file_config = CACHED_CONFIG.lock().expect("cached config lock poisoned");
             *cached_file_config = None;
         };
         Self::load()
     }
     pub fn with<F: FnOnce(&CachedFileConfig) -> T, T>(&self, f: F) -> T {
-        let cached_file_config = CACHED_CONFIG.lock().unwrap();
-        let cached_file_config = cached_file_config.as_ref().unwrap();
+        let cached_file_config = CACHED_CONFIG.lock().expect("cached config lock poisoned");
+        let cached_file_config = cached_file_config
+            .as_ref()
+            .expect("a CachedConfig only exists once load() has filled the cache");
 
         f(cached_file_config)
     }
     pub fn with_mut<F: FnOnce(&mut CachedFileConfig)>(&self, f: F) -> Result<()> {
-        let mut cached_file_config = CACHED_CONFIG.lock().unwrap();
-        let cached_file_config = cached_file_config.as_mut().unwrap();
+        let mut cached_file_config = CACHED_CONFIG.lock().expect("cached config lock poisoned");
+        let cached_file_config = cached_file_config
+            .as_mut()
+            .expect("a CachedConfig only exists once load() has filled the cache");
 
         let mut new_config = cached_file_config.clone();
         f(&mut new_config);
@@ -1631,8 +1648,8 @@ impl CachedConfig {
     fn save_file_config(c: &CachedFileConfig) -> Result<()> {
         let file_conf_path = &*CACHED_CONFIG_PATH;
         let mut file = File::create(file_conf_path).context("Could not open config for writing")?;
-        file.write_all(toml::to_string(c).unwrap().as_bytes())
-            .map_err(Into::into)
+        let content = toml::to_string(c).context("Could not serialize cached config")?;
+        file.write_all(content.as_bytes()).map_err(Into::into)
     }
 }
 
@@ -2246,61 +2263,6 @@ fn test_cache_mode_from_env_var() {
 
         assert_eq!(cache_mode, info.expected_cache_mode);
     }
-}
-
-#[test]
-fn test_compile_basedirs() {
-    #[cfg(not(target_os = "windows"))]
-    let (value, expected, relative) = (
-        "/env/a:/env/./b/:/env/a",
-        vec![b"/env/a/".to_vec(), b"/env/b/".to_vec()],
-        "/env/a:relative",
-    );
-    #[cfg(target_os = "windows")]
-    let (value, expected, relative) = (
-        "C:\\Env\\A;c:/env/./b/;c:/env/a",
-        vec![b"c:/env/a/".to_vec(), b"c:/env/b/".to_vec()],
-        "c:/env/a;relative",
-    );
-    let configured = normalize_basedirs(split_basedirs(if cfg!(windows) {
-        "c:/conf"
-    } else {
-        "/conf"
-    }))
-    .unwrap();
-    let env = |k: &str, v: &str| vec![(OsString::from(k), OsString::from(v))];
-
-    assert_eq!(compile_basedirs(&[], &configured), configured.as_slice());
-    assert_eq!(
-        compile_basedirs(&env("SCCACHE_BASEDIRS", value), &configured),
-        expected.as_slice()
-    );
-    assert!(compile_basedirs(&env("SCCACHE_BASEDIRS", ""), &configured).is_empty());
-    assert_eq!(
-        compile_basedirs(&env("SCCACHE_BASEDIRS", relative), &configured),
-        configured.as_slice()
-    );
-
-    let lowercase = compile_basedirs(&env("sccache_basedirs", value), &configured);
-    #[cfg(windows)]
-    assert_eq!(lowercase, expected.as_slice());
-    #[cfg(not(windows))]
-    assert_eq!(lowercase, configured.as_slice());
-
-    #[cfg(unix)]
-    let invalid = {
-        use std::os::unix::ffi::OsStringExt;
-        OsString::from_vec(vec![0xff])
-    };
-    #[cfg(windows)]
-    let invalid = {
-        use std::os::windows::ffi::OsStringExt;
-        OsString::from_wide(&[0xd800])
-    };
-    assert_eq!(
-        compile_basedirs(&[("SCCACHE_BASEDIRS".into(), invalid)], &configured),
-        configured.as_slice()
-    );
 }
 
 #[test]
@@ -3058,9 +3020,75 @@ fn test_gcs_fallback_requires_a_bucket() {
 }
 
 #[test]
+fn test_size_from_env_var() {
+    let var_name = "TEST_SCCACHE_ERROR_LOG_MAX_SIZE";
+    for (value, expected) in [
+        (None, Ok(None)),
+        (Some(""), Ok(None)),
+        (Some("4096"), Ok(Some(4096))),
+        (Some("2K"), Ok(Some(2048))),
+        (Some("10m"), Ok(Some(10 * 1024 * 1024))),
+        (Some("bogus"), Err(())),
+        (Some("-1"), Err(())),
+    ] {
+        let parsed = temp_env::with_var(var_name, value, || size_from_env_var(var_name));
+        assert_eq!(parsed.map_err(|_| ()), expected, "value: {value:?}");
+    }
+}
+
+#[test]
+fn error_log_max_size_env_overrides_file() {
+    let env_conf = |error_log_max_size| EnvConfig {
+        error_log_max_size,
+        ..Default::default()
+    };
+    let file_conf = |error_log_max_size| FileConfig {
+        error_log_max_size,
+        ..Default::default()
+    };
+
+    let merged = |env, file| {
+        Config::from_env_and_file_configs(env_conf(env), file_conf(file))
+            .unwrap()
+            .error_log_max_size
+    };
+    assert_eq!(merged(None, None), None);
+    assert_eq!(merged(None, Some(1)), Some(1));
+    assert_eq!(merged(Some(2), None), Some(2));
+    assert_eq!(merged(Some(2), Some(1)), Some(2));
+}
+
+#[test]
+fn error_log_max_size_parse() {
+    let conf: FileConfig = toml::from_str("error_log_max_size = 4096").unwrap();
+    assert_eq!(conf.error_log_max_size, Some(4096));
+
+    let conf: FileConfig = toml::from_str(r#"error_log_max_size = "2K""#).unwrap();
+    assert_eq!(conf.error_log_max_size, Some(2048));
+
+    let conf: FileConfig = toml::from_str("").unwrap();
+    assert_eq!(conf.error_log_max_size, None);
+
+    assert!(toml::from_str::<FileConfig>(r#"error_log_max_size = "bogus""#).is_err());
+    assert!(toml::from_str::<FileConfig>("error_log_max_size = -1").is_err());
+
+    // JSON configs (as written by the test harness) emit `null` for `None`.
+    let conf: FileConfig = serde_json::from_str(r#"{"error_log_max_size": null}"#).unwrap();
+    assert_eq!(conf.error_log_max_size, None);
+    let conf: FileConfig = serde_json::from_str(r#"{"error_log_max_size": "10M"}"#).unwrap();
+    assert_eq!(conf.error_log_max_size, Some(10 * 1024 * 1024));
+
+    // A default config must survive a JSON round trip.
+    let json = serde_json::to_string(&FileConfig::default()).unwrap();
+    let conf: FileConfig = serde_json::from_str(&json).unwrap();
+    assert_eq!(conf, FileConfig::default());
+}
+
+#[test]
 fn full_toml_parse() {
     const CONFIG_STR: &str = r#"
 server_startup_timeout_ms = 10000
+error_log_max_size = "10M"
 
 [dist]
 # where to find the scheduler
@@ -3257,6 +3285,7 @@ key_prefix = "cosprefix"
                 rewrite_includes_only: false,
             },
             server_startup_timeout_ms: Some(10000),
+            error_log_max_size: Some(10 * 1024 * 1024),
             basedirs: vec![],
             client_side_mode: false,
         }
@@ -3693,6 +3722,90 @@ fn test_cache_type_by_name_cos() {
         configs.cache_type_by_name("COS").unwrap(),
         Some(CacheType::COS(cos))
     );
+}
+
+#[test]
+#[serial(config_from_env)]
+fn test_gha_from_env() {
+    let gha = |enabled: Option<&str>, version: Option<&str>| {
+        temp_env::with_vars(
+            [
+                ("SCCACHE_GHA_ENABLED", enabled),
+                ("SCCACHE_GHA_VERSION", version),
+            ],
+            || config_from_env().unwrap().cache.gha,
+        )
+    };
+    let config = |enabled: bool, version: &str| {
+        Some(GHACacheConfig {
+            enabled,
+            version: version.to_owned(),
+            rw_mode: CacheModeConfig::ReadWrite,
+        })
+    };
+
+    assert_eq!(gha(None, None), None);
+    assert_eq!(gha(Some("on"), None), config(true, ""));
+    assert_eq!(gha(None, Some("v1")), config(true, "v1"));
+    assert_eq!(gha(Some("true"), Some("v1")), config(true, "v1"));
+    assert_eq!(gha(Some("false"), Some("v1")), config(false, "v1"));
+    assert_eq!(gha(Some("off"), None), config(false, ""));
+}
+
+#[test]
+#[serial(config_from_env)]
+fn test_gha_disabled_from_env_overrides_file() {
+    let file_conf = || FileConfig {
+        cache: CacheConfigs {
+            gha: Some(GHACacheConfig {
+                enabled: true,
+                version: "file".to_owned(),
+                rw_mode: CacheModeConfig::ReadWrite,
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let cache = |enabled: Option<&str>| {
+        temp_env::with_vars(
+            [
+                ("SCCACHE_GHA_ENABLED", enabled),
+                ("SCCACHE_GHA_VERSION", Some("v1")),
+            ],
+            || {
+                Config::from_env_and_file_configs(config_from_env().unwrap(), file_conf())
+                    .unwrap()
+                    .cache
+            },
+        )
+    };
+
+    assert!(matches!(cache(None), Some(CacheType::GHA(_))));
+    assert_eq!(cache(Some("false")), None);
+}
+
+#[test]
+#[cfg(all(feature = "gha", feature = "cos"))]
+fn test_gha_disabled_in_file() {
+    let cos = COSCacheConfig {
+        bucket: "name".to_owned(),
+        endpoint: None,
+        key_prefix: String::new(),
+        rw_mode: CacheModeConfig::ReadWrite,
+    };
+    let config_str = r#"
+[cache.gha]
+enabled = false
+version = "sccache"
+
+[cache.cos]
+bucket = "name"
+"#;
+    let file_config: FileConfig = toml::from_str(config_str).expect("Is valid toml");
+    let configs = file_config.cache;
+
+    assert_eq!(configs.cache_type_by_name("gha").unwrap(), None);
+    assert_eq!(configs.into_fallback().0, Some(CacheType::COS(cos)));
 }
 
 #[test]

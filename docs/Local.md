@@ -53,7 +53,11 @@ paths in them become part of the hash, so builds in different directories genera
 When [`basedirs`](Configuration.md) is set, headers under a base directory are cached under the path suffix excluding
 the base, so that multiple checkouts that differ only by the base share a cache entry. A single translation unit uses
 at most one base directory: the one containing the input file, or the working directory. Headers under other basedirs
-are not shared.
+are not shared. The dependency file (`-MD`, `-MMD`) is stored with that base directory left out and gets the base
+directory of the checkout restoring it, so it names that checkout's files. A base directory that make would have to
+escape in a dependency file, such as one containing a space, `#` or `$`, is not left out, and the dependency file keeps
+naming the checkout that stored it. A checkout with such a base directory compiles instead of restoring a dependency file
+another checkout stored.
 
 Configuration options and their default values:
 

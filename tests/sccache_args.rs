@@ -64,6 +64,25 @@ fn test_server_conn_failure_errors() -> Result<()> {
     Ok(())
 }
 
+// An unusable socket setting fails instead of falling back, even when server errors are
+// otherwise ignored.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn test_invalid_uds_is_reported() -> Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    for args in [&["--start-server"][..], &["rustc", "--version"]] {
+        sccache_command()
+            .args(args)
+            .env("SCCACHE_DIR", tempdir.path())
+            .env("SCCACHE_SERVER_UDS", r"\x00bad\xZZ")
+            .env("SCCACHE_IGNORE_SERVER_IO_ERROR", "1")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("invalid SCCACHE_SERVER_UDS"));
+    }
+    Ok(())
+}
+
 #[test]
 #[cfg(feature = "gcs")]
 fn test_gcp_arg_check() -> Result<()> {

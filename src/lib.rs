@@ -41,6 +41,7 @@ mod compiler;
 pub mod config;
 pub mod dist;
 mod dtlto;
+mod git;
 mod jobserver;
 pub mod lru_disk_cache;
 mod mock_command;
@@ -137,7 +138,7 @@ fn init_logging(command: &cmdline::Command) -> anyhow::Result<()> {
         if matches!(command, cmdline::Command::Compile { .. })
             && env::var("SCCACHE_ERROR_LOG").is_ok_and(|path| !path.is_empty())
         {
-            let file = commands::create_error_log()?;
+            let (file, _) = commands::create_error_log()?;
             builder.target(env_logger::Target::Pipe(Box::new(file)));
         }
 

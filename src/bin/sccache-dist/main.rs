@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
 use std::env;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -122,17 +122,16 @@ fn create_jwt_server_token(
     jwt::encode(header, &ServerJwt { exp: 0, server_id }, &key).map_err(Into::into)
 }
 fn dangerous_insecure_extract_jwt_server_token(server_token: &str) -> Result<ServerId> {
-    let validation = {
-        let mut validation = jwt::Validation::default();
-        validation.validate_exp = false;
-        validation.validate_nbf = false;
-        validation.insecure_disable_signature_validation();
-        validation
-    };
-    let dummy_key = jwt::DecodingKey::from_secret(b"secret");
-    jwt::decode::<ServerJwt>(server_token, &dummy_key, &validation)
+    jwt::dangerous::insecure_decode::<ServerJwt>(server_token)
         .map(|res| res.claims.server_id)
         .map_err(Into::into)
+}
+fn jwt_server_token_validation() -> jwt::Validation {
+    let mut validation = jwt::Validation::new(jwt::Algorithm::HS256);
+    validation.leeway = 0;
+    validation.validate_exp = false;
+    validation.validate_nbf = false;
+    validation
 }
 fn check_jwt_server_token(
     server_token: &str,
@@ -202,13 +201,7 @@ fn run(command: Command) -> Result<i32> {
                         if secret_key.len() != 256 / 8 {
                             bail!("Size of secret key incorrect")
                         }
-                        let validation = {
-                            let mut validation = jwt::Validation::new(jwt::Algorithm::HS256);
-                            validation.leeway = 0;
-                            validation.validate_exp = false;
-                            validation.validate_nbf = false;
-                            validation
-                        };
+                        let validation = jwt_server_token_validation();
                         Box::new(move |server_token| {
                             check_jwt_server_token(server_token, &secret_key, &validation)
                         })
@@ -258,6 +251,7 @@ fn run(command: Command) -> Result<i32> {
                 scheduler_auth,
                 toolchain_cache_size,
             } = config;
+            let cache_dir = private_cache_dir(&cache_dir)?;
             let builder: Box<dyn dist::BuilderIncoming> = match builder {
                 #[cfg(not(target_os = "freebsd"))]
                 server_config::BuilderType::Docker => {
@@ -268,7 +262,7 @@ fn run(command: Command) -> Result<i32> {
                     bwrap_path,
                     build_dir,
                 } => Box::new(
-                    build::OverlayBuilder::new(bwrap_path, build_dir)
+                    build::OverlayBuilder::new(bwrap_path, safe_parent("build_dir", &build_dir)?)
                         .context("Overlay builder failed to start")?,
                 ),
                 #[cfg(target_os = "freebsd")]
@@ -472,7 +466,7 @@ impl SchedulerIncoming for Scheduler {
     ) -> Result<AllocJobResult> {
         let (job_id, server_id, auth) = {
             // LOCKS
-            let mut servers = self.servers.lock().unwrap();
+            let mut servers = self.servers.lock().expect("servers lock poisoned");
 
             let res = {
                 let mut best = None;
@@ -566,7 +560,7 @@ impl SchedulerIncoming for Scheduler {
             .do_assign_job(server_id, job_id, tc, auth.clone())
             .with_context(|| {
                 // LOCKS
-                let mut servers = self.servers.lock().unwrap();
+                let mut servers = self.servers.lock().expect("servers lock poisoned");
                 if let Some(entry) = servers.get_mut(&server_id) {
                     entry.last_error = Some(Instant::now());
                     entry.jobs_unclaimed.remove(&job_id);
@@ -581,8 +575,8 @@ impl SchedulerIncoming for Scheduler {
             })?;
         {
             // LOCKS
-            let mut jobs = self.jobs.lock().unwrap();
-            let servers = self.servers.lock().unwrap();
+            let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
+            let servers = self.servers.lock().expect("servers lock poisoned");
 
             if !servers
                 .get(&server_id)
@@ -628,8 +622,8 @@ impl SchedulerIncoming for Scheduler {
         }
 
         // LOCKS
-        let mut jobs = self.jobs.lock().unwrap();
-        let mut servers = self.servers.lock().unwrap();
+        let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
+        let mut servers = self.servers.lock().expect("servers lock poisoned");
 
         self.prune_servers(&mut servers, &mut jobs);
 
@@ -732,8 +726,8 @@ impl SchedulerIncoming for Scheduler {
         job_state: JobState,
     ) -> Result<UpdateJobStateResult> {
         // LOCKS
-        let mut jobs = self.jobs.lock().unwrap();
-        let mut servers = self.servers.lock().unwrap();
+        let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
+        let mut servers = self.servers.lock().expect("servers lock poisoned");
 
         if let btree_map::Entry::Occupied(mut entry) = jobs.entry(job_id) {
             let job_detail = entry.get();
@@ -780,8 +774,8 @@ impl SchedulerIncoming for Scheduler {
 
     fn handle_status(&self) -> Result<SchedulerStatusResult> {
         // LOCKS
-        let mut jobs = self.jobs.lock().unwrap();
-        let mut servers = self.servers.lock().unwrap();
+        let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
+        let mut servers = self.servers.lock().expect("servers lock poisoned");
 
         self.prune_servers(&mut servers, &mut jobs);
 
@@ -817,11 +811,15 @@ impl Server {
 
 impl ServerIncoming for Server {
     fn handle_assign_job(&self, job_id: JobId, tc: Toolchain) -> Result<AssignJobResult> {
-        let need_toolchain = !self.cache.lock().unwrap().contains_toolchain(&tc);
+        let need_toolchain = !self
+            .cache
+            .lock()
+            .expect("cache lock poisoned")
+            .contains_toolchain(&tc);
         assert!(
             self.job_toolchains
                 .lock()
-                .unwrap()
+                .expect("job toolchains lock poisoned")
                 .insert(job_id, tc)
                 .is_none()
         );
@@ -847,11 +845,17 @@ impl ServerIncoming for Server {
             .context("Updating job state failed")?;
         // TODO: need to lock the toolchain until the container has started
         // TODO: can start prepping container
-        let tc = match self.job_toolchains.lock().unwrap().get(&job_id).cloned() {
+        let tc = match self
+            .job_toolchains
+            .lock()
+            .expect("job toolchains lock poisoned")
+            .get(&job_id)
+            .cloned()
+        {
             Some(tc) => tc,
             None => return Ok(SubmitToolchainResult::JobNotFound),
         };
-        let mut cache = self.cache.lock().unwrap();
+        let mut cache = self.cache.lock().expect("cache lock poisoned");
         // TODO: this returns before reading all the data, is that valid?
         if cache.contains_toolchain(&tc) {
             return Ok(SubmitToolchainResult::Success);
@@ -874,7 +878,11 @@ impl ServerIncoming for Server {
         requester
             .do_update_job_state(job_id, JobState::Started)
             .context("Updating job state failed")?;
-        let tc = self.job_toolchains.lock().unwrap().remove(&job_id);
+        let tc = self
+            .job_toolchains
+            .lock()
+            .expect("job toolchains lock poisoned")
+            .remove(&job_id);
         let res = match tc {
             None => Ok(RunJobResult::JobNotFound),
             Some(tc) => {
@@ -895,6 +903,121 @@ impl ServerIncoming for Server {
             .context("Updating job state failed")?;
         res
     }
+}
+
+// The server runs as root and follows paths inside cache_dir and build_dir, so
+// check every directory and symlink on the way to them, creating missing parents
+// as we go. Returns the resolved path: callers must use what was checked.
+fn safe_parent(what: &str, dir: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    let euid = nix::unistd::geteuid().as_raw();
+    let check = |path: &Path, meta: &std::fs::Metadata| -> Result<()> {
+        let others_can_write =
+            !meta.is_symlink() && meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0;
+        if (meta.uid() != 0 && meta.uid() != euid) || others_can_write {
+            bail!(
+                "{what} {} is inside {}, which another user can modify",
+                dir.display(),
+                path.display()
+            );
+        }
+        Ok(())
+    };
+
+    let name = dir
+        .file_name()
+        .with_context(|| format!("{what} {} has no file name", dir.display()))?;
+    let absolute =
+        std::path::absolute(dir).with_context(|| format!("Failed to resolve {}", dir.display()))?;
+    let mut todo: Vec<std::ffi::OsString> = absolute
+        .parent()
+        .unwrap_or(Path::new("/"))
+        .components()
+        .rev()
+        .map(|c| c.as_os_str().to_owned())
+        .collect();
+    let mut resolved = PathBuf::new();
+    let mut links = 0;
+    while let Some(component) = todo.pop() {
+        if component == "." {
+            continue;
+        }
+        if component == ".." {
+            resolved.pop();
+            continue;
+        }
+        let path = resolved.join(&component);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                std::fs::DirBuilder::new()
+                    .mode(0o755)
+                    .create(&path)
+                    .with_context(|| format!("Failed to create {}", path.display()))?;
+                // Not left to the umask: the build user has to get through.
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                    .with_context(|| format!("Failed to set the mode of {}", path.display()))?;
+                std::fs::symlink_metadata(&path)
+                    .with_context(|| format!("Failed to stat {}", path.display()))?
+            }
+            Err(e) => return Err(e).with_context(|| format!("Failed to stat {}", path.display())),
+        };
+        check(&path, &meta)?;
+        if meta.is_symlink() {
+            links += 1;
+            if links > 40 {
+                bail!("{what} {}: too many levels of symlinks", dir.display());
+            }
+            let target = std::fs::read_link(&path)
+                .with_context(|| format!("Failed to read {}", path.display()))?;
+            // An absolute target starts again from the root.
+            todo.extend(target.components().rev().map(|c| c.as_os_str().to_owned()));
+        } else {
+            resolved = path;
+        }
+    }
+    Ok(resolved.join(name))
+}
+
+// cache_dir itself must also be a real directory that only we can write to:
+// the server used to adopt whatever was there, e.g. under /tmp.
+fn private_cache_dir(dir: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    let dir = safe_parent("cache_dir", dir)?;
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+            return Err(e).with_context(|| format!("Failed to create {}", dir.display()));
+        }
+        _ => {}
+    }
+    let meta = std::fs::symlink_metadata(&dir)
+        .with_context(|| format!("Failed to stat {}", dir.display()))?;
+    if !meta.is_dir() {
+        bail!(
+            "cache_dir {} is not a directory (a symlink is not followed: point cache_dir \
+             at its target)",
+            dir.display()
+        );
+    }
+    let euid = nix::unistd::geteuid().as_raw();
+    if meta.uid() != euid {
+        bail!(
+            "cache_dir {} is owned by uid {}, expected {}",
+            dir.display(),
+            meta.uid(),
+            euid
+        );
+    }
+    if meta.mode() & 0o022 != 0 {
+        bail!(
+            "cache_dir {} is writable by other users (mode {:o})",
+            dir.display(),
+            meta.mode() & 0o7777
+        );
+    }
+    Ok(dir)
 }
 
 #[cfg(test)]
@@ -1003,5 +1126,189 @@ mod scheduler_tests {
         let details = servers.get(&server_id).unwrap();
         assert!(details.jobs_assigned.is_empty());
         assert!(details.jobs_unclaimed.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod jwt_tests {
+    use super::*;
+
+    #[test]
+    fn jwt_server_token_round_trip() {
+        let server_id: ServerId = "127.0.0.1:10501".parse().unwrap();
+        let header = jwt::Header::new(jwt::Algorithm::HS256);
+        let token = create_jwt_server_token(server_id, &header, b"key").unwrap();
+        let validation = jwt_server_token_validation();
+
+        assert_eq!(
+            check_jwt_server_token(&token, b"key", &validation),
+            Some(server_id)
+        );
+        assert_eq!(check_jwt_server_token(&token, b"other", &validation), None);
+        let tampered = token_check::tamper_jwt_signature(&token);
+        assert_eq!(check_jwt_server_token(&tampered, b"key", &validation), None);
+        assert_eq!(
+            dangerous_insecure_extract_jwt_server_token(&tampered).unwrap(),
+            server_id
+        );
+    }
+}
+
+#[cfg(test)]
+mod private_cache_dir_tests {
+    use super::{private_cache_dir, safe_parent};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn chmod(path: &std::path::Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    // tempdir's mode depends on the umask, and a group-writable parent is refused.
+    fn private_tempdir() -> tempfile::TempDir {
+        let td = tempfile::tempdir().unwrap();
+        chmod(td.path(), 0o700);
+        td
+    }
+
+    #[test]
+    fn creates_a_missing_dir_private() {
+        let td = private_tempdir();
+        let dir = td.path().join("a").join("toolchains");
+        let resolved = private_cache_dir(&dir).unwrap();
+        assert_eq!(resolved, dir.canonicalize().unwrap());
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        // Parents are ordinary directories, so other dirs can live next to it.
+        let mode = std::fs::metadata(td.path().join("a"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755);
+        // A second start adopts the directory it created.
+        private_cache_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_symlink() {
+        let td = private_tempdir();
+        let target = td.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        chmod(&target, 0o700);
+        let link = td.path().join("toolchains");
+        symlink(&target, &link).unwrap();
+        let err = private_cache_dir(&link).unwrap_err().to_string();
+        assert!(err.contains("is not a directory"), "{err}");
+        // A trailing slash would make lstat follow the link.
+        let mut with_slash = link.into_os_string();
+        with_slash.push("/");
+        let err = private_cache_dir(with_slash.as_ref())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is not a directory"), "{err}");
+    }
+
+    #[test]
+    fn refuses_a_dir_others_can_write() {
+        let td = private_tempdir();
+        let dir = td.path().join("toolchains");
+        std::fs::create_dir(&dir).unwrap();
+        chmod(&dir, 0o777);
+        let err = private_cache_dir(&dir).unwrap_err().to_string();
+        assert!(err.contains("writable by other users"), "{err}");
+    }
+
+    #[test]
+    fn refuses_a_dir_in_a_parent_others_can_write() {
+        let td = private_tempdir();
+        let parent = td.path().join("shared");
+        std::fs::create_dir(&parent).unwrap();
+        chmod(&parent, 0o777);
+        let err = private_cache_dir(&parent.join("a").join("toolchains"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("which another user can modify"), "{err}");
+        // Nothing is created in there before the check.
+        assert!(!parent.join("a").exists());
+        // The sticky bit, as on /tmp, stops others from renaming our directory.
+        chmod(&parent, 0o1777);
+        private_cache_dir(&parent.join("toolchains")).unwrap();
+    }
+
+    // A symlink another user planted is refused even if it leads somewhere safe:
+    // with build_dir = /tmp/x/build, /tmp/x -> /etc would make us delete /etc/build.
+    #[test]
+    fn refuses_a_symlinked_parent_owned_by_someone_else() {
+        if !nix::unistd::geteuid().is_root() {
+            // Only root can give a symlink to another user
+            return;
+        }
+        let td = private_tempdir();
+        let target = td.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = td.path().join("link");
+        symlink(&target, &link).unwrap();
+        std::os::unix::fs::lchown(&link, Some(65534), Some(65534)).unwrap();
+        let err = private_cache_dir(&link.join("toolchains"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("which another user can modify"), "{err}");
+        assert!(!target.join("toolchains").exists());
+        // Ours is fine.
+        std::os::unix::fs::lchown(&link, Some(0), Some(0)).unwrap();
+        private_cache_dir(&link.join("toolchains")).unwrap();
+
+        // Also further down a chain of links that starts with one of ours.
+        let first = td.path().join("first");
+        symlink(&link, &first).unwrap();
+        std::os::unix::fs::lchown(&link, Some(65534), Some(65534)).unwrap();
+        let err = private_cache_dir(&first.join("other"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("which another user can modify"), "{err}");
+        assert!(!target.join("other").exists());
+    }
+
+    #[test]
+    fn follows_relative_symlinks_and_refuses_loops() {
+        let td = private_tempdir();
+        std::fs::create_dir_all(td.path().join("real").join("sub")).unwrap();
+        chmod(&td.path().join("real"), 0o755);
+        chmod(&td.path().join("real").join("sub"), 0o755);
+        symlink("real/sub/..", td.path().join("rel")).unwrap();
+        let resolved = private_cache_dir(&td.path().join("rel").join("toolchains")).unwrap();
+        assert_eq!(
+            resolved,
+            td.path().canonicalize().unwrap().join("real/toolchains")
+        );
+
+        symlink("loop", td.path().join("loop")).unwrap();
+        let err = private_cache_dir(&td.path().join("loop").join("toolchains"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("too many levels of symlinks"), "{err}");
+    }
+
+    #[test]
+    fn refuses_a_dir_owned_by_someone_else() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let err = private_cache_dir(std::path::Path::new("/usr"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is owned by uid"), "{err}");
+    }
+
+    #[test]
+    fn build_dir_parent_is_created() {
+        let td = private_tempdir();
+        let build_dir = td.path().join("var").join("build");
+        let resolved = safe_parent("build_dir", &build_dir).unwrap();
+        assert_eq!(
+            resolved,
+            td.path().canonicalize().unwrap().join("var/build")
+        );
+        assert!(td.path().join("var").is_dir());
+        assert!(!build_dir.exists());
     }
 }

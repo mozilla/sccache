@@ -619,7 +619,7 @@ impl SimplifyPath<'_> {
                             std::mem::replace(&mut final_path, new_final_path.clone());
                         self.resolved_symlinks
                             .as_mut()
-                            .unwrap()
+                            .expect("checked is_some above")
                             .insert(old_final_path, new_final_path);
                     }
                 }

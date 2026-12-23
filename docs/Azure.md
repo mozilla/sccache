@@ -10,6 +10,12 @@ container — sccache will not create it for you.
 Set the `SCCACHE_AZURE_CONNECTION_STRING` environment variable to your storage
 account connection string.
 
+The string must carry credentials: `AccountName` with `AccountKey`, a
+`SharedAccessSignature`, or `UseDevelopmentStorage=true`. A string without them
+is refused, rather than signed with ambient Entra ID credentials and sent to the
+endpoint it names. It is refused even when `AZBLOB_ACCOUNT_KEY` or
+`AZBLOB_SAS_TOKEN` is set, because the string is used as given.
+
 ## Microsoft Entra ID (passwordless)
 
 Use this when the storage account has shared-key access disabled. Instead of a

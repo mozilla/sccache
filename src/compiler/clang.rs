@@ -18,7 +18,8 @@ use crate::compiler::args::*;
 use crate::compiler::c::{ArtifactDescriptor, CCompilerImpl, CCompilerKind, ParsedArguments};
 use crate::compiler::gcc::ArgData::*;
 use crate::compiler::{
-    CCompileCommand, Cacheable, CompileCommand, CompilerArguments, Language, gcc, write_temp_file,
+    AssemblerProbe, CCompileCommand, Cacheable, CompileCommand, CompilerArguments, Language, gcc,
+    write_temp_file,
 };
 use crate::mock_command::{CommandCreator, CommandCreatorSync, RunCommand};
 use crate::util::{OsStrExt, run_input_output};
@@ -44,8 +45,8 @@ pub struct Clang {
     pub is_appleclang: bool,
     /// String from __VERSION__ macro.
     pub version: Option<String>,
-    /// Identity of the assembler used with -fno-integrated-as.
-    pub assembler_digest: Option<String>,
+    /// The assembler used with -fno-integrated-as.
+    pub assembler: Option<AssemblerProbe>,
 }
 
 impl Clang {
@@ -92,8 +93,15 @@ impl CCompilerImpl for Clang {
     fn version(&self) -> Option<String> {
         self.version.clone()
     }
-    fn assembler_digest(&self) -> Option<String> {
-        self.assembler_digest.clone()
+    async fn assembler_digest<T>(
+        &self,
+        creator: &T,
+        pool: &tokio::runtime::Handle,
+    ) -> Option<String>
+    where
+        T: CommandCreatorSync,
+    {
+        self.assembler.as_ref()?.digest(creator, pool).await
     }
     fn parse_arguments(
         &self,
@@ -192,7 +200,14 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     flag!("--analyze", TooHardFlag),
     take_arg!("--analyzer-output", OsString, Separated, TooHard),
     // Config files can include other files; refuse rather than hashing one layer.
-    take_arg!("--config", OsString, CanBeSeparated(b'='), TooHard),
+    // `--config` and `--config=` are separate entries so the lookup still finds
+    // `--config-*-dir`, which sort between them.
+    take_arg!("--config", OsString, Separated, TooHard),
+    // These change where clang looks for its default config files, whose
+    // contents never reach the hash.
+    take_arg!("--config-system-dir", OsString, Concatenated(b'='), TooHard),
+    take_arg!("--config-user-dir", OsString, Concatenated(b'='), TooHard),
+    take_arg!("--config=", OsString, Concatenated, TooHard),
     take_arg!("--dependent-lib", OsString, Concatenated(b'='), PassThrough),
     take_arg!("--embed-dir", OsString, Concatenated(b'='), TooHard),
     take_arg!("--extract-api-ignores", PathBuf, Concatenated(b'='), ExtraHashFile),
@@ -222,6 +237,10 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-dsym-dir", OsString, CanBeSeparated, TooHard),
     take_arg!("-dumpdir", OsString, CanBeSeparated, TooHard),
     flag!("-emit-pch", PassThroughFlag),
+    // APINotes files sit next to every header clang reads and can change codegen
+    // without showing in -E output, so they are not hashed.
+    flag!("-fapinotes", TooHardFlag),
+    flag!("-fapinotes-modules", TooHardFlag),
     take_arg!("-fauto-profile", PathBuf, Concatenated(b'='), ExtraHashFile),
     flag!("-fbuiltin-module-map", TooHardFlag),
     take_arg!("-fcodegen-data-generate", OsString, Concatenated(b'='), TooHard),
@@ -284,6 +303,7 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-include-pch", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
     flag!("-integrated-as", IntegratedAs),
     take_arg!("-ivfsoverlay", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
+    take_arg!("-iwithsysroot", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
     take_arg!("-load", PathBuf, Separated, ExtraHashFile),
     flag!("-mconstructor-aliases", PassThroughFlag),
     take_arg!("-meabi", OsString, Separated, PassThrough),
@@ -346,7 +366,7 @@ mod test {
             clangplusplus: false,
             is_appleclang: false,
             version: None,
-            assembler_digest: None,
+            assembler: None,
         }
         .parse_arguments(&arguments, &std::env::current_dir().unwrap(), &[])
     }
@@ -367,7 +387,7 @@ mod test {
                 clangplusplus: false,
                 is_appleclang: false,
                 version: Some("\"Ubuntu Clang 14.0.0\"".to_string()),
-                assembler_digest: None,
+                assembler: None,
             }
             .is_minversion(14)
         );
@@ -376,7 +396,7 @@ mod test {
                 clangplusplus: false,
                 is_appleclang: false,
                 version: Some("\"Ubuntu Clang 13.0.0\"".to_string()),
-                assembler_digest: None,
+                assembler: None,
             }
             .is_minversion(14)
         );
@@ -384,20 +404,20 @@ mod test {
             clangplusplus: false,
             is_appleclang: false,
             version: Some("\"FreeBSD Clang 14.0.5 (https://github.com/llvm/llvm-project.git llvmorg-14.0.5-0-gc12386ae247c)\"".to_string()),
-            assembler_digest: None,
+            assembler: None,
         }.is_minversion(14));
         assert!(!Clang {
             clangplusplus: false,
             is_appleclang: false,
             version: Some("\"FreeBSD Clang 13.0.0 (git@github.com:llvm/llvm-project.git llvmorg-13.0.0-0-gd7b669b3a303)\"".to_string()),
-            assembler_digest: None,
+            assembler: None,
         }.is_minversion(14));
 
         assert!(!Clang {
             clangplusplus: false,
             is_appleclang: true,
             version: Some("\"FreeBSD Clang 14.0.5 (https://github.com/llvm/llvm-project.git llvmorg-14.0.5-0-gc12386ae247c)\"".to_string()),
-            assembler_digest: None,
+            assembler: None,
         }.is_minversion(14)); // is_appleclang wins
     }
 
@@ -729,6 +749,25 @@ mod test {
     }
 
     #[test]
+    fn test_parse_apinotes_too_hard() {
+        for flag in ["-fapinotes", "-fapinotes-modules"] {
+            assert_eq!(
+                CompilerArguments::CannotCache(flag, None),
+                parse_arguments_(vec![flag.to_string(), "-c".into(), "foo.c".into()])
+            );
+            assert_eq!(
+                CompilerArguments::CannotCache(flag, None),
+                parse_arguments_(vec![
+                    "-Xclang".into(),
+                    flag.to_string(),
+                    "-c".into(),
+                    "foo.c".into()
+                ])
+            );
+        }
+    }
+
+    #[test]
     fn test_parse_arguments_others() {
         parses!("-c", "foo.c", "-B", "somewhere", "-o", "foo.o");
         parses!(
@@ -762,6 +801,50 @@ mod test {
         assert!(a.common_args.is_empty());
         assert_eq!(
             ovec!["-Xclang", "-ivfsoverlay", "-Xclang", "/some/overlay.yaml"],
+            a.preprocessor_args
+        );
+    }
+
+    #[test]
+    fn test_iwithsysroot() {
+        let a = parses!(
+            "-c",
+            "foo.c",
+            "-o",
+            "foo.o",
+            "-iwithsysroot",
+            "/include/fakesdl"
+        );
+        assert!(a.common_args.is_empty());
+        assert_eq!(
+            ovec!["-iwithsysroot", "/include/fakesdl"],
+            a.preprocessor_args
+        );
+
+        let a = parses!(
+            "-c",
+            "foo.c",
+            "-o",
+            "foo.o",
+            "-iwithsysroot/include/fakesdl"
+        );
+        assert!(a.common_args.is_empty());
+        assert_eq!(
+            ovec!["-iwithsysroot", "/include/fakesdl"],
+            a.preprocessor_args
+        );
+
+        let a = parses!(
+            "-c",
+            "foo.c",
+            "-o",
+            "foo.o",
+            "-Xclang",
+            "-iwithsysroot/include/fakesdl"
+        );
+        assert!(a.common_args.is_empty());
+        assert_eq!(
+            ovec!["-Xclang", "-iwithsysroot", "-Xclang", "/include/fakesdl"],
             a.preprocessor_args
         );
     }
@@ -1505,7 +1588,12 @@ mod test {
             (&["--analyze"][..], "--analyze"),
             (&["--analyzer-output", "html"], "--analyzer-output"),
             (&["--config", "clang.cfg"], "--config"),
-            (&["--config=clang.cfg"], "--config"),
+            (&["--config=clang.cfg"], "--config="),
+            (&["--config-system-dir=/etc/clang"], "--config-system-dir"),
+            (
+                &["--config-user-dir=/home/u/.config/clang"],
+                "--config-user-dir",
+            ),
             (&["--embed-dir=/tmp/embed"], "--embed-dir"),
             (&["--save-stats"], "--save-stats"),
             (&["--save-stats=obj"], "--save-stats"),
