@@ -2014,12 +2014,31 @@ impl ServerStatsWriter for StdoutServerStatsWriter {
     }
 }
 
+/// The crate types rustc accepts. Anything else comes from the command line as-is, so it is
+/// counted under one key: a new key per value would grow the stats map without bound.
+const RUSTC_CRATE_TYPES: &[&str] = &[
+    "bin",
+    "cdylib",
+    "dylib",
+    "lib",
+    "proc-macro",
+    "rlib",
+    "staticlib",
+];
+
 impl ServerStats {
     fn record_not_cacheable(&mut self, why: &str, extra_info: Option<&str>) {
         self.requests_not_cacheable += 1;
         let reason = match (why, extra_info) {
             ("crate-type", Some(crate_type)) if crate_type != NO_CRATE_TYPE_PASSED => {
-                format!("crate-type ({crate_type})")
+                if crate_type
+                    .split(',')
+                    .all(|t| RUSTC_CRATE_TYPES.contains(&t))
+                {
+                    format!("crate-type ({crate_type})")
+                } else {
+                    "crate-type (unknown)".to_string()
+                }
             }
             _ => why.to_string(),
         };
@@ -3309,6 +3328,24 @@ mod tests {
         assert_eq!(stats.not_cached.get("crate-type (proc-macro)"), Some(&1));
         assert_eq!(stats.not_cached.get("crate-type"), Some(&1));
         assert_eq!(stats.not_cached.get("missing input"), Some(&1));
+    }
+
+    #[test]
+    fn unknown_crate_type_values_share_one_stats_key() {
+        let mut stats = ServerStats::default();
+        for i in 0..1000 {
+            stats.record_not_cacheable("crate-type", Some(&format!("made-up-{i}")));
+        }
+        stats.record_not_cacheable("crate-type", Some("bin,made-up-x"));
+        stats.record_not_cacheable("crate-type", Some("bin,proc-macro"));
+
+        assert_eq!(stats.requests_not_cacheable, 1002);
+        assert_eq!(stats.not_cached.get("crate-type (unknown)"), Some(&1001));
+        assert_eq!(
+            stats.not_cached.get("crate-type (bin,proc-macro)"),
+            Some(&1)
+        );
+        assert_eq!(stats.not_cached.len(), 2);
     }
 
     #[test]
