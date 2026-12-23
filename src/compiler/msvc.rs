@@ -361,13 +361,14 @@ macro_rules! msvc_args {
 // https://docs.microsoft.com/en-us/cpp/build/reference/compiler-options-listed-alphabetically?view=vs-2019
 msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     msvc_flag!("?", SuppressCompilation),
+    msvc_take_arg!("AI", PathBuf, CanBeSeparated, PassThroughWithPath),
     msvc_flag!("Brepro", PassThrough),
     msvc_flag!("C", PassThrough), // Ignored unless a preprocess-only flag is specified.
     msvc_take_arg!("D", OsString, CanBeSeparated, PreprocessorArgument),
     msvc_flag!("E", SuppressCompilation),
     msvc_take_arg!("EH", OsString, Concatenated, PassThroughWithSuffix), // /EH[acsr\-]+ - TODO: use a regex?
     msvc_flag!("EP", SuppressCompilation),
-    msvc_take_arg!("F", OsString, Concatenated, PassThroughWithSuffix),
+    msvc_take_arg!("F", OsString, CanBeSeparated, PassThroughWithSuffix),
     msvc_take_arg!("FA", OsString, Concatenated, TooHard),
     msvc_flag!("FC", PassThrough), // Use absolute paths in error messages, does not affect caching, only the debug output of the build
     msvc_take_arg!("FI", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
@@ -520,6 +521,7 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     msvc_flag!("d20bforceinline", PassThrough),
     msvc_take_arg!("deps", PathBuf, Concatenated, DepFile),
     msvc_take_arg!("diagnostics:", OsString, Concatenated, PassThroughWithSuffix),
+    msvc_take_arg!("diasdkdir", PathBuf, CanBeSeparated, PassThroughWithPath),
     msvc_take_arg!("doc", PathBuf, Concatenated, TooHardPath), // Creates an .xdc file.
     msvc_flag!("dynamicdeopt", TooHardFlag), // Dynamic deoptimization is not supported.
     msvc_take_arg!("dynamicdeopt:suffix", OsString, Separated, TooHard), // Dynamic deoptimization is not supported.
@@ -600,6 +602,8 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     msvc_flag!("utf-8", PassThrough),
     msvc_flag!("validate-charset", PassThrough),
     msvc_flag!("validate-charset-", PassThrough),
+    msvc_take_arg!("vctoolsdir", PathBuf, CanBeSeparated, PassThroughWithPath),
+    msvc_take_arg!("vctoolsversion", OsString, CanBeSeparated, PassThroughWithSuffix),
     msvc_flag!("vd0", PassThrough),
     msvc_flag!("vd1", PassThrough),
     msvc_flag!("vd2", PassThrough),
@@ -621,6 +625,8 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     msvc_take_arg!("w4", OsString, Concatenated, PassThroughWithSuffix),
     msvc_take_arg!("wd", OsString, Concatenated, PassThroughWithSuffix),
     msvc_take_arg!("we", OsString, Concatenated, PassThroughWithSuffix),
+    msvc_take_arg!("winsdkdir", PathBuf, CanBeSeparated, PassThroughWithPath),
+    msvc_take_arg!("winsdkversion", OsString, CanBeSeparated, PassThroughWithSuffix),
     msvc_take_arg!("winsysroot", PathBuf, CanBeSeparated, PassThroughWithPath),
     msvc_take_arg!("wo", OsString, Concatenated, PassThroughWithSuffix),
     msvc_take_arg!("x", OsString, CanBeSeparated, ClangLanguage),
@@ -2152,6 +2158,54 @@ mod test {
             CompilerArguments::CannotCache("multiple input files", Some("[\"-fPIC\"]".to_string())),
             parse_arguments_clang(args)
         );
+    }
+
+    #[test]
+    fn parse_argument_separated_values_are_not_flags() {
+        // The value after these options is a path or version, not an option.
+        let args = ovec![
+            "-c",
+            "foo.c",
+            "-vctoolsdir",
+            "/Users/ci/msvc",
+            "-winsdkversion",
+            "10.0",
+            "-AI",
+            "/Users/ci/ref",
+            "/F",
+            "8000000",
+            "-Fofoo.obj"
+        ];
+        let ParsedArguments {
+            outputs,
+            preprocessor_args,
+            common_args,
+            ..
+        } = match parse_arguments(args) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_map_contains!(
+            outputs,
+            (
+                "obj",
+                ArtifactDescriptor {
+                    path: PathBuf::from("foo.obj"),
+                    optional: false
+                }
+            )
+        );
+        assert!(preprocessor_args.is_empty());
+        let common: Vec<String> = common_args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        for value in ["/Users/ci/msvc", "10.0", "/Users/ci/ref", "8000000"] {
+            assert!(
+                common.iter().any(|arg| arg.ends_with(value)),
+                "{value} in {common:?}"
+            );
+        }
     }
 
     #[test]
