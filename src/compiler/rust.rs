@@ -1860,6 +1860,12 @@ fn parse_arguments(
                     // likely faster than a cache hit. See #236.
                     ("incremental", Some(_)) if cache_incremental(env_vars) => {}
                     ("incremental", _) => cannot_cache!("incremental"),
+                    // LLVM reads an options file named with @, so its contents are not in dep-info or the key.
+                    ("llvm-args", Some(value))
+                        if value.split_whitespace().any(|w| w.starts_with('@')) =>
+                    {
+                        cannot_cache!("llvm-args")
+                    }
                     (_, _) => (),
                 }
             }
@@ -3765,6 +3771,38 @@ host: x86_64-unknown-linux-gnu
 release: 1.66.1
 LLVM version: 15.0.2
 "#;
+
+    #[test]
+    fn test_parse_arguments_llvm_args_file_cannot_cache() {
+        let base = [
+            "--emit",
+            "link",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+        ];
+        let with = |codegen: &str| {
+            let mut args: Vec<String> = base.iter().map(|s| s.to_string()).collect();
+            args.extend(["-C".to_string(), codegen.to_string()]);
+            _parse_arguments(&args)
+        };
+        assert_eq!(
+            CompilerArguments::CannotCache("llvm-args", None),
+            with("llvm-args=@opts.txt")
+        );
+        assert_eq!(
+            CompilerArguments::CannotCache("llvm-args", None),
+            with("llvm-args=-x86-asm-syntax=intel @opts.txt")
+        );
+        assert!(matches!(
+            with("llvm-args=-x86-asm-syntax=intel"),
+            CompilerArguments::Ok(_)
+        ));
+    }
 
     #[test]
     #[allow(clippy::cognitive_complexity)]
