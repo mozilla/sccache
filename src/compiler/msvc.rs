@@ -1534,12 +1534,9 @@ impl Iterator for ExpandIncludeFile<'_> {
             };
             let file_path = self.cwd.join(file_arg);
             // Read the contents of the response file, accounting for non-utf8 encodings.
-            let read = if self.is_clang {
-                read_clang_text
-            } else {
-                read_text
-            };
-            let content = match File::open(&file_path).and_then(|mut file| read(&mut file)) {
+            let content = match File::open(&file_path)
+                .and_then(|mut file| read_text(&mut file, self.is_clang))
+            {
                 Ok(content) => content,
                 Err(err) => {
                     debug!("failed to read @-file `{}`: {}", file_path.display(), err);
@@ -1568,29 +1565,10 @@ fn decode_with_codepage(codepage: u32, buf: &[u8]) -> io::Result<String> {
     String::from_utf16(&wide).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-/// Reads a clang-cl response file: a BOM names the encoding, and without one it is UTF-8.
-/// Text that doesn't decode is an error, so the `@file` is left for the compiler to read.
-fn read_clang_text<R>(reader: &mut R) -> io::Result<String>
-where
-    R: Read,
-{
-    let mut buf = Vec::new();
-    reader.read_to_end(&mut buf)?;
-    let (encoding, _) = encoding_rs::Encoding::for_bom(&buf).unwrap_or((encoding_rs::UTF_8, 0));
-    let (result, _, has_error) = encoding.decode(&buf);
-    if has_error {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "failed to decode text",
-        ))
-    } else {
-        Ok(result.into_owned())
-    }
-}
-
 /// Reads text with a UTF-8 or UTF-16 BOM; without a BOM, uses the Windows ANSI code page
-/// (GetACP) on Windows and Windows-1252 on other platforms.
-fn read_text<R>(reader: &mut R) -> io::Result<String>
+/// (GetACP) on Windows and Windows-1252 on other platforms. clang-cl reads it as UTF-8 instead.
+/// Text that doesn't decode is an error, so the `@file` is left for the compiler to read.
+fn read_text<R>(reader: &mut R, is_clang: bool) -> io::Result<String>
 where
     R: Read,
 {
@@ -1599,11 +1577,16 @@ where
 
     // Without a BOM, cl.exe reads response files in the system ANSI code page.
     #[cfg(windows)]
-    if encoding_rs::Encoding::for_bom(&buf).is_none() {
+    if !is_clang && encoding_rs::Encoding::for_bom(&buf).is_none() {
         return decode_with_codepage(windows_sys::Win32::Globalization::CP_ACP, &buf);
     }
 
-    let (result, _, has_error) = encoding_rs::WINDOWS_1252.decode(&buf);
+    let encoding = if is_clang {
+        encoding_rs::UTF_8
+    } else {
+        encoding_rs::WINDOWS_1252
+    };
+    let (result, _, has_error) = encoding.decode(&buf);
 
     if has_error {
         Err(io::Error::new(
@@ -2176,11 +2159,21 @@ mod test {
         // UTF-8 "é" without a BOM: clang-cl reads it as one character.
         std::fs::write(&rsp, "-DFOO=café\n").unwrap();
         let at_file = OsString::from(format!("@{}", rsp.display()));
-        let args = vec![
-            OsString::from("-c"),
-            OsString::from("foo.c"),
-            at_file.clone(),
-        ];
+        let args = vec![OsString::from("-c"), OsString::from("foo.c"), at_file];
+        let ParsedArguments {
+            preprocessor_args, ..
+        } = match parse_arguments_clang(args.clone()) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_eq!(ovec!["-DFOO=café"], preprocessor_args);
+
+        // A BOM names another encoding.
+        let utf16: Vec<u8> = "\u{feff}-DFOO=café\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        std::fs::write(&rsp, utf16).unwrap();
         let ParsedArguments {
             preprocessor_args, ..
         } = match parse_arguments_clang(args.clone()) {
@@ -2191,10 +2184,10 @@ mod test {
 
         // Bytes that aren't UTF-8 are left to the compiler: the @file is not expanded.
         std::fs::write(&rsp, b"-DFOO=caf\xe9\n").unwrap();
-        assert!(!matches!(
-            parse_arguments_clang(args),
-            CompilerArguments::Ok(_)
-        ));
+        assert_eq!(
+            CompilerArguments::CannotCache("@", None),
+            parse_arguments_clang(args)
+        );
     }
 
     #[test]
