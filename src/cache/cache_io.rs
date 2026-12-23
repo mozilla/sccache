@@ -15,7 +15,7 @@ use crate::errors::*;
 use fs_err as fs;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::io::{Cursor, Read, Seek, Write};
+use std::io::{Cursor, ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 use zip::read::{ArchiveOffset, Config as ZipReadConfig};
@@ -340,59 +340,63 @@ impl Default for CacheWrite {
     }
 }
 
-/// Whether `path` is a regular file or does not exist, and no directory in it below the top level
-/// is a symbolic link. A link is not something the compiler wrote, and storing it would store
-/// whatever it points to, such as server state under /proc. The top level may be a link (macOS
-/// /tmp and /var are), so only links at least two components down count.
+/// Whether `path` is a regular file outside procfs, or does not exist. A link is not something the
+/// compiler wrote, and storing it would store whatever it points to. Files in procfs, such as
+/// server state under /proc, look regular. Links in the directories above `path` are followed.
 pub fn is_regular_or_absent(path: &Path) -> bool {
-    path_has_no_links(path) && fs::symlink_metadata(path).map_or(true, |meta| meta.is_file())
-}
-
-/// Whether no component of `path` from the second one down is a symbolic link.
-fn path_has_no_links(path: &Path) -> bool {
-    let mut prefix = PathBuf::new();
-    let mut normal = 0;
-    for component in path.components() {
-        prefix.push(component);
-        if let std::path::Component::Normal(_) = component {
-            normal += 1;
-            if normal >= 2
-                && fs::symlink_metadata(&prefix).is_ok_and(|meta| meta.file_type().is_symlink())
-            {
-                return false;
-            }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            meta.is_file()
+                && open_output(path).map_or_else(|e| e.kind() != ErrorKind::InvalidInput, |_| true)
         }
+        Err(_) => true,
     }
-    true
 }
 
-/// Opens an output for storing. It must be a regular file, and nothing on its path may be a link,
-/// checked on the file that is opened rather than on an earlier look at its path.
-fn open_output(path: &Path) -> std::io::Result<fs::File> {
-    use std::io::{Error, ErrorKind};
-
-    if !path_has_no_links(path) {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            "output path goes through a symbolic link",
-        ));
-    }
+/// Opens an output for storing. It must be a regular file outside procfs and not a link, checked
+/// on the file that is opened rather than on an earlier look at its path.
+pub fn open_output(path: &Path) -> std::io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use fs_err::os::unix::fs::OpenOptionsExt;
-        // Refuses a link that was put in place after the check above.
-        options.custom_flags(libc::O_NOFOLLOW);
+        // Don't follow a link, and don't wait for a writer if this is a FIFO.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = options.open(path)?;
     if !file.metadata()?.is_file() {
-        return Err(Error::new(
+        return Err(std::io::Error::new(
             ErrorKind::InvalidInput,
             "output is not a regular file",
         ));
     }
+    if is_on_procfs(&file)? {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "output is in procfs",
+        ));
+    }
     Ok(file)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn is_on_procfs(file: &fs::File) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the descriptor is open, and `stat` is only read once fstatfs has filled it.
+    unsafe {
+        if libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(stat.assume_init().f_type as i64 == libc::PROC_SUPER_MAGIC as i64)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn is_on_procfs(_file: &fs::File) -> std::io::Result<bool> {
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -614,7 +618,7 @@ mod tests {
 
 #[cfg(all(test, unix))]
 mod symlink_tests {
-    use super::{CacheWrite, FileObjectSource, is_regular_or_absent};
+    use super::{CacheWrite, FileObjectSource, is_regular_or_absent, open_output};
 
     #[test]
     fn symlink_output_is_not_regular() {
@@ -630,26 +634,29 @@ mod symlink_tests {
     }
 
     #[test]
-    fn output_below_a_symlinked_directory_is_not_regular() {
+    fn output_below_a_symlinked_directory_is_regular() {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("real");
         std::fs::create_dir(&real).unwrap();
         std::fs::write(real.join("foo.o"), b"object").unwrap();
         std::os::unix::fs::symlink(&real, dir.path().join("link")).unwrap();
 
-        assert!(is_regular_or_absent(&real.join("foo.o")));
-        assert!(!is_regular_or_absent(
-            &dir.path().join("link").join("foo.o")
-        ));
+        let path = dir.path().join("link").join("foo.o");
+        assert!(is_regular_or_absent(&path));
+        assert!(open_output(&path).is_ok());
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn proc_self_output_is_not_regular() {
-        use std::path::Path;
+    fn procfs_output_is_not_regular() {
+        use std::path::PathBuf;
 
-        // -fmodule-output=/proc/self/environ names a regular file in procfs, reached through a link.
-        assert!(!is_regular_or_absent(Path::new("/proc/self/environ")));
+        // -fmodule-output= can name these. Both look like regular files.
+        for process in ["self".to_string(), std::process::id().to_string()] {
+            let path = PathBuf::from(format!("/proc/{process}/environ"));
+            assert!(!is_regular_or_absent(&path), "{path:?}");
+            assert!(open_output(&path).is_err(), "{path:?}");
+        }
     }
 
     #[test]
