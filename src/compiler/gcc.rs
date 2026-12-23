@@ -326,17 +326,29 @@ fn same_file(cwd: &Path, a: &Path, b: &Path) -> bool {
     a == b || resolve_path(&cwd.join(a), 0) == resolve_path(&cwd.join(b), 0)
 }
 
-/// Whether the (expanded) arguments make the compiler write a dependency file: `-MD` or `-MMD`,
-/// alone or as an item of `-Wp,`. Matched exactly, so `-DFOO=-MD` and `foo-MD.c` do not count.
+/// Whether the (expanded) arguments make the compiler write a dependency file: `-MD`, `-MMD` or
+/// their long spellings (the `--generate-*` ones are nvcc's), alone or as an item of `-Wp,`.
+/// Matched exactly, so `-DFOO=-MD` and `foo-MD.c` do not count.
 fn writes_depfile(args: impl IntoIterator<Item = OsString>) -> bool {
+    let is_flag = |arg: &str| {
+        matches!(
+            arg,
+            "-MD"
+                | "-MMD"
+                | "--write-dependencies"
+                | "--write-user-dependencies"
+                | "--generate-dependencies-with-compile"
+                | "--generate-nonsystem-dependencies-with-compile"
+        )
+    };
     args.into_iter().any(|arg| {
         let Some(arg) = arg.to_str() else {
             return false;
         };
-        matches!(arg, "-MD" | "-MMD")
+        is_flag(arg)
             || arg
                 .strip_prefix("-Wp,")
-                .is_some_and(|wp| wp.split(',').any(|item| matches!(item, "-MD" | "-MMD")))
+                .is_some_and(|wp| wp.split(',').any(is_flag))
     })
 }
 
@@ -1871,6 +1883,8 @@ mod test {
         let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
         assert!(writes_depfile(args(&["-c", "foo.c", "-MD"])));
         assert!(writes_depfile(args(&["-MMD"])));
+        assert!(writes_depfile(args(&["--write-dependencies"])));
+        assert!(writes_depfile(args(&["--write-user-dependencies"])));
         assert!(writes_depfile(args(&["-Wp,-MD,foo.d"])));
         assert!(!writes_depfile(args(&["-c", "foo.c", "-MF", "foo.d"])));
         assert!(!writes_depfile(args(&["-DFOO=-MD"])));

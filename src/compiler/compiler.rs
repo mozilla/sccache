@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::cache::cache_io::is_regular_or_absent;
+use crate::cache::cache_io::{is_regular_or_absent, open_output};
 use crate::cache::utils::get_file_mode;
 use crate::cache::{
     Cache, CacheRead, CacheWrite, DecompressionFailure, FileObjectSource, Storage, write_output,
@@ -1282,7 +1282,7 @@ async fn outputs_to_cache_entry(
     if let (Some(depfile), Some(root)) = (depfile, depfile_root) {
         entry = pool
             .spawn_blocking(move || -> Result<CacheWrite> {
-                let mut f = match fs::File::open(&depfile.path) {
+                let mut f = match open_output(&depfile.path) {
                     Ok(f) => f,
                     Err(_) if depfile.optional => return Ok(entry),
                     Err(e) => return Err(e.into()),
