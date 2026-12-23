@@ -96,7 +96,7 @@ type = "jwt_token"
 token = "my server's token"
 ```
 
-Due to bubblewrap requirements currently the build server *must* be run as root. Start the build server by running:
+Due to bubblewrap requirements currently the build server *must* be run as root. With the overlay builder, the compiles themselves run as `nobody` (uid and gid 65534), so the kernel must let that user create user namespaces (some distributions restrict this with a sysctl or AppArmor), and `nobody` must be able to reach `build_dir`. The server checks this at startup. Start the build server by running:
 ```
 sudo sccache-dist server --config server.conf
 ```

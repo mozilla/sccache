@@ -24,6 +24,8 @@ use sccache::lru_disk_cache::Error as LruError;
 use std::collections::{HashMap, hash_map};
 use std::io;
 use std::iter;
+use std::os::unix::fs::chown;
+use std::os::unix::process::CommandExt as _;
 use std::path::{self, Path, PathBuf};
 use std::process::{ChildStdin, Command, Output, Stdio};
 use std::sync::Mutex;
@@ -78,11 +80,11 @@ fn check_output(output: &Output) -> Result<()> {
     Ok(())
 }
 
-// Only this process and the bubblewrap it starts need to get in here. The overlay upper
-// directories hold every client's inputs and outputs, and since builds run as uid 0, anything a
-// job makes set-uid would be a set-uid root file for any local user who can reach it.
+// Only this process and the bubblewrap it starts as the build user need to get in here: the
+// overlay upper directories hold every client's inputs and outputs. The build group may go
+// through, but not list it.
 fn create_builder_dirs(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(dir)
@@ -92,10 +94,21 @@ fn create_builder_dirs(dir: &Path) -> Result<()> {
                 dir.display()
             )
         })?;
-    fs::create_dir(dir.join("builds")).context("Failed to create builder builds directory")?;
-    fs::create_dir(dir.join("toolchains"))
+    chown(dir, None, Some(BUILD_GID)).context("Failed to change group of builder directory")?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o710))
+        .context("Failed to set mode of builder directory")?;
+    create_traversable_dir(&dir.join("builds"))
+        .context("Failed to create builder builds directory")?;
+    create_traversable_dir(&dir.join("toolchains"))
         .context("Failed to create builder toolchains directory")?;
     Ok(())
+}
+
+// The build user has to get through these to its job's tree, whatever our umask.
+fn create_traversable_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir(dir)?;
+    fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
 }
 
 // Sessions and process groups are not namespaced, so without --new-session the compile would
@@ -116,7 +129,7 @@ const BWRAP_ISOLATION_ARGS: &[&str] = &[
 
 // The job's environment goes to bwrap as `--setenv K V` arguments read from a file descriptor
 // (`--args`), not on its command line, which any local user can read in /proc/<pid>/cmdline. It
-// must not go in bwrap's own environment either: bwrap runs as root on the host, and a variable
+// must not go in bwrap's own environment either: bwrap runs outside the sandbox, and a variable
 // such as LD_PRELOAD would apply to it.
 fn bwrap_setenv_args(env_vars: &[(String, String)]) -> Vec<u8> {
     let mut args = vec![];
@@ -146,7 +159,6 @@ fn run_bwrap_job(
 ) -> Result<Output> {
     use std::io::{Seek, Write};
     use std::os::fd::AsRawFd;
-    use std::os::unix::process::CommandExt as _;
 
     // An unnamed file rather than a pipe, so a large environment can't block us before
     // bwrap starts reading.
@@ -190,6 +202,14 @@ fn join_suffix<P: AsRef<Path>>(path: &Path, suffix: P) -> PathBuf {
     path.join(components)
 }
 
+// The build server has to be root to mount the overlay, but jobs must not run
+// as its uid 0: bwrap started by root maps uid 0 in the sandbox onto uid 0 of
+// the host, and dropping capabilities doesn't stop a uid 0 process from
+// writing what root owns (/proc/sys, the bwrap binary as /proc/1/exe, /dev
+// nodes). Jobs, and the files they work on, belong to `nobody` instead.
+const BUILD_UID: u32 = 65534;
+const BUILD_GID: u32 = 65534;
+
 // Run `f` on a thread whose root directory is `root`. Toolchains and inputs are packaged on
 // the client and routinely contain absolute symlinks (e.g. `lib -> /usr/lib`), which the
 // sandboxed compiler resolves inside the toolchain. Resolve paths below them the same way here,
@@ -204,6 +224,17 @@ fn run_in_root<T: Send>(root: &Path, f: impl FnOnce() -> Result<T> + Send) -> Re
                     .context("Failed to unshare filesystem attributes")?;
                 std::os::unix::fs::chroot(root).context("Failed to chroot")?;
                 std::env::set_current_dir("/").context("Failed to chdir to new root")?;
+                // Unpack client archives with the build user's file access, so it
+                // owns what they create. Like the root directory, the fs ids only
+                // apply to this thread. setfs[ug]id return the previous id and never
+                // fail, so call them twice to check.
+                let uid = nix::unistd::Uid::from_raw(BUILD_UID);
+                let gid = nix::unistd::Gid::from_raw(BUILD_GID);
+                nix::unistd::setfsgid(gid);
+                nix::unistd::setfsuid(uid);
+                if nix::unistd::setfsgid(gid) != gid || nix::unistd::setfsuid(uid) != uid {
+                    bail!("Failed to switch to the build user's filesystem ids");
+                }
                 f()
             })
             .join()
@@ -278,6 +309,23 @@ impl OverlayBuilder {
         };
         ret.cleanup()?;
         create_builder_dirs(&ret.dir)?;
+
+        // Fail now rather than on every job if the build user can't create the
+        // sandbox (some distributions restrict user namespaces) or reach build_dir.
+        let builds_dir = fs::canonicalize(ret.dir.join("builds"))
+            .context("Failed to resolve builder builds directory")?;
+        Self::bubblewrap_command(&ret.bubblewrap, Path::new("/"))
+            .arg("--chdir")
+            .arg(builds_dir)
+            .args(["--", "/proc/self/exe", "--version"])
+            .check_run()
+            .with_context(|| {
+                format!(
+                    "Failed to run bwrap as uid {BUILD_UID} and gid {BUILD_GID}, which must be \
+                     allowed to create user namespaces and to access {:?}",
+                    ret.dir
+                )
+            })?;
         Ok(ret)
     }
 
@@ -326,6 +374,8 @@ impl OverlayBuilder {
 
                 trace!("Creating toolchain directory for {}", tc.archive_id);
                 fs::create_dir(&toolchain_dir)?;
+                chown(&toolchain_dir, Some(BUILD_UID), Some(BUILD_GID))
+                    .context("Failed to change owner of toolchain directory")?;
 
                 run_in_root(&toolchain_dir, || {
                     tar::Archive::new(GzDecoder::new(toolchain_rdr))
@@ -374,11 +424,33 @@ impl OverlayBuilder {
             .dir
             .join("builds")
             .join(format!("{}-{}", tc.archive_id, id));
-        fs::create_dir(&build_dir)?;
+        create_traversable_dir(&build_dir)?;
         Ok(OverlaySpec {
             build_dir,
             toolchain_dir,
         })
+    }
+
+    // Bubblewrap notes:
+    // - It is started as the build user (see BUILD_UID), without supplementary
+    //   groups: std drops them when a command run by root changes its uid
+    // - bubblewrap run by a non-root user leaves the command no capabilities;
+    //   dropping them explicitly doesn't hurt
+    // - --unshare-all is not ideal as it happily continues if it fails to unshare either
+    //   the user or cgroups namespace, so we list everything explicitly
+    // - The order of bind vs proc + dev is important - the new root must be put in place
+    //   first, otherwise proc and dev get hidden
+    fn bubblewrap_command(bubblewrap: &Path, root: &Path) -> Command {
+        let mut cmd = Command::new(bubblewrap);
+        cmd.uid(BUILD_UID)
+            .gid(BUILD_GID)
+            .args(BWRAP_ISOLATION_ARGS)
+            .arg("--bind")
+            .arg(root)
+            .arg("/")
+            .args(["--proc", "/proc"])
+            .args(["--dev", "/dev"]);
+        cmd
     }
 
     fn perform_build(
@@ -424,6 +496,9 @@ impl OverlayBuilder {
                         .context("Failed to create overlay upper directory")?;
                     fs::create_dir(&target_dir)
                         .context("Failed to create overlay target directory")?;
+                    // The root of the overlay takes its owner from the upper directory
+                    chown(&upper_dir, Some(BUILD_UID), Some(BUILD_GID))
+                        .context("Failed to change owner of overlay upper directory")?;
 
                     let () = Overlay::writable(
                         iter::once(overlay.toolchain_dir.as_path()),
@@ -471,28 +546,8 @@ impl OverlayBuilder {
                     })?;
 
                     trace!("performing compile");
-                    // Bubblewrap notes:
-                    // - We're running as uid 0 (to do the mounts above), and so bubblewrap is run as uid 0
-                    // - There's special handling in bubblewrap to compare uid and euid - of interest to us,
-                    //   if uid == euid == 0, bubblewrap preserves capabilities (not good!) so we explicitly
-                    //   drop all capabilities
-                    // - By entering a new user namespace means any set of capabilities do not apply to any
-                    //   other user namespace, i.e. you lose privileges. This is not strictly necessary because
-                    //   we're dropping caps anyway so it's irrelevant which namespace we're in, but it doesn't
-                    //   hurt.
-                    // - --unshare-all is not ideal as it happily continues if it fails to unshare either
-                    //   the user or cgroups namespace, so we list everything explicitly
-                    // - The order of bind vs proc + dev is important - the new root must be put in place
-                    //   first, otherwise proc and dev get hidden
-                    let mut cmd = Command::new(bubblewrap);
-                    cmd.args(BWRAP_ISOLATION_ARGS)
-                        .arg("--bind")
-                        .arg(&target_dir)
-                        .arg("/")
-                        .args(["--proc", "/proc"])
-                        .args(["--dev", "/dev"])
-                        .arg("--chdir")
-                        .arg(cwd);
+                    let mut cmd = Self::bubblewrap_command(bubblewrap, &target_dir);
+                    cmd.arg("--chdir").arg(cwd);
                     let compile_output =
                         run_bwrap_job(cmd, &env_vars, Path::new(&executable), &arguments)
                             .context("Failed to retrieve output from compile")?;
@@ -1002,14 +1057,23 @@ mod tests {
 
     #[test]
     fn builder_dir_is_private() {
-        use std::os::unix::fs::PermissionsExt;
+        if !nix::unistd::geteuid().is_root() {
+            // The directory is given to the build group
+            return;
+        }
+        // Whatever the umask, the build user must get through to its job's tree.
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { libc::umask(0o077) };
         let td = tempfile::tempdir().unwrap();
         let dir = td.path().join("build");
         create_builder_dirs(&dir).unwrap();
-        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o700, "{mode:o}");
-        assert!(dir.join("builds").is_dir());
-        assert!(dir.join("toolchains").is_dir());
+        let meta = std::fs::metadata(&dir).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o710, "{:o}", meta.mode());
+        assert_eq!(meta.gid(), BUILD_GID);
+        for sub in ["builds", "toolchains"] {
+            let mode = std::fs::metadata(dir.join(sub)).unwrap().mode();
+            assert_eq!(mode & 0o777, 0o755, "{sub}: {mode:o}");
+        }
     }
 
     // A job in our session can kill the build server or type into its terminal.
@@ -1036,6 +1100,7 @@ mod tests {
     use flate2::write::GzEncoder;
     use sccache::util::Digest;
     use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
 
     fn sandbox_bwrap() -> Option<Command> {
         let bwrap = which::which("bwrap").ok()?;
@@ -1166,10 +1231,37 @@ mod tests {
             .insert_with(&tc, |mut file| file.write_all(&archive))
             .unwrap();
 
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { libc::umask(0o077) };
         let overlay = builder.prepare_overlay_dirs(&tc, &tccache).unwrap();
+        let mode = fs::metadata(&overlay.build_dir).unwrap().mode();
+        assert_eq!(mode & 0o777, 0o755, "{mode:o}");
         let tc_dir = overlay.toolchain_dir.join(tc_dir);
         assert!(tc_dir.join("direct").exists());
         assert!(tc_dir.join("through_link").exists());
         assert_eq!(fs::read_dir(&host_dir).unwrap().count(), 0);
+
+        // Unpacked with the build user's fs ids, which this thread doesn't have
+        let unpacked = fs::metadata(tc_dir.join("direct")).unwrap();
+        assert_eq!((unpacked.uid(), unpacked.gid()), (BUILD_UID, BUILD_GID));
+        let created_here = fs::File::create(host_dir.join("file")).unwrap();
+        assert_eq!(created_here.metadata().unwrap().uid(), 0);
+    }
+
+    #[test]
+    fn bwrap_jobs_do_not_run_as_root() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let Ok(bwrap) = which::which("bwrap") else {
+            return;
+        };
+        let output = OverlayBuilder::bubblewrap_command(&bwrap, Path::new("/"))
+            .args(["--", "sh", "-c", "id -u; id -g; id -G"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let ids = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(ids, format!("{BUILD_UID}\n{BUILD_GID}\n{BUILD_GID}\n"));
     }
 }
