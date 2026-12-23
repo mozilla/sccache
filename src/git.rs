@@ -25,8 +25,11 @@ pub fn worktree_root(dir: &Path) -> Option<String> {
     toplevel.to_str().map(str::to_owned)
 }
 
-/// `root`, the working tree root of `dir`, as spelled in `dir`, which may go through a symlink.
+/// `root`, the working tree root of `dir`, as spelled in `dir` through a symlink, if it is.
 pub fn worktree_root_via(dir: &Path, root: &str) -> Option<String> {
+    if dir.starts_with(root) {
+        return None;
+    }
     dir.ancestors()
         .find(|via| real_path(via).is_some_and(|real| real == Path::new(root)))?
         .to_str()
@@ -92,7 +95,7 @@ mod test {
                 worktree_root_via(&link.join("src"), a).as_deref(),
                 link.to_str()
             );
-            assert_eq!(worktree_root_via(&src, a).as_deref(), Some(a));
+            assert_eq!(worktree_root_via(&src, a), None);
             let into = tmp.join("into");
             std::os::unix::fs::symlink(&src, &into).unwrap();
             assert_eq!(worktree_root_via(&into.join("deep"), a), None);
