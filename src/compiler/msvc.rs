@@ -700,7 +700,7 @@ pub fn parse_arguments(
 
     // Custom iterator to expand `@` arguments which stand for reading a file
     // and interpreting it as a list of more arguments.
-    let it = ExpandIncludeFile::new(cwd, arguments);
+    let it = ExpandIncludeFile::new(cwd, arguments, is_clang);
     let mut it = ArgsIter::new(it, (&ARGS[..], &SLASH_ARGS[..]));
     if is_clang {
         it = it.with_double_dashes();
@@ -1498,15 +1498,18 @@ struct ExpandIncludeFile<'a> {
     /// These are also reversed compared to the order in the response file,
     /// so they can be visited in front-to-back order by popping from the end.
     stack: Vec<OsString>,
+    /// clang-cl reads response files as UTF-8, where cl.exe uses the code page.
+    is_clang: bool,
 }
 
 impl<'a> ExpandIncludeFile<'a> {
-    pub fn new(cwd: &'a Path, args: &[OsString]) -> Self {
+    pub fn new(cwd: &'a Path, args: &[OsString], is_clang: bool) -> Self {
         ExpandIncludeFile {
             // Reverse the provided iterator so we can pop from end to visit in the original order.
             args: args.iter().rev().map(|a| a.to_owned()).collect(),
             stack: Vec::new(),
             cwd,
+            is_clang,
         }
     }
 }
@@ -1531,7 +1534,12 @@ impl Iterator for ExpandIncludeFile<'_> {
             };
             let file_path = self.cwd.join(file_arg);
             // Read the contents of the response file, accounting for non-utf8 encodings.
-            let content = match File::open(&file_path).and_then(|mut file| read_text(&mut file)) {
+            let read = if self.is_clang {
+                read_clang_text
+            } else {
+                read_text
+            };
+            let content = match File::open(&file_path).and_then(|mut file| read(&mut file)) {
                 Ok(content) => content,
                 Err(err) => {
                     debug!("failed to read @-file `{}`: {}", file_path.display(), err);
@@ -1558,6 +1566,26 @@ fn decode_with_codepage(codepage: u32, buf: &[u8]) -> io::Result<String> {
 
     let wide = crate::util::multi_byte_to_wide_char(codepage, MB_ERR_INVALID_CHARS, buf)?;
     String::from_utf16(&wide).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Reads a clang-cl response file: a BOM names the encoding, and without one it is UTF-8.
+/// Text that doesn't decode is an error, so the `@file` is left for the compiler to read.
+fn read_clang_text<R>(reader: &mut R) -> io::Result<String>
+where
+    R: Read,
+{
+    let mut buf = Vec::new();
+    reader.read_to_end(&mut buf)?;
+    let (encoding, _) = encoding_rs::Encoding::for_bom(&buf).unwrap_or((encoding_rs::UTF_8, 0));
+    let (result, _, has_error) = encoding.decode(&buf);
+    if has_error {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "failed to decode text",
+        ))
+    } else {
+        Ok(result.into_owned())
+    }
 }
 
 /// Reads text with a UTF-8 or UTF-16 BOM; without a BOM, uses the Windows ANSI code page
@@ -2139,6 +2167,34 @@ mod test {
             CompilerArguments::CannotCache("multiple input files", Some("[\"-fPIC\"]".to_string())),
             parse_arguments_clang(args)
         );
+    }
+
+    #[test]
+    fn parse_clang_response_file_is_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let rsp = dir.path().join("args.rsp");
+        // UTF-8 "é" without a BOM: clang-cl reads it as one character.
+        std::fs::write(&rsp, "-DFOO=café\n").unwrap();
+        let at_file = OsString::from(format!("@{}", rsp.display()));
+        let args = vec![
+            OsString::from("-c"),
+            OsString::from("foo.c"),
+            at_file.clone(),
+        ];
+        let ParsedArguments {
+            preprocessor_args, ..
+        } = match parse_arguments_clang(args.clone()) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_eq!(ovec!["-DFOO=café"], preprocessor_args);
+
+        // Bytes that aren't UTF-8 are left to the compiler: the @file is not expanded.
+        std::fs::write(&rsp, b"-DFOO=caf\xe9\n").unwrap();
+        assert!(!matches!(
+            parse_arguments_clang(args),
+            CompilerArguments::Ok(_)
+        ));
     }
 
     #[test]
