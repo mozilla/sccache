@@ -15,12 +15,14 @@
 
 use crate::cache::CacheMode;
 use crate::errors::*;
-use base64::Engine;
-use base64::prelude::BASE64_STANDARD;
 use opendal::Operator;
 use opendal::{OperationContext, services::Gcs};
 use opendal_layer_logging::LoggingLayer;
-use reqsign_google::{FileCredentialProvider, ServiceAccountTokenCredentialProvider};
+use reqsign_core::{Context as SignContext, ProvideCredential};
+use reqsign_google::{
+    Credential, FileCredentialProvider, ServiceAccountTokenCredentialProvider,
+    StaticCredentialProvider, TokenCredentialProvider,
+};
 use serde::Deserialize;
 use url::Url;
 
@@ -72,7 +74,11 @@ impl GCSCache {
                 )
             } else {
                 match credential_with_default_format(path) {
-                    Some(credential) => builder.credential(&credential),
+                    Some(credential) => builder.credential_provider(RewrittenCredentialProvider {
+                        path: path.to_owned(),
+                        inner: StaticCredentialProvider::new(credential)
+                            .with_scope(rw_to_scope(rw_mode)),
+                    }),
                     None => builder.credential_path(path),
                 }
             };
@@ -89,7 +95,9 @@ impl GCSCache {
                 .map_err(|e| anyhow!("Failed to create runtime for token fetch: {e}"))?
                 .block_on(fetch_taskcluster_token(cred_url, rw_to_scope(rw_mode)))
                 .map_err(|e| anyhow!("Failed to fetch TaskCluster token: {e}"))?;
-            builder = builder.token(token);
+            // Added last so it comes first: custom providers are tried before `token`, and the
+            // TaskCluster token must win over GOOGLE_APPLICATION_CREDENTIALS.
+            builder = builder.credential_provider(TokenCredentialProvider::new(token));
         }
 
         let op = Operator::new(builder)?
@@ -123,7 +131,34 @@ fn credential_with_default_format(path: &str) -> Option<String> {
         return None;
     }
     source.insert("format".to_owned(), serde_json::json!({"type": "text"}));
-    Some(BASE64_STANDARD.encode(serde_json::to_vec(&credential).ok()?))
+    serde_json::to_string(&credential).ok()
+}
+
+// reqsign logs credential providers with `{:?}`, and the derived `Debug` of
+// `StaticCredentialProvider` prints the whole file, including any literal
+// secret in it (e.g. a header for the subject token URL).
+struct RewrittenCredentialProvider {
+    path: String,
+    inner: StaticCredentialProvider,
+}
+
+impl std::fmt::Debug for RewrittenCredentialProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RewrittenCredentialProvider")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProvideCredential for RewrittenCredentialProvider {
+    type Credential = Credential;
+
+    async fn provide_credential(
+        &self,
+        ctx: &SignContext,
+    ) -> reqsign_core::Result<Option<Self::Credential>> {
+        self.inner.provide_credential(ctx).await
+    }
 }
 
 /// Fetch token from TaskCluster for GCS authentication
@@ -168,6 +203,7 @@ struct TaskClusterToken {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
     use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter};
     use serde_json::json;
     use std::collections::HashMap;
@@ -253,14 +289,7 @@ mod tests {
             if let Some(format) = &format {
                 source["format"] = format.clone();
             }
-            let credential = json!({
-                "type": "external_account",
-                "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/test/providers/test",
-                "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
-                "token_url": "https://sts.googleapis.com/v1/token",
-                "credential_source": source
-            })
-            .to_string();
+            let credential = external_account(source).to_string();
             let credential_path = dir.path().join("external-account.json");
             std::fs::write(&credential_path, &credential).unwrap();
             // An explicit credential path must take precedence over the environment.
@@ -299,6 +328,182 @@ mod tests {
                 // Repeated requests reuse the exchanged access token.
                 assert_eq!(exchanges.load(Ordering::SeqCst), 1);
             }
+        }
+    }
+
+    /// Records every log line, so a test can check what reqsign printed.
+    struct CapturingLogger(std::sync::Mutex<Vec<String>>);
+
+    impl log::Log for CapturingLogger {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            self.0.lock().unwrap().push(record.args().to_string());
+        }
+        fn flush(&self) {}
+    }
+
+    #[test]
+    fn test_rewritten_credential_is_not_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("external-account.json");
+        std::fs::write(
+            &path,
+            external_account(json!({
+                "url": "https://issuer.example/token",
+                "headers": {"Authorization": "Bearer test-secret"}
+            }))
+            .to_string(),
+        )
+        .unwrap();
+        let path = path.to_str().unwrap();
+        let provider = RewrittenCredentialProvider {
+            path: path.to_owned(),
+            inner: StaticCredentialProvider::new(credential_with_default_format(path).unwrap()),
+        };
+        let debug = format!("{provider:?}");
+        assert!(debug.contains(&format!("{path:?}")), "{debug}");
+        assert!(!debug.contains("test-secret"), "{debug}");
+
+        // reqsign logs every provider it tries.
+        static LOGGER: CapturingLogger = CapturingLogger(std::sync::Mutex::new(Vec::new()));
+        if log::set_logger(&LOGGER).is_err() {
+            eprintln!("skipping the log check: another logger is already installed");
+            return;
+        }
+        log::set_max_level(log::LevelFilter::Debug);
+
+        let op = temp_env::with_var("GOOGLE_APPLICATION_CREDENTIALS", None::<&str>, || {
+            GCSCache::build(
+                "test-bucket",
+                "",
+                Some(path),
+                None,
+                CacheMode::ReadOnly,
+                None,
+            )
+        })
+        .unwrap()
+        .with_context(
+            OperationContext::new()
+                .with_http_transport(HttpTransporter::new(RecordingTransport(Default::default()))),
+        );
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _ = runtime.block_on(op.read(".sccache_check"));
+
+        let logs = LOGGER.0.lock().unwrap().join("\n");
+        assert!(logs.contains("RewrittenCredentialProvider"), "{logs}");
+        assert!(!logs.contains("test-secret"), "{logs}");
+    }
+
+    fn external_account(source: serde_json::Value) -> serde_json::Value {
+        json!({
+            "type": "external_account",
+            "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/test/providers/test",
+            "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+            "token_url": "https://sts.googleapis.com/v1/token",
+            "credential_source": source
+        })
+    }
+
+    /// Serves one TaskCluster credentials request, and returns its URL.
+    fn serve_taskcluster_token() -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            let body = json!({"accessToken": "taskcluster-token", "expireTime": ""}).to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        (format!("http://127.0.0.1:{port}/credentials"), server)
+    }
+
+    /// Records the URL and authorization of every request, and answers 404.
+    struct RecordingTransport(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl HttpTransport for RecordingTransport {
+        async fn fetch(
+            &self,
+            req: http::Request<Buffer>,
+        ) -> opendal::Result<http::Response<HttpBody>> {
+            let auth = req
+                .headers()
+                .get("authorization")
+                .map(|v| v.to_str().unwrap().to_owned());
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{} {auth:?}", req.uri()));
+            Ok(http::Response::builder()
+                .status(404)
+                .body(HttpBody::new(futures::stream::empty(), Some(0)))
+                .unwrap())
+        }
+    }
+
+    // SCCACHE_GCS_CREDENTIALS_URL wins over a credential file, whatever its type.
+    #[test]
+    fn test_credentials_url_wins_over_a_credential_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credential.json");
+        for credential in [
+            external_account(json!({"url": "https://issuer.example/token"})),
+            json!({
+                "type": "service_account",
+                "client_email": "sccache@test.iam.gserviceaccount.com",
+                "private_key": include_str!("../../tests/test-service-account-key.pem"),
+            }),
+        ] {
+            std::fs::write(&path, credential.to_string()).unwrap();
+            let (credentials_url, server) = serve_taskcluster_token();
+            let op = temp_env::with_vars(
+                [
+                    ("GOOGLE_APPLICATION_CREDENTIALS", None::<&str>),
+                    ("NO_PROXY", Some("127.0.0.1")),
+                ],
+                || {
+                    GCSCache::build(
+                        "test-bucket",
+                        "",
+                        path.to_str(),
+                        None,
+                        CacheMode::ReadOnly,
+                        Some(&credentials_url),
+                    )
+                },
+            )
+            .unwrap();
+            server.join().unwrap();
+
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let op = op.with_context(
+                OperationContext::new()
+                    .with_http_transport(HttpTransporter::new(RecordingTransport(seen.clone()))),
+            );
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let _ = runtime.block_on(op.read(".sccache_check"));
+
+            // Only the read itself, with the TaskCluster token: the file was never used.
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "{credential}: {seen:?}");
+            assert!(
+                seen[0].starts_with("https://storage.googleapis.com/")
+                    && seen[0].ends_with("Some(\"Bearer taskcluster-token\")"),
+                "{credential}: {seen:?}"
+            );
         }
     }
 
