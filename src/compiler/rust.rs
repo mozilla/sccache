@@ -1989,38 +1989,24 @@ fn parse_arguments(
         cannot_cache!("unsupported --emit");
     }
 
-    // Figure out the dep-info filename, if emitting dep-info.
-    let dep_info = if emit.contains("dep-info") {
-        let mut dep_info = crate_name.clone();
-        if let Some(extra_filename) = extra_filename.clone() {
-            dep_info.push_str(&extra_filename[..]);
-        }
-        // rustc replaces the extension, so `-C extra-filename=-1.2.3` names `<crate>-1.2.d`.
-        Some(
-            Path::new(&dep_info)
-                .with_extension("d")
-                .to_string_lossy()
-                .into_owned(),
-        )
-    } else {
-        None
+    // rustc names the dep-info and gcno files by replacing the extension of the crate name plus
+    // extra-filename, so `-C extra-filename=-1.2.3` gives `<crate>-1.2.d`.
+    let mut file_stem = crate_name.clone();
+    if let Some(extra_filename) = extra_filename {
+        file_stem.push_str(&extra_filename);
+    }
+    let with_extension = |extension: &str| {
+        Path::new(&file_stem)
+            .with_extension(extension)
+            .to_string_lossy()
+            .into_owned()
     };
 
+    // Figure out the dep-info filename, if emitting dep-info.
+    let dep_info = emit.contains("dep-info").then(|| with_extension("d"));
+
     // Figure out the gcno filename, if producing gcno files with `-Zprofile`.
-    let gcno = if gcno && emit.contains("link") {
-        let mut gcno = crate_name.clone();
-        if let Some(extra_filename) = extra_filename {
-            gcno.push_str(&extra_filename[..]);
-        }
-        Some(
-            Path::new(&gcno)
-                .with_extension("gcno")
-                .to_string_lossy()
-                .into_owned(),
-        )
-    } else {
-        None
-    };
+    let gcno = (gcno && emit.contains("link")).then(|| with_extension("gcno"));
 
     // Locate all static libs specified on the commandline.
     let staticlibs = static_lib_names
@@ -3777,7 +3763,6 @@ LLVM version: 15.0.2
 "#;
 
     #[test]
-    #[allow(clippy::cognitive_complexity)]
     fn test_parse_arguments_dep_info_and_gcno_names_follow_extension() {
         // rustc replaces the extension of the crate-name plus extra-filename.
         let h = parses!(
@@ -3827,6 +3812,7 @@ LLVM version: 15.0.2
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn test_parse_arguments_simple() {
         let h = parses!(
             "--emit",
