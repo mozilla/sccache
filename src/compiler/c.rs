@@ -464,9 +464,13 @@ where
         let needs_preprocessing = self.parsed_args.language.needs_c_preprocessing();
 
         let use_preprocessor_cache_mode = if needs_preprocessing {
+            // nvcc runs -P or -EP, so its output has no line markers naming the included
+            // files. A stray `# N "file"` in that output would be stored as the only
+            // dependency, so nvcc does not use this mode.
             let can_use_preprocessor_cache_mode = preprocessor_cache_mode_config
                 .use_preprocessor_cache_mode
-                && !too_hard_for_preprocessor_cache_mode;
+                && !too_hard_for_preprocessor_cache_mode
+                && !matches!(self.compiler.kind(), CCompilerKind::Nvcc);
 
             let mut use_preprocessor_cache_mode = can_use_preprocessor_cache_mode;
 
