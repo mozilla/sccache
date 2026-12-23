@@ -1754,25 +1754,6 @@ mod test {
     }
 
     #[test]
-    fn test_parse_arguments_default_output_in_cwd() {
-        let args = ovec!["-c", "sub/dir/foo.c"];
-        let outputs = match parse_arguments(args) {
-            CompilerArguments::Ok(args) => args.outputs,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: PathBuf::from("foo.obj"),
-                    optional: false
-                }
-            )
-        );
-    }
-
-    #[test]
     fn test_parse_arguments_simple() {
         let args = ovec!["-c", "foo.c", "-Fofoo.obj"];
         let ParsedArguments {
@@ -2040,6 +2021,25 @@ mod test {
         assert!(preprocessor_args.is_empty());
         assert!(common_args.is_empty());
         assert!(!msvc_show_includes);
+    }
+
+    #[test]
+    fn test_parse_arguments_default_output_in_cwd() {
+        let args = ovec!["-c", "sub/dir/foo.c"];
+        let outputs = match parse_arguments(args) {
+            CompilerArguments::Ok(args) => args.outputs,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_map_contains!(
+            outputs,
+            (
+                "obj",
+                ArtifactDescriptor {
+                    path: PathBuf::from("foo.obj"),
+                    optional: false
+                }
+            )
+        );
     }
 
     #[test]
