@@ -319,7 +319,7 @@ pub fn generate_compile_commands(
     let (unhashed_args, keep_dir, num_parallel) = {
         let mut keep = false;
         let mut keep_dir: Option<PathBuf> = None;
-        // nvcc uses the last -keep-dir, and the last -t or --threads with a number.
+        // The last -keep-dir wins, and the last valid count of each kind; --threads beats -t.
         let mut t_threads = None;
         let mut long_threads = None;
         let mut rest = Vec::with_capacity(parsed_args.unhashed_args.len());
@@ -2003,6 +2003,8 @@ mod test {
                 &NvccHostCompiler::Gcc,
             )
             .unwrap();
+            // Generating the commands leaves a persistent temp directory behind.
+            std::fs::remove_dir_all(&command.temp_dir).unwrap();
             command
         };
 
@@ -2054,6 +2056,38 @@ mod test {
             "foo.o"
         );
         assert_eq!(generate(a).num_parallel, 5);
+
+        // The last of each repeated option wins, and other arguments are kept in order.
+        let mut a = parses!(
+            "-keep",
+            "-keep-dir",
+            "first",
+            "-t2",
+            "--threads",
+            "3",
+            "-keep-dir",
+            "second",
+            "-t4",
+            "--threads",
+            "6",
+            "-c",
+            "foo.cu",
+            "-o",
+            "foo.o"
+        );
+        a.unhashed_args.insert(0, "--stays-first".into());
+        a.unhashed_args.push("--stays-last".into());
+        let command = generate(a);
+        assert_eq!(command.keep_dir, Some(cwd.join("second")));
+        assert_eq!(command.num_parallel, 6);
+        let stayed: Vec<&OsString> = command
+            .arguments
+            .iter()
+            .filter(|arg| arg.to_string_lossy().starts_with("--stays"))
+            .collect();
+        assert_eq!(stayed, ["--stays-first", "--stays-last"]);
+        let a = parses!("-t2", "-t4", "-c", "foo.cu", "-o", "foo.o");
+        assert_eq!(generate(a).num_parallel, 4);
 
         // -keep alone keeps the files in the working directory; -keep-dir alone keeps none.
         let command = generate(parses!("-keep", "-c", "foo.cu", "-o", "foo.o"));
