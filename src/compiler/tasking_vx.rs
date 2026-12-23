@@ -148,7 +148,7 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     flag!("-E", TooHardFlag),
     take_arg!("-H", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
     take_arg!("-I", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
-    take_arg!("-L", OsString, CanBeSeparated, PassThrough),
+    take_arg!("-L", OsString, Concatenated, PassThrough),
     take_arg!("-U", OsString, CanBeSeparated, PreprocessorArgument),
     flag!("-V", NotCompilationFlag),
     flag!("-c", DoCompilation),
@@ -606,6 +606,22 @@ mod test {
         );
         assert_eq!(ovec!["-fabc"], common_args);
         assert!(!msvc_show_includes);
+    }
+
+    #[test]
+    fn test_parse_arguments_bare_library_path_flag_takes_no_value() {
+        // A bare `-L` is --ignore-default-library-path; the next word is a separate option.
+        let args = stringvec!["-c", "foo.c", "-L", "-DFOO", "-o", "foo.o"];
+        let ParsedArguments {
+            preprocessor_args,
+            common_args,
+            ..
+        } = match parse_arguments_(args) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_eq!(ovec!["-DFOO"], preprocessor_args);
+        assert_eq!(ovec!["-L"], common_args);
     }
 
     #[test]
