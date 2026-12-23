@@ -1478,12 +1478,19 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-keep-dir", OsString, CanBeSeparated(b'='), Unhashed),
     take_arg!("-maxrregcount", OsString, CanBeSeparated(b'='), PassThrough),
     flag!("-nohdinitlist", PreprocessorArgumentFlag),
+    // Without their own rows, these would be read as `-o<file>`.
+    flag!("-objtemp", PassThroughFlag),
+    take_arg!("-odir", OsString, CanBeSeparated(b'='), PassThrough),
+    take_arg!("-opt-info", OsString, Concatenated(b'='), PassThrough),
+    // An options file changes the compile in ways sccache can't hash.
+    take_arg!("-optf", OsString, CanBeSeparated(b'='), TooHard),
     flag!("-optix-ir", DoCompilation),
     flag!("-ptx", DoCompilation),
     take_arg!("-rdc", OsString, CanBeSeparated(b'='), PreprocessorArgument),
     flag!("-save-temps", UnhashedFlag),
     take_arg!("-t", OsString, CanBeSeparated, Unhashed),
     take_arg!("-t=", OsString, Concatenated, Unhashed),
+    take_arg!("-target-dir", OsString, Concatenated(b'='), PassThrough),
     take_arg!("-time", OsString, CanBeSeparated, TooHard),
     take_arg!("-time=", OsString, Concatenated, TooHard),
     take_arg!("-x", OsString, CanBeSeparated(b'='), Language),
@@ -1521,6 +1528,55 @@ mod test {
         }
         .parse_arguments(&arguments, ".".as_ref(), &[])
     }
+    #[test]
+    fn test_parse_arguments_nvcc_o_prefixed_options_are_not_output() {
+        // -optf names an options file sccache can't hash, so the compile is refused.
+        assert_eq!(
+            CompilerArguments::CannotCache("-optf", None),
+            parse_arguments_nvc(stringvec!["-c", "foo.cu", "-o", "foo.o", "-optf=opts.txt"])
+        );
+        let ParsedArguments {
+            outputs,
+            common_args,
+            ..
+        } = match parse_arguments_nvc(stringvec![
+            "-c",
+            "foo.cu",
+            "-o",
+            "foo.o",
+            "-objtemp",
+            "-odir",
+            "dir",
+            "-opt-info=all",
+            "-target-dir=target"
+        ]) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_map_contains!(
+            outputs,
+            (
+                "obj",
+                ArtifactDescriptor {
+                    path: PathBuf::from("foo.o"),
+                    optional: false
+                }
+            )
+        );
+        for arg in [
+            "-objtemp",
+            "-odir",
+            "dir",
+            "-opt-info=all",
+            "-target-dir=target",
+        ] {
+            assert!(
+                common_args.contains(&OsString::from(arg)),
+                "{arg} in {common_args:?}"
+            );
+        }
+    }
+
     fn parse_arguments_nvc(arguments: Vec<String>) -> CompilerArguments<ParsedArguments> {
         let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
         Nvcc {
