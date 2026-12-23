@@ -2147,13 +2147,17 @@ where
                 )
             })
             .collect();
-        // `filtered_arguments` omits --emit and --out-dir arguments.
+        // `filtered_arguments` omits --emit, --out-dir and -C extra-filename arguments.
         // It's used for invoking rustc with `--emit=dep-info` to get the list of
-        // source files for this crate.
+        // source files for this crate. That run passes `-o`, which makes rustc warn
+        // that it ignores extra-filename.
         let filtered_arguments = os_string_arguments
             .iter()
             .filter_map(|(arg, val)| {
-                if arg == "--emit" || arg == "--out-dir" {
+                let extra_filename = val
+                    .as_ref()
+                    .is_some_and(|v| v.to_string_lossy().starts_with("extra-filename="));
+                if arg == "--emit" || arg == "--out-dir" || extra_filename {
                     None
                 } else {
                     Some((arg, val))
@@ -4857,6 +4861,9 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             // A long command line comes as a response file, see `arguments_for_spawn`.
             let args: Vec<OsString> = ExpandResponseFile::new(Path::new(""), args).collect();
             assert_no_incremental_dir(&args);
+            // rustc warns that `-o` makes it ignore extra-filename.
+            let extra = |a: &OsString| a.to_string_lossy().starts_with("extra-filename=");
+            assert!(!args.iter().any(extra), "{args:?}");
             let mut dep_info_path = None;
             let mut it = args.iter();
             while let Some(a) = it.next() {
@@ -5154,7 +5161,14 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             #[cfg(feature = "dist-client")]
             rlib_dep_reader: None,
             parsed_args: ParsedArguments {
-                arguments: vec![],
+                arguments: vec![Argument::WithValue(
+                    "-C",
+                    ArgData::CodeGen(ArgCodegen {
+                        opt: "extra-filename".to_owned(),
+                        value: Some("-abc".to_owned()),
+                    }),
+                    ArgDisposition::Separated,
+                )],
                 output_dir: "out".into(),
                 externs: vec![],
                 crate_link_paths: vec![],
