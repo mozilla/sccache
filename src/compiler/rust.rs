@@ -1852,7 +1852,14 @@ fn parse_arguments(
             Some(Extern(ArgExtern { path, .. })) => externs.extend(path.clone()),
             Some(CodeGen(ArgCodegen { opt, value })) => {
                 match (opt.as_ref(), value) {
-                    ("extra-filename", Some(value)) => extra_filename = Some(value.to_owned()),
+                    ("extra-filename", Some(value)) => {
+                        // A separator makes rustc write into a subdirectory, and a newline splits
+                        // the name in --print file-names output, so the outputs would not match.
+                        if value.contains(['/', '\\', '\n']) {
+                            cannot_cache!("extra-filename")
+                        }
+                        extra_filename = Some(value.to_owned());
+                    }
                     ("extra-filename", None) => cannot_cache!("extra-filename"),
                     ("linker", Some(value)) => linker = Some(value.to_owned()),
                     ("link-arg" | "link-args", value) => link_arg = value.clone(),
@@ -2484,7 +2491,8 @@ where
                 .cloned()
                 .collect();
             for lib in rlibs {
-                let rmeta = lib.replacen(".rlib", ".rmeta", 1);
+                // Only the extension changes, even if the name itself contains ".rlib".
+                let rmeta = format!("{}.rmeta", lib.strip_suffix(".rlib").unwrap_or(&lib));
                 // Do this defensively for future versions of rustc that may
                 // be fixed.
                 if !outputs.contains(&rmeta) {
@@ -3765,6 +3773,28 @@ host: x86_64-unknown-linux-gnu
 release: 1.66.1
 LLVM version: 15.0.2
 "#;
+
+    #[test]
+    fn test_parse_arguments_extra_filename_with_separator_cannot_cache() {
+        for extra in ["-x/y", "-x\\y", "-x\ny"] {
+            assert_eq!(
+                CompilerArguments::CannotCache("extra-filename", None),
+                _parse_arguments(&[
+                    "--emit".to_string(),
+                    "link".to_string(),
+                    "foo.rs".to_string(),
+                    "--out-dir".to_string(),
+                    "out".to_string(),
+                    "--crate-name".to_string(),
+                    "foo".to_string(),
+                    "--crate-type".to_string(),
+                    "lib".to_string(),
+                    "-C".to_string(),
+                    format!("extra-filename={extra}"),
+                ])
+            );
+        }
+    }
 
     #[test]
     #[allow(clippy::cognitive_complexity)]
@@ -5244,6 +5274,70 @@ foo.rs:
                 rmeta = out_dir.join("libfoo-abc.rmeta").display(),
             )
         );
+    }
+
+    #[test]
+    fn test_generate_hash_key_rmeta_name_replaces_only_the_extension() {
+        let f = TestFixture::new();
+        f.touch("foo.rs").unwrap();
+        let emit = ["link", "metadata"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut hasher = Box::new(RustHasher {
+            executable: "rustc".into(),
+            host: "x86-64-unknown-unknown-unknown".to_owned(),
+            version: TEST_RUSTC_VERSION.to_string(),
+            sysroot: f.tempdir.path().join("sysroot"),
+            #[cfg(feature = "dist-client")]
+            target_libdir: f.tempdir.path().join("sysroot/lib/rustlib/fake-target/lib"),
+            compiler_shlibs_digests: vec![],
+            dist_archive: Some("/toolchains/rust.tar.gz".into()),
+            #[cfg(feature = "dist-client")]
+            rlib_dep_reader: None,
+            parsed_args: ParsedArguments {
+                arguments: vec![],
+                output_dir: "out".into(),
+                externs: vec![],
+                crate_link_paths: vec![],
+                staticlibs: vec![],
+                crate_name: "foo".into(),
+                crate_types: CrateTypes {
+                    rlib: true,
+                    staticlib: false,
+                    proc_macro: false,
+                },
+                dep_info: None,
+                emit,
+                color_mode: ColorMode::Auto,
+                has_json: false,
+                gcno: None,
+                target_json: None,
+                linker: None,
+            },
+        });
+        let creator = new_creator();
+        mock_dep_info(&creator, &["foo.rs"]);
+        mock_file_names(&creator, &["libfoo-a.rlib-b.rlib"]);
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle().clone();
+        let res = hasher
+            .generate_hash_key(
+                &creator,
+                f.tempdir.path().to_owned(),
+                vec![],
+                false,
+                &pool,
+                false,
+                Arc::new(MockStorage::new(None, false)),
+                CacheControl::Default,
+            )
+            .wait()
+            .unwrap();
+
+        let mut out = res.compilation.outputs().map(|k| k.key).collect::<Vec<_>>();
+        out.sort();
+        assert_eq!(out, ["libfoo-a.rlib-b.rlib", "libfoo-a.rlib-b.rmeta"]);
     }
 
     #[test]
