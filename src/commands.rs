@@ -54,19 +54,36 @@ pub const DEFAULT_PORT: u16 = 4226;
 /// The number of milliseconds to wait for server startup.
 const SERVER_STARTUP_TIMEOUT: Duration = Duration::from_millis(10000);
 
-/// Get the port on which the server should listen.
-fn get_addr() -> crate::net::SocketAddr {
+/// Get the address on which the server should listen, or an error if it is invalid.
+fn get_addr() -> Result<crate::net::SocketAddr> {
+    server_addr(
+        env::var_os("SCCACHE_SERVER_UDS"),
+        env::var("SCCACHE_SERVER_PORT").ok(),
+    )
+}
+
+fn server_addr(uds: Option<OsString>, port: Option<String>) -> Result<crate::net::SocketAddr> {
+    // A socket in a private directory is how users keep other local accounts out, so a value
+    // we can't use must be an error, not a silent switch to the TCP port.
     #[cfg(unix)]
-    if let Ok(addr) = env::var("SCCACHE_SERVER_UDS")
-        && let Ok(uds) = crate::net::SocketAddr::parse_uds(&addr)
-    {
-        return uds;
+    if let Some(uds) = uds {
+        return match uds.to_str() {
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            Some(addr) if addr.starts_with("\\x00") => {
+                bail!("invalid SCCACHE_SERVER_UDS `{addr}`: abstract sockets need Linux")
+            }
+            Some(addr) => crate::net::SocketAddr::parse_uds(addr)
+                .with_context(|| format!("invalid SCCACHE_SERVER_UDS `{addr}`")),
+            None if uds.as_encoded_bytes().starts_with(b"\\x00") => {
+                bail!("invalid SCCACHE_SERVER_UDS: an abstract socket name must be UTF-8")
+            }
+            None => Ok(crate::net::SocketAddr::Unix(PathBuf::from(uds))),
+        };
     }
-    let port = env::var("SCCACHE_SERVER_PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_PORT);
-    crate::net::SocketAddr::with_port(port)
+    #[cfg(not(unix))]
+    let _ = uds;
+    let port = port.and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_PORT);
+    Ok(crate::net::SocketAddr::with_port(port))
 }
 
 /// Check if ignoring all response errors
@@ -911,7 +928,7 @@ pub fn run_command(cmd: Command) -> Result<i32> {
     match cmd {
         Command::ShowStats(fmt, advanced) => {
             trace!("Command::ShowStats({:?})", fmt);
-            let (stats, effective_cache_mode) = match connect_to_server(&get_addr()) {
+            let (stats, effective_cache_mode) = match connect_to_server(&get_addr()?) {
                 Ok(srv) => {
                     let (info, cache_mode) = request_stats_with_cache_mode(srv)
                         .context("failed to get stats from server")?;
@@ -982,10 +999,12 @@ pub fn run_command(cmd: Command) -> Result<i32> {
                 // We aren't asking for a log file
                 daemonize(&[])?;
             }
-            server::start_server(config, &get_addr())?;
+            server::start_server(config, &get_addr()?)?;
         }
         Command::StartServer => {
             trace!("Command::StartServer");
+            // The server runs detached and could only report a bad address as a timeout.
+            get_addr()?;
             println!("sccache: Starting the server...");
             let startup =
                 run_server_process(startup_timeout).context("failed to start server process")?;
@@ -1001,13 +1020,13 @@ pub fn run_command(cmd: Command) -> Result<i32> {
         Command::StopServer => {
             trace!("Command::StopServer");
             println!("Stopping sccache server...");
-            let server = connect_to_server(&get_addr()).context("couldn't connect to server")?;
+            let server = connect_to_server(&get_addr()?).context("couldn't connect to server")?;
             let stats = request_shutdown(server)?;
             stats.print(false, None);
         }
         Command::ZeroStats => {
             trace!("Command::ZeroStats");
-            let conn = connect_or_start_server(&get_addr(), startup_timeout)?;
+            let conn = connect_or_start_server(&get_addr()?, startup_timeout)?;
             request_zero_stats(conn).context("couldn't zero stats on server")?;
             eprintln!("Statistics zeroed.");
         }
@@ -1069,7 +1088,7 @@ pub fn run_command(cmd: Command) -> Result<i32> {
         ),
         Command::DistStatus => {
             trace!("Command::DistStatus");
-            let srv = connect_or_start_server(&get_addr(), startup_timeout)?;
+            let srv = connect_or_start_server(&get_addr()?, startup_timeout)?;
             let status =
                 request_dist_status(srv).context("failed to get dist-status from server")?;
             serde_json::to_writer(&mut io::stdout(), &status)?;
@@ -1134,7 +1153,9 @@ pub fn run_command(cmd: Command) -> Result<i32> {
                 });
 
             let jobserver = Client::from_env_fifo().unwrap_or_else(Client::new);
-            let conn = match connect_or_start_server(&get_addr(), startup_timeout) {
+            // Not covered by SCCACHE_IGNORE_SERVER_IO_ERROR: a socket setting we can't honour
+            // must be fixed, not worked around for every compile.
+            let conn = match connect_or_start_server(&get_addr()?, startup_timeout) {
                 Ok(conn) => conn,
                 Err(error) if ignore_all_server_io_errors() => {
                     eprintln!(
@@ -1210,6 +1231,47 @@ mod test {
             .enable_all()
             .build()
             .unwrap()
+    }
+
+    // A socket path that is not UTF-8 used to make sccache silently listen on the TCP port.
+    #[cfg(unix)]
+    #[test]
+    fn test_server_addr_keeps_non_utf8_socket_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = OsStr::from_bytes(b"/home/\xe9quipe/sccache.sock");
+        match server_addr(Some(path.to_owned()), None).unwrap() {
+            crate::net::SocketAddr::Unix(p) => assert_eq!(p.as_os_str(), path),
+            a => panic!("expected the socket path, got {a:?}"),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn test_server_addr_rejects_bad_abstract_socket() {
+        assert!(server_addr(Some(r"\x00bad\xZZ".into()), None).is_err());
+    }
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    #[test]
+    fn test_server_addr_rejects_abstract_socket_without_linux() {
+        assert!(server_addr(Some(r"\x00name".into()), None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_server_addr_rejects_non_utf8_abstract_socket() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = OsStr::from_bytes(b"\\x00\xe9quipe");
+        assert!(server_addr(Some(name.to_owned()), None).is_err());
+    }
+
+    #[test]
+    fn test_server_addr_defaults_to_tcp() {
+        let addr = server_addr(None, Some("4321".into())).unwrap();
+        assert!(
+            matches!(addr, crate::net::SocketAddr::Net(a) if a.port() == 4321),
+            "{addr:?}"
+        );
     }
 
     #[test]
@@ -1357,9 +1419,7 @@ mod test {
 
         let tempdir = tempfile::tempdir().unwrap();
         let fifo = tempdir.path().join("jobserver");
-        let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
-        // SAFETY: a valid NUL-terminated path.
-        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        crate::util::make_fifo(&fifo);
         let out = tempdir.path().join("cargo_makeflags");
         let status = std::process::Command::new(env::current_exe().unwrap())
             .args([

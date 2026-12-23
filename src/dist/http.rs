@@ -238,6 +238,7 @@ pub mod urls {
 #[cfg(feature = "dist-server")]
 mod server {
     use crate::util::{new_reqwest_blocking_builder, new_reqwest_blocking_client, num_cpus};
+    use bincode::Options;
     use byteorder::{BigEndian, ReadBytesExt};
     use flate2::read::ZlibDecoder as ZlibReadDecoder;
     use rand::{RngCore, rngs::OsRng};
@@ -268,6 +269,42 @@ mod server {
     const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
     const HEARTBEAT_ERROR_INTERVAL: Duration = Duration::from_secs(10);
     pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
+    // Toolchains and job inputs are streamed separately, so the bincode part of a request only
+    // holds things like a compile command or a heartbeat, and this is plenty.
+    const MAX_BINCODE_REQUEST_SIZE: u64 = 16 * 1024 * 1024;
+
+    // The encoding of `bincode::deserialize_from`, but bounded: without a limit, bincode
+    // allocates whatever a length prefix asks for before reading the data, so a few bytes from
+    // a client could abort the process.
+    fn bincode_deserialize_from<R, O>(reader: R) -> bincode::Result<O>
+    where
+        R: Read,
+        O: serde::de::DeserializeOwned,
+    {
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .with_limit(MAX_BINCODE_REQUEST_SIZE)
+            .deserialize_from(reader)
+    }
+
+    #[test]
+    fn test_bincode_deserialize_from_limit() {
+        let toolchain = Toolchain {
+            archive_id: crate::util::Digest::reader_sync(&b"toolchain"[..]).unwrap(),
+        };
+        let body = bincode::serialize(&toolchain).unwrap();
+        assert_eq!(
+            bincode_deserialize_from::<_, Toolchain>(&body[..]).unwrap(),
+            toolchain
+        );
+
+        let body = bincode::serialize(&(1u64 << 62)).unwrap();
+        match *bincode_deserialize_from::<_, Toolchain>(&body[..]).unwrap_err() {
+            bincode::ErrorKind::SizeLimit => (),
+            e => panic!("unexpected error: {}", e),
+        }
+    }
 
     pub fn bincode_req<T: serde::de::DeserializeOwned + 'static>(
         req: reqwest::blocking::RequestBuilder,
@@ -449,7 +486,7 @@ mod server {
         }
 
         if let Some(mut b) = request.data() {
-            bincode::deserialize_from::<_, O>(&mut b).map_err(From::from)
+            bincode_deserialize_from(&mut b).map_err(From::from)
         } else {
             Err(RouilleBincodeError::BodyAlreadyExtracted)
         }
@@ -1011,7 +1048,7 @@ mod server {
                             .context("failed to read run job input length")) as u64;
 
                         let mut bincode_reader = body.take(bincode_length);
-                        let runjob = try_or_500_log!(req_id, bincode::deserialize_from(&mut bincode_reader)
+                        let runjob = try_or_500_log!(req_id, bincode_deserialize_from(&mut bincode_reader)
                             .context("failed to deserialize run job request"));
                         trace!("Req {}: run_job({}): {:?}", req_id, job_id, runjob);
                         let RunJobHttpRequest { command, outputs } = runjob;

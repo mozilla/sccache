@@ -291,6 +291,41 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("@", OsString, Concatenated, TooHard),
 ]);
 
+fn starts_comma_item_with_at(items: &[u8]) -> bool {
+    items
+        .split(|&b| b == b',')
+        .any(|item| item.starts_with(b"@"))
+}
+
+/// The path `p` names once symbolic links are followed. A link that dangles, because its
+/// target is not written yet, is followed too: its target is taken as it is written.
+fn resolve_path(p: &Path, depth: u32) -> PathBuf {
+    if let Ok(resolved) = fs::canonicalize(p) {
+        return resolved;
+    }
+    if depth < 40
+        && let Ok(target) = fs::read_link(p)
+    {
+        let target = match p.parent() {
+            Some(dir) if target.is_relative() => dir.join(target),
+            _ => target,
+        };
+        return resolve_path(&target, depth + 1);
+    }
+    // Not a link, or a link to nothing: resolve the directory and keep the name.
+    match (p.parent(), p.file_name()) {
+        (Some(dir), Some(name)) => fs::canonicalize(dir)
+            .map(|dir| dir.join(name))
+            .unwrap_or_else(|_| p.to_path_buf()),
+        _ => p.to_path_buf(),
+    }
+}
+
+/// Whether `a` and `b` name the same file, literally or through symbolic links, which may dangle.
+fn same_file(cwd: &Path, a: &Path, b: &Path) -> bool {
+    a == b || resolve_path(&cwd.join(a), 0) == resolve_path(&cwd.join(b), 0)
+}
+
 /// Parse `arguments`, determining whether it is supported.
 ///
 /// If any of the entries in `arguments` result in a compilation that
@@ -375,11 +410,29 @@ where
                     cannot_cache!("@");
                 }
             }
-            // Empirically, concatenated arguments appear not to interpret '@' as
-            // an include directive, so just continue.
+            // The driver doesn't expand '@' in concatenated arguments, but the tools it
+            // starts do: cc1 in `-Wp,@file`, GNU as in `-Wa,@file` or
+            // `--for-assembler=@file`. The file's contents would be missing from the hash.
+            Argument::WithValue(_, ref v, ArgDisposition::Concatenated(Some(b','))) => {
+                if starts_comma_item_with_at(v.clone().into_arg_os_string().as_encoded_bytes()) {
+                    cannot_cache!("@");
+                }
+            }
+            Argument::UnknownFlag(ref flag) => {
+                let flag = flag.as_encoded_bytes();
+                let passes_file = match flag.strip_prefix(b"-Wa,") {
+                    Some(items) => starts_comma_item_with_at(items),
+                    None => flag
+                        .iter()
+                        .position(|&b| b == b'=')
+                        .is_some_and(|i| flag.get(i + 1) == Some(&b'@')),
+                };
+                if passes_file {
+                    cannot_cache!("@");
+                }
+            }
             Argument::WithValue(_, _, ArgDisposition::Concatenated(_))
             | Argument::Raw(_)
-            | Argument::UnknownFlag(_)
             | Argument::Flag(_, _) => {}
         }
 
@@ -723,6 +776,11 @@ where
     };
     if split_dwarf {
         let dwo = output.with_extension("dwo");
+        if same_file(cwd, &dwo, &output) {
+            // The object is written to the .dwo path and comes out empty, and -o
+            // is not in the key, so the empty object would be served later.
+            cannot_cache!("-gsplit-dwarf writes the object to the .dwo path");
+        }
         let mut define = OsString::from("-D_gsplit_dwarf_path=");
         define.push(&dwo);
         common_args.push(define);
@@ -801,6 +859,20 @@ where
             optional: false,
         },
     );
+
+    // Two declared outputs that are the same file overwrite each other, and the entry would
+    // hold whichever was written last. Such a compile is not cached.
+    let declared: Vec<(&str, &Path)> = outputs
+        .iter()
+        .map(|(key, artifact)| (*key, artifact.path.as_path()))
+        .collect();
+    for (i, (key_a, path_a)) in declared.iter().enumerate() {
+        for (key_b, path_b) in &declared[i + 1..] {
+            if same_file(cwd, path_a, path_b) {
+                cannot_cache!("outputs name the same file", format!("{key_a} and {key_b}"));
+            }
+        }
+    }
 
     CompilerArguments::Ok(ParsedArguments {
         input: input.into(),
@@ -910,9 +982,18 @@ fn preprocess_cmd<F, T>(
         }
     }
 
+    // With `--offload-compress`, clang compresses the offload bundle that a HIP
+    // or CUDA `-E` writes, so the preprocessor output becomes binary data that
+    // sccache can't scan for includes (#2762). The flag only changes the
+    // compiled output, so it stays in the hash and the compile command.
+    let common_args: Vec<&OsString> = parsed_args
+        .common_args
+        .iter()
+        .filter(|arg| *arg != "--offload-compress")
+        .collect();
     cmd.args(&parsed_args.preprocessor_args)
         .args(&parsed_args.dependency_args)
-        .args(&parsed_args.common_args)
+        .args(&common_args)
         .args(arch_args);
     if parsed_args.double_dash_input {
         cmd.arg("--");
@@ -1546,6 +1627,33 @@ mod test {
         assert!(preprocessor_args.is_empty());
         assert!(common_args.is_empty());
         assert!(!msvc_show_includes);
+    }
+
+    #[test]
+    fn test_parse_arguments_split_dwarf_output_is_dwo() {
+        assert!(matches!(
+            parse_arguments_(
+                stringvec!["-o", "x.dwo", "-gsplit-dwarf", "-c", "foo.cpp"],
+                false
+            ),
+            CompilerArguments::CannotCache("-gsplit-dwarf writes the object to the .dwo path", _)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_parse_arguments_split_dwarf_output_symlinked_to_dwo() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.dwo"), b"").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("x.dwo"), dir.path().join("x.o")).unwrap();
+        let args = stringvec!["-o", "x.o", "-gsplit-dwarf", "-c", "foo.cpp"]
+            .iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            parse_arguments(&args, dir.path(), &ARGS[..], false, CCompilerKind::Gcc),
+            CompilerArguments::CannotCache(..)
+        ));
     }
 
     #[test]
@@ -2548,6 +2656,44 @@ mod test {
     }
 
     #[test]
+    fn test_preprocess_drops_offload_compress() {
+        let args = stringvec![
+            "-x",
+            "hip",
+            "--offload-arch=gfx1100",
+            "--offload-compress",
+            "-c",
+            "foo.hip",
+            "-o",
+            "foo.o"
+        ];
+        let parsed_args = match parse_arguments_clang(args, false) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        // The flag still reaches the compiler and the hash.
+        assert!(
+            parsed_args
+                .common_args
+                .contains(&"--offload-compress".into())
+        );
+        let mut cmd = MockCommand::default();
+        preprocess_cmd(
+            &mut cmd,
+            &parsed_args,
+            &parsed_args.arch_args,
+            Path::new("/build"),
+            false,
+            CCompilerKind::Clang,
+            false,
+            vec![],
+            language_to_gcc_arg,
+        );
+        assert!(cmd.args.contains(&"--offload-arch=gfx1100".into()));
+        assert!(!cmd.args.contains(&"--offload-compress".into()));
+    }
+
+    #[test]
     fn pedantic_default() {
         let args = stringvec!["-pedantic", "-c", "foo.cc"];
         let parsed_args = match parse_arguments_(args, false) {
@@ -2744,6 +2890,55 @@ mod test {
         );
     }
 
+    fn parse_in(dir: &Path, args: &[&str]) -> CompilerArguments<ParsedArguments> {
+        let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+        parse_arguments(&args, dir, &ARGS[..], false, CCompilerKind::Gcc)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_parse_arguments_split_dwarf_object_dangling_link_to_dwo_not_cacheable() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // The object is a link to the .dwo, which a clean tree has not written yet.
+        std::os::unix::fs::symlink("x.dwo", dir.path().join("x.o")).unwrap();
+        assert_eq!(
+            CompilerArguments::CannotCache(
+                "-gsplit-dwarf writes the object to the .dwo path",
+                None
+            ),
+            parse_in(dir.path(), &["-c", "foo.cpp", "-o", "x.o", "-gsplit-dwarf"])
+        );
+    }
+
+    #[test]
+    fn test_parse_arguments_gcno_and_object_same_file_not_cacheable() {
+        let dir = tempfile::TempDir::new().unwrap();
+        assert!(matches!(
+            parse_in(dir.path(), &["-c", "foo.c", "-o", "x.gcno", "--coverage"]),
+            CompilerArguments::CannotCache("outputs name the same file", _)
+        ));
+    }
+
+    #[test]
+    fn test_parse_arguments_depfile_and_object_same_file_not_cacheable() {
+        let dir = tempfile::TempDir::new().unwrap();
+        assert!(matches!(
+            parse_in(
+                dir.path(),
+                &["-c", "foo.c", "-o", "foo.o", "-MD", "-MF", "foo.o"]
+            ),
+            CompilerArguments::CannotCache("outputs name the same file", _)
+        ));
+        // Distinct outputs are still cached.
+        assert!(matches!(
+            parse_in(
+                dir.path(),
+                &["-c", "foo.c", "-o", "foo.o", "-MD", "-MF", "foo.d"]
+            ),
+            CompilerArguments::Ok(_)
+        ));
+    }
+
     #[test]
     fn test_parse_arguments_fplugin() {
         assert_eq!(
@@ -2824,6 +3019,37 @@ mod test {
             CompilerArguments::CannotCache("@", None),
             parse_arguments_(stringvec!["-c", "foo.c", "-o", "@foo"], false)
         );
+    }
+
+    #[test]
+    fn test_parse_arguments_response_file_for_subtools() {
+        for arg in [
+            "-Wa,@asflags",
+            "-Wa,--noexecstack,@asflags",
+            "--for-assembler=@asflags",
+            "-Wp,@ppflags",
+            "-Wp,-DFOO,@ppflags",
+        ] {
+            assert_eq!(
+                CompilerArguments::CannotCache("@", None),
+                parse_arguments_(stringvec!["-c", "foo.c", arg, "-o", "foo.o"], false),
+                "{arg}"
+            );
+            assert_eq!(
+                CompilerArguments::CannotCache("@", None),
+                parse_arguments_clang(stringvec!["-c", "foo.c", arg, "-o", "foo.o"], false),
+                "{arg}"
+            );
+        }
+        for arg in ["-Wa,--noexecstack", "-Wa,-alh=foo@bar.lst", "-Wp,-DFOO=@"] {
+            assert!(
+                matches!(
+                    parse_arguments_(stringvec!["-c", "foo.c", arg, "-o", "foo.o"], false),
+                    CompilerArguments::Ok(_)
+                ),
+                "{arg}"
+            );
+        }
     }
 
     #[test]

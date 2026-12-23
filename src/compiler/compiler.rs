@@ -781,6 +781,10 @@ where
                     // This compilation only had enough information to find and use a cache entry (or to
                     // run a local compile, which doesn't need locally preprocessed code).
                     // For distributed compilation, the local preprocessing step still needs to be done.
+                    debug!(
+                        "[{}]: Preprocessing for a distributed compile after {:?}",
+                        out_pretty, miss_type
+                    );
                     return self
                         .get_cached_or_compile(
                             service,
@@ -973,11 +977,17 @@ where
         let mut dist_compile_cmd =
             dist_compile_cmd.context("Could not create distributed compile command")?;
         debug!("[{}]: Creating distributed compile request", out_pretty);
-        let dist_output_paths = compilation
+        // The local preprocessor run already wrote the dependency file, and the build server
+        // has no reason to return one: asking for it would let the server write it.
+        let locally_preprocessed = compilation.is_locally_preprocessed();
+        let dist_output_paths: Vec<String> = compilation
             .outputs()
+            .filter(|output| !(locally_preprocessed && output.key == DEPFILE_KEY))
             .map(|output| path_transformer.as_dist_abs(&cwd.join(output.path)))
             .collect::<Option<_>>()
             .context("Failed to adapt an output path for distributed compile")?;
+        let requested_outputs: std::collections::HashSet<String> =
+            dist_output_paths.iter().cloned().collect();
         let (inputs_packager, toolchain_packager, outputs_rewriter) =
             compilation.into_dist_packagers(path_transformer)?;
 
@@ -1081,6 +1091,14 @@ where
         }
 
         for (path, output_data) in jc.outputs {
+            try_or_cleanup!(if requested_outputs.contains(&path) {
+                Ok(())
+            } else {
+                Err(anyhow!(
+                    "build server returned output {} that was not requested",
+                    path
+                ))
+            });
             let len = output_data.lens().actual;
             let local_path = try_or_cleanup!(
                 path_transformer
@@ -1367,6 +1385,16 @@ pub enum DirectCacheType {
     Hit,
     Miss,
     NotAttempted,
+}
+
+impl fmt::Display for DirectCacheType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            DirectCacheType::Hit => "preprocessor cache hit",
+            DirectCacheType::Miss => "preprocessor cache miss",
+            DirectCacheType::NotAttempted => "preprocessor cache not used",
+        })
+    }
 }
 
 /// Specifics about cache misses.
@@ -4029,76 +4057,103 @@ LLVM version: 6.0",
         assert!(fs::metadata(&obj).is_err());
     }
 
+    // gcc with a disk cache, compiled through `dist_client`.
+    #[cfg(feature = "dist-client")]
+    struct DistGcc {
+        creator: Arc<std::sync::Mutex<MockCommandCreator>>,
+        f: TestFixture,
+        runtime: Runtime,
+        storage: Arc<DiskCache>,
+        compiler: Box<dyn Compiler<Arc<std::sync::Mutex<MockCommandCreator>>>>,
+    }
+
+    #[cfg(feature = "dist-client")]
+    impl DistGcc {
+        fn new() -> Self {
+            let _ = logforth::starter_log::testing().try_install();
+            let creator = new_creator();
+            let f = TestFixture::new();
+            let gcc = f.mk_bin("gcc").unwrap();
+            let runtime = Runtime::new().unwrap();
+            let pool = runtime.handle().clone();
+            let storage = Arc::new(DiskCache::new(
+                f.tempdir.path().join("cache"),
+                u64::MAX,
+                &pool,
+                PreprocessorCacheModeConfig::default(),
+                CacheMode::ReadWrite,
+                vec![],
+            ));
+            next_command(
+                &creator,
+                Ok(MockChild::new(exit_status(0), "compiler_id=gcc", "")),
+            );
+            next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
+            let compiler = get_compiler_info(
+                creator.clone(),
+                &gcc,
+                f.tempdir.path(),
+                &[],
+                &[],
+                &pool,
+                None,
+            )
+            .wait()
+            .unwrap()
+            .0;
+            Self {
+                creator,
+                f,
+                runtime,
+                storage,
+                compiler,
+            }
+        }
+
+        fn compile(
+            &self,
+            dist_client: Arc<dyn dist::Client>,
+            arguments: Vec<OsString>,
+        ) -> (CompileResult, process::Output) {
+            let pool = self.runtime.handle().clone();
+            let service = server::SccacheService::mock_with_dist_client(
+                dist_client.clone(),
+                self.storage.clone(),
+                pool.clone(),
+            );
+            let mut hasher = match self.compiler.parse_arguments(&arguments, ".".as_ref(), &[]) {
+                CompilerArguments::Ok(h) => h,
+                o => panic!("Bad result from parse_arguments: {:?}", o),
+            };
+            self.runtime
+                .block_on(hasher.get_cached_or_compile(
+                    &service,
+                    Some(dist_client),
+                    self.creator.clone(),
+                    self.storage.clone(),
+                    arguments,
+                    self.f.tempdir.path().to_path_buf(),
+                    vec![],
+                    CacheControl::Default,
+                    pool,
+                ))
+                .unwrap()
+        }
+    }
+
     // A compile that fails on the build server has to reach the client with its exit code; it used
     // to arrive as "killed by signal 1".
     #[test]
     #[cfg(feature = "dist-client")]
     fn test_compiler_get_cached_or_compile_dist_failed_compile() {
-        let _ = logforth::starter_log::testing().try_install();
-        let creator = new_creator();
-        let f = TestFixture::new();
-        let gcc = f.mk_bin("gcc").unwrap();
-        let runtime = Runtime::new().unwrap();
-        let pool = runtime.handle().clone();
-        let storage = DiskCache::new(
-            f.tempdir.path().join("cache"),
-            u64::MAX,
-            &pool,
-            PreprocessorCacheModeConfig::default(),
-            CacheMode::ReadWrite,
-            vec![],
-        );
-        let storage = Arc::new(storage);
+        let t = DistGcc::new();
         next_command(
-            &creator,
-            Ok(MockChild::new(exit_status(0), "compiler_id=gcc", "")),
-        );
-        next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
-        let c = get_compiler_info(
-            creator.clone(),
-            &gcc,
-            f.tempdir.path(),
-            &[],
-            &[],
-            &pool,
-            None,
-        )
-        .wait()
-        .unwrap()
-        .0;
-        next_command(
-            &creator,
+            &t.creator,
             Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
         );
         const COMPILER_STDERR: &[u8] = b"foo.c:1: error: expected ';'";
         let dist_client = test_dist::OneshotClient::new(1, vec![], COMPILER_STDERR.to_owned());
-        let service = server::SccacheService::mock_with_dist_client(
-            dist_client.clone(),
-            storage.clone(),
-            pool.clone(),
-        );
-        let arguments = ovec!["-c", "foo.c", "-o", "foo.o"];
-        let mut hasher = match c.parse_arguments(&arguments, ".".as_ref(), &[]) {
-            CompilerArguments::Ok(h) => h,
-            o => panic!("Bad result from parse_arguments: {:?}", o),
-        };
-        let (cached, res) = runtime
-            .block_on(async {
-                hasher
-                    .get_cached_or_compile(
-                        &service,
-                        Some(dist_client.clone()),
-                        creator.clone(),
-                        storage.clone(),
-                        arguments.clone(),
-                        f.tempdir.path().to_path_buf(),
-                        vec![],
-                        CacheControl::Default,
-                        pool.clone(),
-                    )
-                    .await
-            })
-            .unwrap();
+        let (cached, res) = t.compile(dist_client, ovec!["-c", "foo.c", "-o", "foo.o"]);
         match cached {
             CompileResult::CompileFailed(DistType::Ok(_), _) => {}
             _ => panic!("Unexpected compile result: {:?}", cached),
@@ -4110,6 +4165,55 @@ LLVM version: 6.0",
             assert_eq!(res.status.signal(), None);
         }
         assert!(res.stderr.ends_with(COMPILER_STDERR));
+    }
+
+    // A build server must not be able to write files the client did not ask for, nor the
+    // dependency file that the local preprocessor run already wrote.
+    #[test]
+    #[cfg(feature = "dist-client")]
+    fn test_compiler_get_cached_or_compile_dist_rejects_unrequested_output() {
+        let t = DistGcc::new();
+        let dir = t.f.tempdir.path();
+        std::fs::write(dir.join("foo.c"), "whatever").unwrap();
+        // The local preprocessor run writes the dependency file.
+        let depfile = dir.join("foo.d");
+        next_command_calls(&t.creator, move |_| {
+            fs::write(&depfile, b"foo.o: foo.c\n")?;
+            Ok(MockChild::new(exit_status(0), "preprocessor output", ""))
+        });
+        // The local fallback compile.
+        let obj = dir.join("foo.o");
+        let o = obj.clone();
+        next_command_calls(&t.creator, move |_| {
+            fs::write(&o, b"compiled locally")?;
+            Ok(MockChild::new(exit_status(0), "", ""))
+        });
+        let victim = dir.join("victim");
+        let dist_client =
+            test_dist::OneshotClient::with_extra_output(victim.to_str().unwrap().to_owned());
+        let (cached, res) = t.compile(
+            dist_client.clone(),
+            ovec!["-c", "foo.c", "-o", "foo.o", "-MD", "-MF", "foo.d"],
+        );
+        match cached {
+            CompileResult::CacheMiss(MissType::Normal, DistType::Error, _, _, f) => {
+                f.wait().unwrap();
+            }
+            _ => panic!("Unexpected compile result: {:?}", cached),
+        }
+        assert_eq!(exit_status(0), res.status);
+        assert!(!victim.exists());
+        assert_eq!(fs::read(&obj).unwrap(), b"compiled locally");
+        assert_eq!(fs::read(dir.join("foo.d")).unwrap(), b"foo.o: foo.c\n");
+        let requested = dist_client.requested_outputs.lock().unwrap();
+        assert!(
+            requested.iter().any(|p| p.ends_with("foo.o")),
+            "{requested:?}"
+        );
+        assert!(
+            !requested.iter().any(|p| p.ends_with("foo.d")),
+            "{requested:?}"
+        );
     }
 
     #[test_case(true ; "with preprocessor cache")]
@@ -4272,7 +4376,7 @@ mod test_dist {
     };
     use async_trait::async_trait;
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, atomic::AtomicBool};
+    use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
     use crate::errors::*;
 
@@ -4531,17 +4635,35 @@ mod test_dist {
         has_started: AtomicBool,
         tc: Toolchain,
         output: ProcessOutput,
+        // Returned on top of the requested outputs, like a malicious build server would.
+        extra_output: Option<String>,
+        pub requested_outputs: Mutex<Vec<String>>,
     }
 
     impl OneshotClient {
         #[allow(clippy::new_ret_no_self)]
         pub fn new(code: i32, stdout: Vec<u8>, stderr: Vec<u8>) -> Arc<dyn dist::Client> {
+            Self::build(code, stdout, stderr, None)
+        }
+
+        pub fn with_extra_output(extra_output: String) -> Arc<Self> {
+            Self::build(0, vec![], vec![], Some(extra_output))
+        }
+
+        fn build(
+            code: i32,
+            stdout: Vec<u8>,
+            stderr: Vec<u8>,
+            extra_output: Option<String>,
+        ) -> Arc<Self> {
             Arc::new(Self {
                 has_started: AtomicBool::default(),
                 tc: Toolchain {
                     archive_id: "somearchiveid".to_owned(),
                 },
                 output: ProcessOutput::fake_output(code, stdout, stderr),
+                extra_output,
+                requested_outputs: Mutex::default(),
             })
         }
     }
@@ -4590,8 +4712,13 @@ mod test_dist {
 
             let mut inputs = vec![];
             let path_transformer = inputs_packager.write_inputs(&mut inputs).unwrap();
+            self.requested_outputs
+                .lock()
+                .unwrap()
+                .extend(outputs.iter().cloned());
             let outputs = outputs
                 .into_iter()
+                .chain(self.extra_output.clone())
                 .map(|name| {
                     let data = format!("some data in {}", name);
                     let data = OutputData::try_from_reader(data.as_bytes()).unwrap();

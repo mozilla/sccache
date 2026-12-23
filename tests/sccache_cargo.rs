@@ -281,19 +281,7 @@ fn test_rust_cargo_cmd_readonly(cmd: &str, test_info: SccacheTest) -> Result<()>
         .try_stderr(predicates::str::contains("\x1b[").from_utf8())?
         .try_success()?;
 
-    test_info
-        .show_stats()?
-        .try_stdout(
-            predicates::str::contains(
-                r#""cache_hits":{"counts":{"Rust":2},"adv_counts":{"rust":2}}"#,
-            )
-            .from_utf8(),
-        )?
-        .try_stdout(
-            predicates::str::contains(r#""cache_misses":{"counts":{},"adv_counts":{}}"#)
-                .from_utf8(),
-        )?
-        .try_success()?;
+    assert_only_rust_hits(&test_info, 2)?;
 
     Ok(())
 }
@@ -420,18 +408,28 @@ fn cargo_build_with_env(
     env: &[(&str, &OsStr)],
 ) -> Result<PathBuf> {
     let target_dir = checkout.join("target");
+    cargo_build_into(test_info, checkout, &target_dir, env)?;
+    Ok(target_dir)
+}
+
+fn cargo_build_into(
+    test_info: &SccacheTest,
+    checkout: &Path,
+    target_dir: &Path,
+    env: &[(&str, &OsStr)],
+) -> Result<()> {
     Command::new(CARGO.as_os_str())
         // `--target-dir` rather than `CARGO_TARGET_DIR`,
         // since cargo forwards `CARGO_*` to rustc and sccache hashes them.
         .args(["build", "--color=never", "--target-dir"])
-        .arg(&target_dir)
+        .arg(target_dir)
         .envs(test_info.env.iter().cloned())
-        .env("CARGO_BUILD_BUILD_DIR", &target_dir)
+        .env("CARGO_BUILD_BUILD_DIR", target_dir)
         .envs(env.iter().copied())
         .current_dir(checkout)
         .assert()
         .try_success()?;
-    Ok(target_dir)
+    Ok(())
 }
 
 /// Read the dep-info file cargo keeps for the crate `name` under `target_dir`.
@@ -502,26 +500,39 @@ fn test_rust_cargo_dep_info_from_other_checkout() -> Result<()> {
     Ok(())
 }
 
+fn package_manifest(name: &str) -> String {
+    format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+}
+
 /// Write a crate to `checkout` whose path dependency includes build script output,
 /// so the checkout's path reaches both crates' keys through the cwd,
 /// `CARGO_MANIFEST_DIR` and the dependency's `OUT_DIR` env-dep.
 fn write_out_dir_crate(checkout: &Path) -> Result<()> {
-    let package = |name: &str| {
-        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
-    };
+    write_out_dir_dep(&checkout.join("dep"))?;
+    write_out_dir_main(checkout, "dep")
+}
+
+/// The crate of [`write_out_dir_crate`], with its dependency at `dep`, relative to `checkout`.
+fn write_out_dir_main(checkout: &Path, dep: &str) -> Result<()> {
     fs::create_dir_all(checkout.join("src"))?;
-    fs::create_dir_all(checkout.join("dep/src"))?;
     fs::write(
         checkout.join("Cargo.toml"),
-        package("out-dir-test") + "\n[dependencies]\ndep = { path = \"dep\" }\n",
+        package_manifest("out-dir-test")
+            + &format!("\n[dependencies]\ndep = {{ path = \"{dep}\" }}\n"),
     )?;
     fs::write(
         checkout.join("src/lib.rs"),
         "pub fn answer() -> u32 { dep::ANSWER }\n",
     )?;
-    fs::write(checkout.join("dep/Cargo.toml"), package("dep"))?;
+    Ok(())
+}
+
+/// The dependency of [`write_out_dir_crate`], whose build script writes to `OUT_DIR`.
+fn write_out_dir_dep(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir.join("src"))?;
+    fs::write(dir.join("Cargo.toml"), package_manifest("dep"))?;
     fs::write(
-        checkout.join("dep/build.rs"),
+        dir.join("build.rs"),
         r#"fn main() {
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(out.join("answer.rs"), "pub const ANSWER: u32 = 42;").unwrap();
@@ -529,21 +540,23 @@ fn write_out_dir_crate(checkout: &Path) -> Result<()> {
 "#,
     )?;
     fs::write(
-        checkout.join("dep/src/lib.rs"),
+        dir.join("src/lib.rs"),
         "include!(concat!(env!(\"OUT_DIR\"), \"/answer.rs\"));\n",
     )?;
     Ok(())
 }
 
 /// The test's tempdir by its real path, which is how cargo names it in `CARGO_MANIFEST_DIR`
-/// and `[env]` paths; on macOS the tempdir is under a symlink to /private.
+/// and `[env]` paths; on macOS the tempdir is under a symlink to /private. On Windows it can be
+/// under an 8.3 name like `RUNNER~1`, which the git root lookup expands.
 fn real_tempdir(test_info: &SccacheTest) -> Result<PathBuf> {
-    let path = test_info.tempdir.path();
-    if cfg!(unix) {
-        Ok(fs::canonicalize(path)?)
-    } else {
-        Ok(path.to_owned())
+    let real = fs::canonicalize(test_info.tempdir.path())?;
+    // `canonicalize` returns `\\?\C:\...`, which cargo doesn't use.
+    #[cfg(windows)]
+    if let Some(path) = real.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        return Ok(PathBuf::from(path));
     }
+    Ok(real)
 }
 
 /// A crate and its path dependency, built from two checkouts listed in `SCCACHE_BASEDIRS`,
@@ -561,26 +574,11 @@ fn test_rust_cargo_basedirs_other_checkout() -> Result<()> {
 
     write_out_dir_crate(&a)?;
     cargo_build(&test_info, &a)?;
-    sccache_command()
-        .arg("--zero-stats")
-        .assert()
-        .try_success()?;
+    zero_stats()?;
     write_out_dir_crate(&b)?;
     let target_b = cargo_build(&test_info, &b)?;
 
-    test_info
-        .show_stats()?
-        .try_stdout(
-            predicates::str::contains(
-                r#""cache_hits":{"counts":{"Rust":2},"adv_counts":{"rust":2}}"#,
-            )
-            .from_utf8(),
-        )?
-        .try_stdout(
-            predicates::str::contains(r#""cache_misses":{"counts":{},"adv_counts":{}}"#)
-                .from_utf8(),
-        )?
-        .try_success()?;
+    assert_only_rust_hits(&test_info, 2)?;
 
     let dep_info = read_dep_info(&target_b, "dep")?;
     assert!(
@@ -606,19 +604,30 @@ fn test_rust_cargo_basedirs_from_compile_env() -> Result<()> {
 
     write_out_dir_crate(&a)?;
     cargo_build_with_env(&test_info, &a, &[("SCCACHE_BASEDIRS", a.as_os_str())])?;
+    zero_stats()?;
+    write_out_dir_crate(&b)?;
+    cargo_build_with_env(&test_info, &b, &[("SCCACHE_BASEDIRS", b.as_os_str())])?;
+
+    assert_only_rust_hits(&test_info, 2)?;
+
+    Ok(())
+}
+
+fn zero_stats() -> Result<()> {
     sccache_command()
         .arg("--zero-stats")
         .assert()
         .try_success()?;
-    write_out_dir_crate(&b)?;
-    cargo_build_with_env(&test_info, &b, &[("SCCACHE_BASEDIRS", b.as_os_str())])?;
+    Ok(())
+}
 
+fn assert_only_rust_hits(test_info: &SccacheTest, hits: u32) -> Result<()> {
     test_info
         .show_stats()?
         .try_stdout(
-            predicates::str::contains(
-                r#""cache_hits":{"counts":{"Rust":2},"adv_counts":{"rust":2}}"#,
-            )
+            predicates::str::contains(format!(
+                r#""cache_hits":{{"counts":{{"Rust":{hits}}},"adv_counts":{{"rust":{hits}}}}}"#
+            ))
             .from_utf8(),
         )?
         .try_stdout(
@@ -626,8 +635,77 @@ fn test_rust_cargo_basedirs_from_compile_env() -> Result<()> {
                 .from_utf8(),
         )?
         .try_success()?;
-
     Ok(())
+}
+
+/// With `SCCACHE_BASEDIRS_GIT_ROOT` a second checkout hits without naming its root, also for a
+/// dependency outside of it that reads `OUT_DIR`, like serde from the registry.
+#[test]
+fn test_rust_cargo_basedirs_git_root() -> Result<()> {
+    let test_info = SccacheTest::new(None)?;
+    let tempdir = real_tempdir(&test_info)?;
+    restart_sccache(&test_info, None)?;
+
+    write_out_dir_dep(&tempdir.join("dep"))?;
+    let git_root = [("SCCACHE_BASEDIRS_GIT_ROOT", OsStr::new("true"))];
+    for checkout in ["a", "b"].map(|name| tempdir.join(name)) {
+        write_out_dir_main(&checkout, "../dep")?;
+        fs::create_dir(checkout.join(".git"))?;
+        zero_stats()?;
+        cargo_build_with_env(&test_info, &checkout, &git_root)?;
+    }
+
+    assert_only_rust_hits(&test_info, 2)
+}
+
+/// With `SCCACHE_BASEDIRS_GIT_ROOT`, a dependency outside the checkout that reads `OUT_DIR` also
+/// hits when each checkout's target directory is outside of any repository.
+#[test]
+fn test_rust_cargo_basedirs_git_root_target_outside() -> Result<()> {
+    let test_info = SccacheTest::new(None)?;
+    let tempdir = real_tempdir(&test_info)?;
+    restart_sccache(&test_info, None)?;
+
+    write_out_dir_dep(&tempdir.join("dep"))?;
+    let git_root = [("SCCACHE_BASEDIRS_GIT_ROOT", OsStr::new("true"))];
+    for name in ["a", "b"] {
+        let checkout = tempdir.join(name);
+        write_out_dir_main(&checkout, "../dep")?;
+        fs::create_dir(checkout.join(".git"))?;
+        zero_stats()?;
+        let target_dir = tempdir.join(format!("target-{name}"));
+        cargo_build_into(&test_info, &checkout, &target_dir, &git_root)?;
+    }
+
+    assert_only_rust_hits(&test_info, 2)
+}
+
+/// With `SCCACHE_BASEDIRS_GIT_ROOT`, a second checkout that builds into the target directory of
+/// the first one hits. Not with a dependency that reads `OUT_DIR`: that misses with any basedirs.
+#[test]
+fn test_rust_cargo_basedirs_git_root_shared_target() -> Result<()> {
+    let test_info = SccacheTest::new(None)?;
+    let tempdir = real_tempdir(&test_info)?;
+    restart_sccache(&test_info, None)?;
+
+    let target_dir = tempdir.join("a").join("target");
+    let git_root = [("SCCACHE_BASEDIRS_GIT_ROOT", OsStr::new("true"))];
+    for checkout in ["a", "b"].map(|name| tempdir.join(name)) {
+        fs::create_dir_all(checkout.join("src"))?;
+        fs::write(
+            checkout.join("Cargo.toml"),
+            package_manifest("shared-target"),
+        )?;
+        fs::write(
+            checkout.join("src/lib.rs"),
+            "pub fn answer() -> u32 { 42 }\n",
+        )?;
+        fs::create_dir(checkout.join(".git"))?;
+        zero_stats()?;
+        cargo_build_into(&test_info, &checkout, &target_dir, &git_root)?;
+    }
+
+    assert_only_rust_hits(&test_info, 1)
 }
 
 /// Test that without `SCCACHE_ALLOW_INCREMENTAL`, enabling cargo's incremental
