@@ -144,7 +144,7 @@ fn compile_cuda_args(
                 OsString,
                 compile_flag,
                 input,
-                "--cuda-gpu-arch=sm_70",
+                "--cuda-gpu-arch=sm_75",
                 format!(
                     "--cuda-path={}",
                     env::var_os("CUDA_PATH")
