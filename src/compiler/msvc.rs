@@ -991,57 +991,33 @@ pub fn parse_arguments(
         None => cannot_cache!("no input file"),
     };
     let mut outputs = HashMap::new();
-    match output_arg {
-        // If output file name is not given, use default naming rule
-        None => {
-            // cl.exe writes <name>.obj to the working directory, not next to the source.
-            match Path::new(&input).file_name() {
-                Some(file_name) => outputs.insert(
-                    "obj",
-                    ArtifactDescriptor {
-                        path: Path::new(file_name).with_extension("obj"),
-                        optional: false,
-                    },
-                ),
-                None => cannot_cache!("invalid input file"),
-            };
-        }
-        Some(o) => {
-            if o.as_os_str()
-                .to_string_lossy()
-                // On Windows, both '\' and '/' are valid path separators
-                // and accepted by `cl.exe` as a delimiter
-                .ends_with(['\\', '/'])
-            {
-                match Path::new(&input).file_name() {
-                    Some(i) => outputs.insert(
-                        "obj",
-                        ArtifactDescriptor {
-                            path: o.join(Path::new(i)).with_extension("obj"),
-                            optional: false,
-                        },
-                    ),
-                    None => cannot_cache!("invalid input file"),
-                };
-            } else if o.extension().is_none() {
-                outputs.insert(
-                    "obj",
-                    ArtifactDescriptor {
-                        path: o.with_extension("obj"),
-                        optional: false,
-                    },
-                );
+
+    // On Windows, both '\' and '/' are valid path separators
+    // and accepted by `cl.exe` as a delimiter
+    let is_dir = |o: &Path| o.as_os_str().to_string_lossy().ends_with(['\\', '/']);
+    let obj_path = match output_arg {
+        Some(o) if !is_dir(&o) => {
+            if o.extension().is_none() {
+                o.with_extension("obj")
             } else {
-                outputs.insert(
-                    "obj",
-                    ArtifactDescriptor {
-                        path: o,
-                        optional: false,
-                    },
-                );
+                o
             }
         }
-    }
+
+        // Without -Fo, cl.exe writes <name>.obj to the working directory,
+        // not next to the source: an empty directory.
+        dir => match Path::new(&input).file_name() {
+            Some(i) => dir.unwrap_or_default().join(i).with_extension("obj"),
+            None => cannot_cache!("invalid input file"),
+        },
+    };
+    outputs.insert(
+        "obj",
+        ArtifactDescriptor {
+            path: obj_path,
+            optional: false,
+        },
+    );
     if let Some(path) = module_output {
         outputs.insert(
             "module",
