@@ -31,7 +31,7 @@ use fs::File;
 use fs_err as fs;
 use log::Level::Trace;
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -132,7 +132,7 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("-U", OsString, CanBeSeparated, PreprocessorArgument),
     flag!("-V", TooHardFlag),
     flag!("-VV", TooHardFlag),
-    take_arg!("-W", OsString, Separated, PassThrough),
+    take_arg!("-W", OsString, CanBeSeparated, PassThrough),
     flag!("-Xmake-dependency", DepArgumentFlag),
     flag!(
         "-Xmake-dependency-canonicalize-path-off",
@@ -161,6 +161,14 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("-o", PathBuf, Separated, Output),
     take_arg!("-t", OsString, Separated, PassThrough),
 ]);
+
+/// Whether a `-W` value has the documented form `x,arguments`, with `x` a single tool letter.
+fn is_tool_arguments(value: &OsStr) -> bool {
+    value
+        .to_str()
+        .and_then(|value| value.split_once(','))
+        .is_some_and(|(tool, _)| tool.len() == 1)
+}
 
 /// Parse `arguments`, determining whether it is supported.
 ///
@@ -199,6 +207,13 @@ where
         // We refuse to cache concatenated arguments (like "-include@foo") because they're a
         // mess. See https://github.com/mozilla/sccache/issues/150#issuecomment-318586953
         match arg {
+            // `-W x,arguments` passes arguments to a tool. Anything else names a tool or file that
+            // Diab substitutes, and only its name would reach the cache key.
+            Argument::WithValue("-W", ref v, _)
+                if !is_tool_arguments(&v.clone().into_arg_os_string()) =>
+            {
+                cannot_cache!("-W")
+            }
             Argument::WithValue(_, ref v, ArgDisposition::Separated)
             | Argument::WithValue(_, ref v, ArgDisposition::CanBeConcatenated(_))
             | Argument::WithValue(_, ref v, ArgDisposition::CanBeSeparated(_)) => {
@@ -470,6 +485,27 @@ mod test {
     use crate::test::utils::*;
     use fs::File;
     use std::io::Write;
+
+    #[test]
+    fn test_parse_arguments_w_names_a_tool_or_file() {
+        let parse = |w: &[&str]| {
+            let mut args: Vec<String> = w.iter().map(|s| s.to_string()).collect();
+            args.extend(["-c", "foo.s", "-o", "foo.o"].map(String::from));
+            parse_arguments_(args)
+        };
+        // Arguments to a tool are passed as text, in either spelling.
+        assert!(matches!(parse(&["-Wa,-foo"]), CompilerArguments::Ok(_)));
+        assert!(matches!(parse(&["-W", "a,-foo"]), CompilerArguments::Ok(_)));
+        // A substituted tool or file is not cached, in either spelling.
+        assert_eq!(
+            parse(&["-W", "afile"]),
+            CompilerArguments::CannotCache("-W", None)
+        );
+        assert_eq!(
+            parse(&["-Watools/das"]),
+            CompilerArguments::CannotCache("-W", None)
+        );
+    }
 
     fn parse_arguments_(arguments: Vec<String>) -> CompilerArguments<ParsedArguments> {
         let args = arguments.iter().map(OsString::from).collect::<Vec<_>>();
