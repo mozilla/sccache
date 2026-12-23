@@ -1849,7 +1849,8 @@ fn parse_arguments(
             Some(OutDir(value)) => output_dir = Some(value.clone()),
             Some(Extern(ArgExtern { path, .. })) => externs.extend(path.clone()),
             Some(CodeGen(ArgCodegen { opt, value })) => {
-                match (opt.as_ref(), value) {
+                // rustc takes `-C extra_filename` as well as `-C extra-filename`.
+                match (opt.replace('_', "-").as_str(), value) {
                     ("extra-filename", Some(value)) => extra_filename = Some(value.to_owned()),
                     ("extra-filename", None) => cannot_cache!("extra-filename"),
                     ("linker", Some(value)) => linker = Some(value.to_owned()),
@@ -1985,8 +1986,13 @@ fn parse_arguments(
         if let Some(extra_filename) = extra_filename.clone() {
             dep_info.push_str(&extra_filename[..]);
         }
-        dep_info.push_str(".d");
-        Some(dep_info)
+        // rustc replaces the extension, so `-C extra-filename=-1.2.3` names `<crate>-1.2.d`.
+        Some(
+            Path::new(&dep_info)
+                .with_extension("d")
+                .to_string_lossy()
+                .into_owned(),
+        )
     } else {
         None
     };
@@ -1997,8 +2003,12 @@ fn parse_arguments(
         if let Some(extra_filename) = extra_filename {
             gcno.push_str(&extra_filename[..]);
         }
-        gcno.push_str(".gcno");
-        Some(gcno)
+        Some(
+            Path::new(&gcno)
+                .with_extension("gcno")
+                .to_string_lossy()
+                .into_owned(),
+        )
     } else {
         None
     };
@@ -3748,6 +3758,55 @@ LLVM version: 15.0.2
 
     #[test]
     #[allow(clippy::cognitive_complexity)]
+    fn test_parse_arguments_dep_info_and_gcno_names_follow_extension() {
+        // rustc replaces the extension of the crate-name plus extra-filename.
+        let h = parses!(
+            "--emit",
+            "link,dep-info",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "answer",
+            "--crate-type",
+            "lib",
+            "-C",
+            "extra-filename=-1.2.3"
+        );
+        assert_eq!(h.dep_info.unwrap().to_str(), Some("answer-1.2.d"));
+        // rustc accepts underscores in -C option names too.
+        let h = parses!(
+            "--emit",
+            "link,dep-info",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "answer",
+            "--crate-type",
+            "lib",
+            "-C",
+            "extra_filename=-abc"
+        );
+        assert_eq!(h.dep_info.unwrap().to_str(), Some("answer-abc.d"));
+        let h = parses!(
+            "--emit",
+            "link",
+            "-Zprofile",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "answer",
+            "--crate-type",
+            "lib",
+            "-C",
+            "extra-filename=-1.2.3"
+        );
+        assert_eq!(h.gcno.unwrap().to_str(), Some("answer-1.2.gcno"));
+    }
+
+    #[test]
     fn test_parse_arguments_simple() {
         let h = parses!(
             "--emit",
