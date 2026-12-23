@@ -51,12 +51,9 @@ mod tests {
 
     fn send_records(paths: &[&Path], tcp: u16, udp: u16) {
         let socket = open("sccache-scheduler", paths, tcp, udp).unwrap();
-        let logger = crate::logging::build_logger(
-            Some("debug/^$"),
-            false,
-            Some(appender(socket, Level::Warn)),
-        )
-        .unwrap();
+        let text = crate::logging::text_output("debug/^$", false).unwrap();
+        let syslog = appender(socket, Level::Warn);
+        let logger = crate::logging::build_logger(Some(text), Some(syslog));
         assert_eq!(logger.max_level(), log::LevelFilter::Debug);
         for level in [log::Level::Info, log::Level::Warn] {
             logger.log(

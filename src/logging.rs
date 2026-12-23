@@ -33,48 +33,45 @@ pub fn init_dist_logging(
 }
 
 fn install(compile: bool, syslog: Option<Filtered>) -> anyhow::Result<()> {
-    let spec = env::var(LOGGING_ENV).ok();
-    if spec.is_none() && syslog.is_none() {
-        return Ok(());
+    let text = env::var(LOGGING_ENV)
+        .ok()
+        .map(|spec| text_output(&spec, compile))
+        .transpose()?;
+    if text.is_some() || syslog.is_some() {
+        build_logger(text, syslog).try_install()?;
     }
-
-    build_logger(spec.as_deref(), compile, syslog)?.try_install()?;
     Ok(())
 }
 
-fn build_logger(
-    spec: Option<&str>,
-    compile: bool,
-    syslog: Option<Filtered>,
-) -> anyhow::Result<LogBridge> {
+fn build_logger(text: Option<Filtered>, syslog: Option<Filtered>) -> LogBridge {
     let mut builder = logforth::builder().error_sink(BlackHoleErrorSink::new());
-    if let Some(spec) = spec {
-        let (directives, pattern) = spec.split_once('/').unwrap_or((spec, ""));
-        let filter = directives.parse::<RustLogFilter>()?;
-        let millis = env::var_os("SCCACHE_LOG_MILLIS").is_some();
-        let layout = TextLayout::new()
-            .utc()
-            .no_file()
-            .precision(if millis { 3 } else { 0 });
-
-        // Some build tools treat any compiler probe output on stderr as a failure.
-        let output = if compile && env::var("SCCACHE_ERROR_LOG").is_ok_and(|path| !path.is_empty())
-        {
-            let (file, _) = commands::create_error_log()?;
-            Filtered::new(ErrorLog { file, layout })
-        } else {
-            Filtered::new(Stderr::new().layout(layout.color(color::stderr())))
-        };
-        let mut output = output.filter(filter);
-        if !pattern.is_empty() {
-            output = output.filter(MessageFilter(Regex::new(pattern)?));
-        }
+    for output in text.into_iter().chain(syslog) {
         builder = builder.append(output);
     }
-    if let Some(syslog) = syslog {
-        builder = builder.append(syslog);
+    LogBridge::new(builder.build())
+}
+
+fn text_output(spec: &str, compile: bool) -> anyhow::Result<Filtered> {
+    let (directives, pattern) = spec.split_once('/').unwrap_or((spec, ""));
+    let filter = directives.parse::<RustLogFilter>()?;
+    let millis = env::var_os("SCCACHE_LOG_MILLIS").is_some();
+    let layout = TextLayout::new()
+        .utc()
+        .no_file()
+        .precision(if millis { 3 } else { 0 });
+
+    // Some build tools treat any compiler probe output on stderr as a failure.
+    let output = if compile && env::var("SCCACHE_ERROR_LOG").is_ok_and(|path| !path.is_empty()) {
+        let (file, _) = commands::create_error_log()?;
+        Filtered::new(ErrorLog { file, layout })
+    } else {
+        Filtered::new(Stderr::new().layout(layout.color(color::stderr())))
+    };
+    let mut output = output.filter(filter);
+    if !pattern.is_empty() {
+        output = output.filter(MessageFilter(Regex::new(pattern)?));
     }
-    Ok(LogBridge::new(builder.build()))
+    Ok(output)
 }
 
 // SCCACHE_LOG accepts a /regex suffix that applies to the message before formatting.
