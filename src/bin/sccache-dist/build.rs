@@ -114,6 +114,73 @@ const BWRAP_ISOLATION_ARGS: &[&str] = &[
     "--unshare-uts",
 ];
 
+// The job's environment goes to bwrap as `--setenv K V` arguments read from a file descriptor
+// (`--args`), not on its command line, which any local user can read in /proc/<pid>/cmdline. It
+// must not go in bwrap's own environment either: bwrap runs as root on the host, and a variable
+// such as LD_PRELOAD would apply to it.
+fn bwrap_setenv_args(env_vars: &[(String, String)]) -> Vec<u8> {
+    let mut args = vec![];
+    for (k, v) in env_vars {
+        // A NUL would shift the argument list and could inject bwrap options.
+        if k.is_empty() || k.contains(['=', '\0']) || v.contains('\0') {
+            warn!("Skipping environment variable: {:?}", k);
+            continue;
+        }
+        for arg in ["--setenv", k, v] {
+            args.extend_from_slice(arg.as_bytes());
+            args.push(0);
+        }
+    }
+    args
+}
+
+// bwrap closes the `--args` descriptor once it has read it, so it can't be stdin: the job would
+// lose /dev/null there and the next file bwrap opens could take its place. Use fd 3 instead.
+const BWRAP_ARGS_FD: i32 = 3;
+
+fn run_bwrap_job(
+    mut bwrap: Command,
+    env_vars: &[(String, String)],
+    executable: &Path,
+    arguments: &[String],
+) -> Result<Output> {
+    use std::io::{Seek, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt as _;
+
+    // An unnamed file rather than a pipe, so a large environment can't block us before
+    // bwrap starts reading.
+    let mut args_file = tempfile::tempfile().context("Failed to create the bwrap args file")?;
+    args_file.write_all(&bwrap_setenv_args(env_vars))?;
+    args_file.rewind()?;
+    let args_fd = args_file.as_raw_fd();
+
+    bwrap
+        .args(["--args", &BWRAP_ARGS_FD.to_string()])
+        .arg("--")
+        .arg(executable)
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: only async-signal-safe calls between fork and exec.
+    unsafe {
+        bwrap.pre_exec(move || {
+            if args_fd == BWRAP_ARGS_FD {
+                if libc::fcntl(args_fd, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+            } else if libc::dup2(args_fd, BWRAP_ARGS_FD) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = bwrap.output().context("Failed to run bwrap")?;
+    drop(args_file);
+    Ok(output)
+}
+
 fn join_suffix<P: AsRef<Path>>(path: &Path, suffix: P) -> PathBuf {
     let suffixpath = suffix.as_ref();
     let mut components = suffixpath.components();
@@ -426,20 +493,9 @@ impl OverlayBuilder {
                         .args(["--dev", "/dev"])
                         .arg("--chdir")
                         .arg(cwd);
-
-                    for (k, v) in env_vars {
-                        if k.contains('=') {
-                            warn!("Skipping environment variable: {:?}", k);
-                            continue;
-                        }
-                        cmd.arg("--setenv").arg(k).arg(v);
-                    }
-                    cmd.arg("--");
-                    cmd.arg(executable);
-                    cmd.args(arguments);
-                    let compile_output = cmd
-                        .output()
-                        .context("Failed to retrieve output from compile")?;
+                    let compile_output =
+                        run_bwrap_job(cmd, &env_vars, Path::new(&executable), &arguments)
+                            .context("Failed to retrieve output from compile")?;
                     trace!("compile_output: {:?}", compile_output);
 
                     trace!("retrieving {:?}", output_paths);
@@ -962,10 +1018,82 @@ mod tests {
         assert!(BWRAP_ISOLATION_ARGS.contains(&"--new-session"));
         assert!(BWRAP_ISOLATION_ARGS.contains(&"--die-with-parent"));
     }
+
+    #[test]
+    fn bwrap_setenv_args_skips_unsafe_variables() {
+        let env = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        let args = bwrap_setenv_args(&[
+            env("CC", "gcc"),
+            env("A=B", "x"),
+            env("", "x"),
+            env("NUL\0KEY", "x"),
+            env("NUL_VALUE", "x\0--bind\0/\0/"),
+        ]);
+        assert_eq!(args, b"--setenv\0CC\0gcc\0");
+    }
+
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use sccache::util::Digest;
     use std::io::Write;
+
+    fn sandbox_bwrap() -> Option<Command> {
+        let bwrap = which::which("bwrap").ok()?;
+        let sandbox = || {
+            let mut cmd = Command::new(&bwrap);
+            cmd.args(["--ro-bind", "/", "/", "--dev", "/dev"]);
+            cmd
+        };
+        let works = sandbox()
+            .args(["--", "true"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !works {
+            eprintln!("skipping: bwrap can't create a sandbox here");
+            return None;
+        }
+        Some(sandbox())
+    }
+
+    #[test]
+    fn bwrap_job_gets_its_environment_off_the_command_line() {
+        let Some(bwrap) = sandbox_bwrap() else {
+            return;
+        };
+        let script = "env; echo stdin=$(readlink /proc/self/fd/0); \
+                      awk '/^flags:/ { print \"stdin_flags=\" $2 }' /proc/self/fdinfo/0; \
+                      for f in /proc/[0-9]*/cmdline; do tr '\\0' ' ' < $f; echo; done";
+        // Unique, so that no other process on the host has it on its command line.
+        let secret = format!("s3cr3t-{}-{:?}", std::process::id(), Instant::now());
+        let output = run_bwrap_job(
+            bwrap,
+            &[("SCCACHE_TEST_VAR".to_owned(), secret.clone())],
+            Path::new("/bin/sh"),
+            &["-c".to_owned(), script.to_owned()],
+        )
+        .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            stdout.contains(&format!("SCCACHE_TEST_VAR={secret}")),
+            "{stdout}"
+        );
+        assert!(stdout.contains("stdin=/dev/null"), "{stdout}");
+        // Still the read-only /dev/null we passed, not a file bwrap opened after closing the
+        // `--args` descriptor.
+        let flags = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("stdin_flags="))
+            .and_then(|f| i32::from_str_radix(f, 8).ok())
+            .unwrap_or_else(|| panic!("{stdout}"));
+        assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY, "{stdout}");
+        let cmdlines = stdout
+            .lines()
+            .filter(|l| !l.starts_with("SCCACHE_TEST_VAR="));
+        for line in cmdlines {
+            assert!(!line.contains(&secret), "{line}");
+        }
+    }
 
     fn test_builder() -> (tempfile::TempDir, OverlayBuilder, Mutex<TcCache>) {
         let tempdir = tempfile::Builder::new()
