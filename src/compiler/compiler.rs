@@ -781,6 +781,10 @@ where
                     // This compilation only had enough information to find and use a cache entry (or to
                     // run a local compile, which doesn't need locally preprocessed code).
                     // For distributed compilation, the local preprocessing step still needs to be done.
+                    debug!(
+                        "[{}]: Preprocessing for a distributed compile after {:?}",
+                        out_pretty, miss_type
+                    );
                     return self
                         .get_cached_or_compile(
                             service,
@@ -1381,6 +1385,16 @@ pub enum DirectCacheType {
     Hit,
     Miss,
     NotAttempted,
+}
+
+impl fmt::Display for DirectCacheType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            DirectCacheType::Hit => "preprocessor cache hit",
+            DirectCacheType::Miss => "preprocessor cache miss",
+            DirectCacheType::NotAttempted => "preprocessor cache not used",
+        })
+    }
 }
 
 /// Specifics about cache misses.

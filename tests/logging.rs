@@ -17,27 +17,23 @@
 #![deny(rust_2018_idioms)]
 
 use regex::Regex;
-use std::env;
-use std::path::PathBuf;
 use std::process::Command;
 use tempfile::TempDir;
 
-#[path = "helpers/server_addr.rs"]
-mod server_addr;
+// Every test crate builds its own copy of the harness, and this one only uses `sccache_command`,
+// so the rest of it would be reported as unused.
+#[allow(dead_code, unused_imports)]
+mod harness;
 
-// Get the path to the sccache binary
-fn sccache_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_sccache"))
-}
+use harness::sccache_command;
 
 #[test]
 fn test_log_timestamp_format_without_millis() {
     // Test that without SCCACHE_LOG_MILLIS, timestamps have second precision
     let tempdir = TempDir::new().unwrap();
 
-    let mut cmd = Command::new(sccache_bin());
-    server_addr::with_server_env(&mut cmd)
-        .arg("--show-stats")
+    let mut cmd = sccache_command();
+    cmd.arg("--show-stats")
         .env("SCCACHE_LOG", "debug")
         .env("SCCACHE_DIR", tempdir.path())
         .env_remove("SCCACHE_LOG_MILLIS");
@@ -69,9 +65,8 @@ fn test_log_timestamp_format_with_millis() {
     // Test that with SCCACHE_LOG_MILLIS, timestamps have millisecond precision
     let tempdir = TempDir::new().unwrap();
 
-    let mut cmd = Command::new(sccache_bin());
-    server_addr::with_server_env(&mut cmd)
-        .arg("--show-stats")
+    let mut cmd = sccache_command();
+    cmd.arg("--show-stats")
         .env("SCCACHE_LOG", "debug")
         .env("SCCACHE_LOG_MILLIS", "1")
         .env("SCCACHE_DIR", tempdir.path());
@@ -100,9 +95,8 @@ fn test_log_millis_flag_with_various_values() {
     let millis_regex = Regex::new(r"\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z").unwrap();
 
     for value in &["1", "true", "yes", "anything"] {
-        let mut cmd = Command::new(sccache_bin());
-        server_addr::with_server_env(&mut cmd)
-            .arg("--show-stats")
+        let mut cmd = sccache_command();
+        cmd.arg("--show-stats")
             .env("SCCACHE_LOG", "debug")
             .env("SCCACHE_LOG_MILLIS", value)
             .env("SCCACHE_DIR", tempdir.path());
@@ -121,9 +115,8 @@ fn test_log_millis_flag_with_various_values() {
 
 // `sccache rustc --version` is a compiler-wrapper invocation that needs no source file.
 fn wrapper_command(tempdir: &TempDir) -> Command {
-    let mut cmd = Command::new(sccache_bin());
-    server_addr::with_server_env(&mut cmd)
-        .args(["rustc", "--version"])
+    let mut cmd = sccache_command();
+    cmd.args(["rustc", "--version"])
         .env("SCCACHE_LOG", "debug")
         .env("SCCACHE_DIR", tempdir.path())
         .env_remove("SCCACHE_LOG_MILLIS")
@@ -134,8 +127,7 @@ fn wrapper_command(tempdir: &TempDir) -> Command {
 // Start the server beforehand: a server the wrapper spawns inherits the wrapper's stderr
 // until it redirects itself, which would put its own first records there.
 fn start_server(tempdir: &TempDir) {
-    let mut cmd = Command::new(sccache_bin());
-    let output = server_addr::with_server_env(&mut cmd)
+    let output = sccache_command()
         .arg("--start-server")
         .env("SCCACHE_DIR", tempdir.path())
         .env("SCCACHE_LOG", "debug")
@@ -216,4 +208,92 @@ fn test_compile_wrapper_fails_when_error_log_cannot_be_opened() {
         stderr
     );
     assert!(!String::from_utf8_lossy(&output.stdout).contains("rustc"));
+}
+
+// Compiles `test.c` in `tempdir` with the system `cc` through the server `start_server` started,
+// and returns what the server logged about it, or `None` without a `cc`.
+#[cfg(unix)]
+fn compile_test_c(tempdir: &TempDir, envs: &[(&str, &str)]) -> Option<String> {
+    let Ok(cc) = which::which("cc") else {
+        eprintln!("No cc found, skipping test");
+        return None;
+    };
+    let log_path = tempdir.path().join("server.log");
+    let logged_before = std::fs::metadata(&log_path).unwrap().len() as usize;
+    let output = sccache_command()
+        .arg(cc)
+        .args(["-c", "test.c", "-o", "test.o"])
+        .current_dir(tempdir.path())
+        .env("SCCACHE_DIR", tempdir.path())
+        .envs(envs.iter().copied())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "compile failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    Some(log[logged_before..].to_owned())
+}
+
+#[test]
+#[cfg(unix)]
+fn test_preprocessor_cache_lookup_is_logged() {
+    let tempdir = TempDir::new().unwrap();
+    start_server(&tempdir);
+    let header = tempdir.path().join("test.h");
+    std::fs::write(&header, "int x;\n").unwrap();
+    // The preprocessor cache doesn't record a header modified during the compile, and some file
+    // systems have coarse timestamps.
+    let past = filetime::FileTime::from_system_time(
+        std::time::SystemTime::now() - std::time::Duration::from_secs(10),
+    );
+    filetime::set_file_times(&header, past, past).unwrap();
+    std::fs::write(tempdir.path().join("test.c"), "#include \"test.h\"\n").unwrap();
+    let Some(log) = compile_test_c(&tempdir, &[]) else {
+        return;
+    };
+    let expect = |log: &str, line: &str| {
+        assert!(log.contains(line), "no {line:?} in the server log:\n{log}");
+    };
+
+    let miss = Regex::new(r"\[test\.o\]: Preprocessor cache miss: \S+, no usable entry").unwrap();
+    assert!(miss.is_match(&log), "no {miss} in the server log:\n{log}");
+    expect(
+        &log,
+        "[test.o]: compile result: cache miss (Normal, preprocessor cache miss)",
+    );
+
+    let log = compile_test_c(&tempdir, &[]).unwrap();
+    expect(&log, "[test.o]: Preprocessor cache hit: ");
+    expect(
+        &log,
+        "[test.o]: compile result: cache hit (preprocessor cache hit)",
+    );
+
+    let log = compile_test_c(&tempdir, &[("SCCACHE_RECACHE", "1")]).unwrap();
+    expect(
+        &log,
+        "[test.o]: Skipping the preprocessor cache lookup because of ForceRecache",
+    );
+    expect(
+        &log,
+        "[test.o]: compile result: cache miss (ForcedRecache, preprocessor cache not used)",
+    );
+
+    std::fs::write(&header, "int x = 1;\n").unwrap();
+    let log = compile_test_c(&tempdir, &[]).unwrap();
+    let miss = Regex::new(
+        r"\[test\.o\]: Preprocessor cache miss: \S+, no result matches the include files",
+    )
+    .unwrap();
+    assert!(miss.is_match(&log), "no {miss} in the server log:\n{log}");
+
+    std::fs::write(tempdir.path().join("test.c"), "const char *t = __TIME__;\n").unwrap();
+    let log = compile_test_c(&tempdir, &[]).unwrap();
+    expect(
+        &log,
+        "[test.o]: Disabling preprocessor cache because of a time macro in the input file",
+    );
 }

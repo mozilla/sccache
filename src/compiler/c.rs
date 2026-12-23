@@ -425,6 +425,7 @@ where
         cache_control: CacheControl,
     ) -> Result<HashResult<T>> {
         let start_of_compilation = std::time::SystemTime::now();
+        let out_pretty: &str = &self.parsed_args.output_pretty();
 
         let extra_hashes = hash_all(&self.parsed_args.extra_hash_files, &pool.clone()).await?;
         // The assembler that turns the compiler's output into the object file is
@@ -455,15 +456,15 @@ where
             .too_hard_for_preprocessor_cache_mode
             .is_some();
         if let Some(arg) = &self.parsed_args.too_hard_for_preprocessor_cache_mode {
-            debug!(
-                "generate_hash_key: Cannot use preprocessor cache because of {:?}",
-                arg
-            );
+            debug!("[{out_pretty}]: Cannot use preprocessor cache because of {arg:?}");
         }
 
         let needs_preprocessing = self.parsed_args.language.needs_c_preprocessing();
 
         let use_preprocessor_cache_mode = if needs_preprocessing {
+            if !preprocessor_cache_mode_config.use_preprocessor_cache_mode {
+                debug!("[{out_pretty}]: Preprocessor cache mode is off in the configuration");
+            }
             let can_use_preprocessor_cache_mode = preprocessor_cache_mode_config
                 .use_preprocessor_cache_mode
                 && !too_hard_for_preprocessor_cache_mode;
@@ -484,15 +485,14 @@ where
             }
 
             if can_use_preprocessor_cache_mode && !use_preprocessor_cache_mode {
-                debug!(
-                    "generate_hash_key: Disabling preprocessor cache because SCCACHE_DIRECT=false"
-                );
+                debug!("[{out_pretty}]: Disabling preprocessor cache because SCCACHE_DIRECT=false");
             }
 
             use_preprocessor_cache_mode
         } else {
             debug!(
-                "generate_hash_key: Disabling preprocessor cache because {} language doesn't need C preprocessing",
+                "[{}]: Disabling preprocessor cache because {} language doesn't need C preprocessing",
+                out_pretty,
                 self.parsed_args.language.as_str()
             );
             false
@@ -528,6 +528,11 @@ where
         } else {
             None
         };
+        if use_preprocessor_cache_mode && preprocessor_key.is_none() {
+            debug!(
+                "[{out_pretty}]: Disabling preprocessor cache because of a time macro in the input file"
+            );
+        }
 
         let direct_attempted = preprocessor_key.is_some() && cache_control == CacheControl::Default;
 
@@ -550,13 +555,13 @@ where
                     .get_preprocessor_cache_entry(preprocessor_key)
                     .await?
                 && let Some(preprocessor_cache_entry) =
-                    read_preprocessor_cache_entry(&mut seekable, preprocessor_key)
+                    read_preprocessor_cache_entry(&mut seekable, preprocessor_key, out_pretty)
             {
                 let hit = preprocessor_cache_entry
                     .lookup_result_digest(preprocessor_cache_mode_config, entry_root.as_deref());
 
                 if let Some(key) = hit {
-                    debug!("Preprocessor cache hit: {preprocessor_key}");
+                    debug!("[{out_pretty}]: Preprocessor cache hit: {preprocessor_key}");
                     // A compiler binary may be a symlink to another and
                     // so has the same digest, but that means
                     // the toolchain will not contain the correct path
@@ -585,8 +590,18 @@ where
                         direct_cache_type: DirectCacheType::Hit,
                     });
                 } else {
-                    debug!("Preprocessor cache miss: {preprocessor_key}");
+                    debug!(
+                        "[{out_pretty}]: Preprocessor cache miss: {preprocessor_key}, no result matches the include files"
+                    );
                 }
+            } else if direct_attempted && let Some(preprocessor_key) = &preprocessor_key {
+                debug!(
+                    "[{out_pretty}]: Preprocessor cache miss: {preprocessor_key}, no usable entry"
+                );
+            } else if preprocessor_key.is_some() {
+                debug!(
+                    "[{out_pretty}]: Skipping the preprocessor cache lookup because of {cache_control:?}"
+                );
             }
 
             let result = self
@@ -602,7 +617,6 @@ where
                     use_preprocessor_cache_mode,
                 )
                 .await;
-            let out_pretty = self.parsed_args.output_pretty().into_owned();
             let result = result.map_err(|e| {
                 debug!("[{}]: preprocessor failed: {:?}", out_pretty, e);
                 e
@@ -660,14 +674,14 @@ where
                     start_of_compilation,
                     StandardFsAbstraction,
                 )? {
-                    debug!("Disabling preprocessor cache mode");
+                    debug!("[{out_pretty}]: Disabling preprocessor cache mode");
                     preprocessor_key = None;
                 }
             }
 
             trace!(
                 "[{}]: Preprocessor output is {} bytes",
-                self.parsed_args.output_pretty(),
+                out_pretty,
                 preprocessor_result.stdout.len()
             );
 
@@ -729,7 +743,7 @@ where
                 .put_preprocessor_cache_entry(&preprocessor_key, preprocessor_cache_entry)
                 .await
             {
-                debug!("Failed to update preprocessor cache: {}", e);
+                debug!("[{out_pretty}]: Failed to update preprocessor cache: {e}");
             }
         }
 
@@ -792,6 +806,7 @@ const COMPRESSED_CLANG_OFFLOAD_BUNDLE_MAGIC: &[u8] = b"CCOB";
 fn read_preprocessor_cache_entry(
     mut entry: impl io::Read,
     key: &str,
+    out_pretty: &str,
 ) -> Option<PreprocessorCacheEntry> {
     let mut buf = vec![];
     let result = entry
@@ -801,7 +816,7 @@ fn read_preprocessor_cache_entry(
     match result {
         Ok(entry) => Some(entry),
         Err(e) => {
-            debug!("Ignoring unreadable preprocessor cache entry {key}: {e}");
+            debug!("[{out_pretty}]: Ignoring unreadable preprocessor cache entry {key}: {e}");
             None
         }
     }

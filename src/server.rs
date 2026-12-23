@@ -1674,7 +1674,10 @@ where
                             stats.cache_errors.increment(&kind, &lang);
                         }
                         CompileResult::CacheHit(duration, direct_cache_type) => {
-                            debug!("[{}]: compile result: cache hit", out_pretty);
+                            debug!(
+                                "[{}]: compile result: cache hit ({})",
+                                out_pretty, direct_cache_type
+                            );
                             stats.cache_hits.increment(&kind, &lang);
                             if direct_cache_type == DirectCacheType::Hit {
                                 stats.direct_cache_hits.increment(&kind, &lang);
@@ -1690,7 +1693,10 @@ where
                             direct_cache_type,
                             future,
                         ) => {
-                            debug!("[{}]: compile result: cache miss", out_pretty);
+                            debug!(
+                                "[{}]: compile result: cache miss ({:?}, {})",
+                                out_pretty, miss_type, direct_cache_type
+                            );
                             dist_type = dt;
 
                             match miss_type {
