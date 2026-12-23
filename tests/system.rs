@@ -131,7 +131,7 @@ fn compile_cuda_cmdline<T: AsRef<OsStr>>(
                 exe,
                 compile_flag,
                 input,
-                "--cuda-gpu-arch=sm_70",
+                "--cuda-gpu-arch=sm_75",
                 format!(
                     "--cuda-path={}",
                     env::var_os("CUDA_PATH")
