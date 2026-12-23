@@ -1850,7 +1850,14 @@ fn parse_arguments(
             Some(Extern(ArgExtern { path, .. })) => externs.extend(path.clone()),
             Some(CodeGen(ArgCodegen { opt, value })) => {
                 match (opt.as_ref(), value) {
-                    ("extra-filename", Some(value)) => extra_filename = Some(value.to_owned()),
+                    ("extra-filename", Some(value)) => {
+                        // A separator makes rustc write into a subdirectory, and a newline splits
+                        // the name in --print file-names output, so the outputs would not match.
+                        if value.contains(['/', '\\', '\n']) {
+                            cannot_cache!("extra-filename")
+                        }
+                        extra_filename = Some(value.to_owned());
+                    }
                     ("extra-filename", None) => cannot_cache!("extra-filename"),
                     ("linker", Some(value)) => linker = Some(value.to_owned()),
                     ("link-arg" | "link-args", value) => link_arg = value.clone(),
@@ -2471,7 +2478,8 @@ where
                 .cloned()
                 .collect();
             for lib in rlibs {
-                let rmeta = lib.replacen(".rlib", ".rmeta", 1);
+                // Only the extension changes, even if the name itself contains ".rlib".
+                let rmeta = format!("{}.rmeta", lib.strip_suffix(".rlib").unwrap_or(&lib));
                 // Do this defensively for future versions of rustc that may
                 // be fixed.
                 if !outputs.contains(&rmeta) {
@@ -3745,6 +3753,28 @@ host: x86_64-unknown-linux-gnu
 release: 1.66.1
 LLVM version: 15.0.2
 "#;
+
+    #[test]
+    fn test_parse_arguments_extra_filename_with_separator_cannot_cache() {
+        for extra in ["-x/y", "-x\\y", "-x\ny"] {
+            assert_eq!(
+                CompilerArguments::CannotCache("extra-filename", None),
+                _parse_arguments(&[
+                    "--emit".to_string(),
+                    "link".to_string(),
+                    "foo.rs".to_string(),
+                    "--out-dir".to_string(),
+                    "out".to_string(),
+                    "--crate-name".to_string(),
+                    "foo".to_string(),
+                    "--crate-type".to_string(),
+                    "lib".to_string(),
+                    "-C".to_string(),
+                    format!("extra-filename={extra}"),
+                ])
+            );
+        }
+    }
 
     #[test]
     #[allow(clippy::cognitive_complexity)]
