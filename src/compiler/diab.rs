@@ -24,7 +24,7 @@ use crate::compiler::{
 };
 use crate::errors::*;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
-use crate::util::{OsStrExt, run_input_output};
+use crate::util::{OsStrExt, env_var_name_matches, run_input_output};
 use crate::{counted_array, dist};
 use async_trait::async_trait;
 use fs::File;
@@ -56,9 +56,9 @@ impl CCompilerImpl for Diab {
         &self,
         arguments: &[OsString],
         cwd: &Path,
-        _env_vars: &[(OsString, OsString)],
+        env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<ParsedArguments> {
-        parse_arguments(arguments, cwd, &ARGS[..])
+        parse_arguments(arguments, cwd, &ARGS[..], env_vars)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -175,6 +175,7 @@ pub fn parse_arguments<S>(
     arguments: &[OsString],
     cwd: &Path,
     arg_info: S,
+    env_vars: &[(OsString, OsString)],
 ) -> CompilerArguments<ParsedArguments>
 where
     S: SearchableArgInfo<ArgData>,
@@ -190,7 +191,7 @@ where
 
     // Custom iterator to expand `@` arguments which stand for reading a file
     // and interpreting it as a list of more arguments.
-    let it = ExpandAtArgs::new(cwd, arguments);
+    let it = ExpandAtArgs::new(cwd, arguments, env_vars);
 
     for arg in ArgsIter::new(it, arg_info) {
         let arg = try_or_cannot_cache!(arg, "argument parse");
@@ -388,14 +389,16 @@ pub fn generate_compile_commands(
 
 pub struct ExpandAtArgs<'a> {
     cwd: &'a Path,
+    env_vars: &'a [(OsString, OsString)],
     stack: Vec<OsString>,
 }
 
 impl<'a> ExpandAtArgs<'a> {
-    pub fn new(cwd: &'a Path, args: &[OsString]) -> Self {
+    pub fn new(cwd: &'a Path, args: &[OsString], env_vars: &'a [(OsString, OsString)]) -> Self {
         ExpandAtArgs {
             stack: args.iter().rev().map(|a| a.to_owned()).collect(),
             cwd,
+            env_vars,
         }
     }
 }
@@ -434,10 +437,16 @@ impl Iterator for ExpandAtArgs<'_> {
             //
             // [1]: http://www.vxdev.com/docs/vx55man/diab5.0ppc/c-invoke.htm#3000619
             //
-            // The environment variable feature is *not* supported by sccache
-            // since this would raise the need for the clients environment
-            // and not just env::var. This is technically possible, but
-            // considered as a unneeded edge case for now.
+            // The client's environment is passed along, so a variable of this name wins over a
+            // file. The driver's value isn't known here, so leave the argument unexpanded.
+            let name = value.to_string_lossy();
+            if self
+                .env_vars
+                .iter()
+                .any(|(k, _)| env_var_name_matches(k, &name))
+            {
+                return Some(arg);
+            }
 
             let mut contents = String::new();
             let file = self.cwd.join(&value);
@@ -471,9 +480,27 @@ mod test {
     use fs::File;
     use std::io::Write;
 
+    #[test]
+    fn test_parse_at_argument_names_environment_variable() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("opts"), "-DFOO").unwrap();
+        let args = vec![
+            OsString::from("-c"),
+            OsString::from("foo.c"),
+            OsString::from("-@opts"),
+        ];
+        let parse =
+            |env: &[(OsString, OsString)]| parse_arguments(&args, dir.path(), &ARGS[..], env);
+        // Without a variable of that name, the file's options are used.
+        assert!(matches!(parse(&[]), CompilerArguments::Ok(_)));
+        // With one, the driver reads the variable, which sccache can't see in the file.
+        let env = [(OsString::from("opts"), OsString::from("-DBAR"))];
+        assert!(matches!(parse(&env), CompilerArguments::CannotCache(_, _)));
+    }
+
     fn parse_arguments_(arguments: Vec<String>) -> CompilerArguments<ParsedArguments> {
         let args = arguments.iter().map(OsString::from).collect::<Vec<_>>();
-        parse_arguments(&args, ".".as_ref(), &ARGS[..])
+        parse_arguments(&args, ".".as_ref(), &ARGS[..], &[])
     }
 
     #[test]
