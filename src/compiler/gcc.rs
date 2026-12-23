@@ -67,9 +67,12 @@ impl CCompilerImpl for Gcc {
         &self,
         arguments: &[OsString],
         cwd: &Path,
-        _env_vars: &[(OsString, OsString)],
+        env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<ParsedArguments> {
-        parse_arguments(arguments, cwd, &ARGS[..], self.gplusplus, self.kind())
+        too_hard_for_dep_file_env(
+            parse_arguments(arguments, cwd, &ARGS[..], self.gplusplus, self.kind()),
+            env_vars,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -352,6 +355,29 @@ fn writes_depfile(args: impl IntoIterator<Item = OsString>) -> bool {
     })
 }
 
+/// The driver writes a dependency file to a name taken from the environment, which no `-MF`
+/// names, so a preprocessor cache hit wouldn't write it either.
+pub(crate) fn too_hard_for_dep_file_env(
+    parsed: CompilerArguments<ParsedArguments>,
+    env_vars: &[(OsString, OsString)],
+) -> CompilerArguments<ParsedArguments> {
+    let Some(name) = env_vars
+        .iter()
+        .find(|(k, _)| k == "DEPENDENCIES_OUTPUT" || k == "SUNPRO_DEPENDENCIES")
+        .map(|(k, _)| k)
+    else {
+        return parsed;
+    };
+    match parsed {
+        CompilerArguments::Ok(mut args) => {
+            args.too_hard_for_preprocessor_cache_mode
+                .get_or_insert_with(|| name.clone());
+            CompilerArguments::Ok(args)
+        }
+        other => other,
+    }
+}
+
 /// Parse `arguments`, determining whether it is supported.
 ///
 /// If any of the entries in `arguments` result in a compilation that
@@ -445,6 +471,13 @@ where
                 }
             }
             Argument::UnknownFlag(ref flag) => {
+                // A joined `-MFfile` or `--write-dependencies` names a dependency file that
+                // isn't tracked as an output, like `-MD` without `-MF`.
+                if flag.as_encoded_bytes().starts_with(b"-MF")
+                    || flag.as_encoded_bytes() == b"--write-dependencies"
+                {
+                    too_hard_for_preprocessor_cache_mode = Some(arg.to_os_string());
+                }
                 let flag = flag.as_encoded_bytes();
                 let passes_file = match flag.strip_prefix(b"-Wa,") {
                     Some(items) => starts_comma_item_with_at(items),
@@ -626,10 +659,10 @@ where
                 &mut common_args
             }
             Some(PreprocessorArgument(_)) => {
-                too_hard_for_preprocessor_cache_mode = match arg.flag_str() {
-                    Some(s) if s == "-Xpreprocessor" || s == "-Wp" => Some(arg.to_os_string()),
-                    _ => None,
-                };
+                // Only set, never cleared: a later preprocessor argument must not undo this.
+                if let Some("-Xpreprocessor" | "-Wp") = arg.flag_str() {
+                    too_hard_for_preprocessor_cache_mode = Some(arg.to_os_string());
+                }
                 &mut preprocessor_args
             }
             Some(PreprocessorArgumentFlag) | Some(PreprocessorArgumentPath(_)) => {
@@ -837,6 +870,18 @@ where
             },
         );
         profile_generate = true;
+    }
+
+    // Without -MF the dependency file is named by the driver and isn't a tracked output, so a
+    // preprocessor cache hit wouldn't write it.
+    if language.needs_c_preprocessing()
+        && matches!(
+            need_explicit_dep_argument_path,
+            DepArgumentRequirePath::Missing
+        )
+    {
+        too_hard_for_preprocessor_cache_mode
+            .get_or_insert_with(|| OsString::from("dependency file without -MF"));
     }
 
     // If the language doesn't need preprocessing, it doesn't generate a dependency file. See issue #2664
@@ -3898,6 +3943,76 @@ mod test {
         assert_eq!(
             parsed_args.too_hard_for_preprocessor_cache_mode,
             Some("-Wp".into())
+        );
+
+        // -MD without -MF names a dependency file that isn't a tracked output.
+        let args = stringvec!["-c", "foo.c", "-o", "foo.o", "-MD"];
+        let parsed_args = match parse_arguments_(args, false) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_eq!(
+            parsed_args.too_hard_for_preprocessor_cache_mode,
+            Some("dependency file without -MF".into())
+        );
+        let args = stringvec!["-c", "foo.c", "-o", "foo.o", "-MD", "-MF", "foo.d"];
+        let parsed_args = match parse_arguments_(args, false) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert!(parsed_args.too_hard_for_preprocessor_cache_mode.is_none());
+
+        // A joined -MF names the file too.
+        let args = stringvec!["-c", "foo.c", "-o", "foo.o", "-MD", "-MFfoo.d"];
+        let parsed_args = match parse_arguments_(args, false) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert!(parsed_args.too_hard_for_preprocessor_cache_mode.is_some());
+
+        // A later preprocessor argument does not clear the flag set by an earlier one.
+        let args = stringvec![
+            "-c",
+            "foo.c",
+            "-o",
+            "foo.o",
+            "-Wp,-DFOO=1",
+            "-DBAR",
+            "-MD",
+            "-MF",
+            "foo.d"
+        ];
+        let parsed_args = match parse_arguments_(args, false) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_eq!(
+            parsed_args.too_hard_for_preprocessor_cache_mode,
+            Some("-Wp".into())
+        );
+    }
+
+    #[test]
+    fn test_too_hard_for_dep_file_env() {
+        let args = stringvec!["-c", "foo.c", "-o", "foo.o", "-MD", "-MF", "foo.d"];
+        let parsed = || parse_arguments_(args.clone(), false);
+        let env = |name: &str| vec![(OsString::from(name), OsString::from("foo.d"))];
+        let too_hard = |parsed: CompilerArguments<ParsedArguments>,
+                        env: &[(OsString, OsString)]| {
+            match too_hard_for_dep_file_env(parsed, env) {
+                CompilerArguments::Ok(args) => args.too_hard_for_preprocessor_cache_mode,
+                o => panic!("Got unexpected parse result: {:?}", o),
+            }
+        };
+        assert!(too_hard(parsed(), &[]).is_none());
+        assert!(too_hard(parsed(), &env("PATH")).is_none());
+        assert_eq!(
+            too_hard(parsed(), &env("DEPENDENCIES_OUTPUT")),
+            Some("DEPENDENCIES_OUTPUT".into())
+        );
+        assert_eq!(
+            too_hard(parsed(), &env("SUNPRO_DEPENDENCIES")),
+            Some("SUNPRO_DEPENDENCIES".into())
         );
     }
 
