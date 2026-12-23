@@ -1042,7 +1042,13 @@ fn process_preprocessor_line(
         }
     } else {
         let unescaped = unescape_line_marker_path(include_path);
-        let path_buf = decode_path(&unescaped)?;
+        let path_buf = match fs_impl.decode_path(&unescaped) {
+            Ok(path) => path,
+            Err(e) => {
+                debug!("Failed to decode include path: {e}");
+                return Ok(ControlFlow::Break((start, hash_start, false)));
+            }
+        };
         let normalized = normalize_path(&path_buf);
         if normalized == path_buf && matches!(unescaped, Cow::Borrowed(_)) {
             // `None` is a marker that unescaping and normalization changed nothing
@@ -1174,6 +1180,10 @@ trait PreprocessorFSAbstraction {
 
     fn open(&self, path: impl AsRef<Path>) -> io::Result<Box<dyn std::io::Read>> {
         Ok(Box::new(std::fs::File::open(path)?))
+    }
+
+    fn decode_path(&self, bytes: &[u8]) -> io::Result<PathBuf> {
+        decode_path(bytes)
     }
 }
 
@@ -2678,6 +2688,24 @@ int bar;
             fs_impl,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_undecodable_line_marker_disables_preprocessor_cache() {
+        // On Windows a name may not be valid in the OEM code page.
+        struct UndecodableFs;
+        impl PreprocessorFSAbstraction for UndecodableFs {
+            fn decode_path(&self, _bytes: &[u8]) -> io::Result<PathBuf> {
+                Err(io::ErrorKind::InvalidData.into())
+            }
+        }
+        let mut include_files = HashMap::new();
+        assert!(!process_with_fs(
+            b"# 1 \"header.h\" 1\nint x;\n",
+            &mut include_files,
+            UndecodableFs,
+        ));
+        assert!(include_files.is_empty());
     }
 
     /// Test cases where we don't access the filesystem
