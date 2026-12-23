@@ -5247,6 +5247,70 @@ foo.rs:
     }
 
     #[test]
+    fn test_generate_hash_key_rmeta_name_replaces_only_the_extension() {
+        let f = TestFixture::new();
+        f.touch("foo.rs").unwrap();
+        let emit = ["link", "metadata"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut hasher = Box::new(RustHasher {
+            executable: "rustc".into(),
+            host: "x86-64-unknown-unknown-unknown".to_owned(),
+            version: TEST_RUSTC_VERSION.to_string(),
+            sysroot: f.tempdir.path().join("sysroot"),
+            #[cfg(feature = "dist-client")]
+            target_libdir: f.tempdir.path().join("sysroot/lib/rustlib/fake-target/lib"),
+            compiler_shlibs_digests: vec![],
+            dist_archive: Some("/toolchains/rust.tar.gz".into()),
+            #[cfg(feature = "dist-client")]
+            rlib_dep_reader: None,
+            parsed_args: ParsedArguments {
+                arguments: vec![],
+                output_dir: "out".into(),
+                externs: vec![],
+                crate_link_paths: vec![],
+                staticlibs: vec![],
+                crate_name: "foo".into(),
+                crate_types: CrateTypes {
+                    rlib: true,
+                    staticlib: false,
+                    proc_macro: false,
+                },
+                dep_info: None,
+                emit,
+                color_mode: ColorMode::Auto,
+                has_json: false,
+                gcno: None,
+                target_json: None,
+                linker: None,
+            },
+        });
+        let creator = new_creator();
+        mock_dep_info(&creator, &["foo.rs"]);
+        mock_file_names(&creator, &["libfoo-a.rlib-b.rlib"]);
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle().clone();
+        let res = hasher
+            .generate_hash_key(
+                &creator,
+                f.tempdir.path().to_owned(),
+                vec![],
+                false,
+                &pool,
+                false,
+                Arc::new(MockStorage::new(None, false)),
+                CacheControl::Default,
+            )
+            .wait()
+            .unwrap();
+
+        let mut out = res.compilation.outputs().map(|k| k.key).collect::<Vec<_>>();
+        out.sort();
+        assert_eq!(out, ["libfoo-a.rlib-b.rlib", "libfoo-a.rlib-b.rmeta"]);
+    }
+
+    #[test]
     fn test_generate_hash_key_profile_use() {
         // The profile is an input: rustc lists it in its dep-info, which is how its
         // contents reach the key. As an output it was rewritten on every cache hit, and
