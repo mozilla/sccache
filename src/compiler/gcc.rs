@@ -689,7 +689,7 @@ where
             _ => NormalizedDisposition::Separated,
         };
         let arg = arg.normalize(norm);
-        if arg.iter_os_strings().skip(1).any(|s| s.starts_with("@")) {
+        if arg.emits_at_file() {
             cannot_cache!("@");
         }
         for arg in arg.iter_os_strings() {

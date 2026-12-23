@@ -1916,7 +1916,7 @@ fn parse_arguments(
             _ => {
                 let arg = arg.normalize(NormalizedDisposition::Separated);
                 // Re-emitting a joined option as `--flag @file` makes rustc expand the file.
-                if arg.iter_os_strings().skip(1).any(|s| s.starts_with("@")) {
+                if arg.emits_at_file() {
                     cannot_cache!("@");
                 }
                 args.push(arg);
@@ -6312,12 +6312,7 @@ foo.rs:
 
     #[test]
     fn test_parse_arguments_split_option_at_file() {
-        for arg in [
-            "--diagnostic-width=@args",
-            "--out-dir=@args",
-            "--check-cfg=@args",
-            "-l@args",
-        ] {
+        let parse = |arg: &str| {
             let args = ovec![
                 "--crate-name",
                 "foo",
@@ -6330,29 +6325,22 @@ foo.rs:
                 arg,
                 "foo.rs"
             ];
+            parse_arguments(&args, Path::new("."), &[], TEST_HOST)
+        };
+        for arg in [
+            "--diagnostic-width=@args",
+            "--out-dir=@args",
+            "--check-cfg=@args",
+            "-l@args",
+        ] {
             assert_eq!(
                 CompilerArguments::CannotCache("@", None),
-                parse_arguments(&args, Path::new("."), &[], TEST_HOST),
+                parse(arg),
                 "{arg}"
             );
         }
         // `-L@args` is emitted as `-L all=@args`, which rustc does not expand.
-        let args = ovec![
-            "--crate-name",
-            "foo",
-            "--crate-type",
-            "lib",
-            "--emit",
-            "link",
-            "--out-dir",
-            "out",
-            "-L@args",
-            "foo.rs"
-        ];
-        assert!(matches!(
-            parse_arguments(&args, Path::new("."), &[], TEST_HOST),
-            CompilerArguments::Ok(_)
-        ));
+        assert!(matches!(parse("-L@args"), CompilerArguments::Ok(_)));
     }
 
     #[test]

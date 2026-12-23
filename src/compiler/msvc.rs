@@ -823,7 +823,7 @@ pub fn parse_arguments(
             Some(ExternalIncludePath(_)) => {
                 let arg = arg.normalize(NormalizedDisposition::Separated);
                 // Splitting `/external:I@file` makes clang-cl expand the file.
-                if arg.iter_os_strings().skip(1).any(|s| s.starts_with("@")) {
+                if arg.emits_at_file() {
                     cannot_cache!("@");
                 }
                 common_args.extend(arg.iter_os_strings());
@@ -961,7 +961,7 @@ pub fn parse_arguments(
                 _ => NormalizedDisposition::Separated,
             };
             let arg = arg.normalize(norm);
-            if arg.iter_os_strings().skip(1).any(|s| s.starts_with("@")) {
+            if arg.emits_at_file() {
                 cannot_cache!("@");
             }
             for arg in arg.iter_os_strings() {
