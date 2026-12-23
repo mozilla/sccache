@@ -2688,6 +2688,79 @@ fn restart_local_daemon_with(dir: &Path, cfg: &sccache::config::FileConfig) {
     );
 }
 
+// Windows reads the name in the OEM code page, so it does not find the header.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), test_case("gcc"))]
+#[test_case("clang")]
+fn test_preprocessor_cache_tracks_accented_header(compiler_name: &str) {
+    let _ = env_logger::try_init();
+    let Some(compiler) = find_compilers()
+        .into_iter()
+        .find(|c| c.name == compiler_name)
+    else {
+        warn!("No {compiler_name} found, skipping test");
+        return;
+    };
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache_system_test")
+        .tempdir()
+        .unwrap();
+    let dir = tempdir.path();
+    let header = dir.join("política.h");
+    let write_header = |contents, seconds_ago| {
+        fs::write(&header, contents).unwrap();
+        let past = filetime::FileTime::from_system_time(
+            SystemTime::now() - Duration::from_secs(seconds_ago),
+        );
+        filetime::set_file_times(&header, past, past).unwrap();
+    };
+    write_header("#define VALUE 1\n", 10);
+    fs::write(dir.join("plain.h"), "#define OFFSET 1\n").unwrap();
+    // A parser that looks up Clang's escaped name sees a directory and
+    // ignores it. The plain header still lets it store a cache entry.
+    fs::create_dir(dir.join(r"pol\303\255tica.h")).unwrap();
+    fs::write(
+        dir.join(INPUT),
+        "#include \"política.h\"\n#include \"plain.h\"\nint value(void) { return VALUE + OFFSET; }\n",
+    )
+    .unwrap();
+
+    restart_local_daemon_with(dir, &sccache_client_cfg(dir, true));
+
+    let output = dir.join(OUTPUT);
+    let compile = || {
+        fs::remove_file(&output).ok();
+        sccache_command()
+            .arg(&compiler.exe)
+            .args(["-c", INPUT, "-o", OUTPUT])
+            .current_dir(dir)
+            .assert()
+            .success();
+        fs::read(&output).unwrap()
+    };
+    let original = compile();
+    assert_eq!(original, compile());
+    get_stats(|info| {
+        assert_eq!(1, info.stats.direct_cache_hits.all());
+        assert_eq!(1, info.stats.cache_misses.all());
+    });
+
+    write_header("#define VALUE 20\n", 5);
+    let updated = compile();
+    assert!(
+        original != updated,
+        "editing the accented header returned a stale object"
+    );
+    get_stats(|info| {
+        assert_eq!(1, info.stats.direct_cache_hits.all());
+        assert_eq!(2, info.stats.cache_misses.all());
+    });
+
+    assert_eq!(updated, compile());
+    get_stats(|info| assert_eq!(2, info.stats.direct_cache_hits.all()));
+    stop_local_daemon();
+}
+
 /// A preprocessor cache entry sccache cannot read, whether truncated or in a
 /// format it does not know, must not fail the compilation.
 #[test]
