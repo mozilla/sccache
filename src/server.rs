@@ -2020,17 +2020,9 @@ impl ServerStatsWriter for StdoutServerStatsWriter {
     }
 }
 
-/// The crate types rustc accepts. Anything else comes from the command line as-is, so it is
-/// counted under one key: a new key per value would grow the stats map without bound.
-const RUSTC_CRATE_TYPES: &[&str] = &[
-    "bin",
-    "cdylib",
-    "dylib",
-    "lib",
-    "proc-macro",
-    "rlib",
-    "staticlib",
-];
+/// The rustc crate types sccache does not cache. Anything else comes from the command line as-is,
+/// so it is counted under one key: a new key per value would grow the stats map without bound.
+const UNCACHED_CRATE_TYPES: &[&str] = &["bin", "cdylib", "dylib", "proc-macro"];
 
 impl ServerStats {
     fn record_not_cacheable(&mut self, why: &str, extra_info: Option<&str>) {
@@ -2039,7 +2031,7 @@ impl ServerStats {
             ("crate-type", Some(crate_type)) if crate_type != NO_CRATE_TYPE_PASSED => {
                 if crate_type
                     .split(',')
-                    .all(|t| RUSTC_CRATE_TYPES.contains(&t))
+                    .all(|t| UNCACHED_CRATE_TYPES.contains(&t))
                 {
                     format!("crate-type ({crate_type})")
                 } else {
