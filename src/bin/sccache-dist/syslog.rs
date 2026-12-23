@@ -14,18 +14,15 @@ pub fn init(name: &str, level: Option<Level>, warn: impl FnOnce(String)) -> bool
         return false;
     };
     let paths = ["/dev/log", "/var/run/syslog", "/var/run/log"].map(Path::new);
-    let (target, header) = match connect(&paths, 601, 514) {
-        Ok(socket) => socket,
+    match logger(name, level, &paths, 601, 514) {
+        Ok(mut logger) => logger.try_init().is_ok(),
         Err(err) => {
             warn(format!(
                 "--syslog disabled: failed to open syslog socket: {err}"
             ));
-            return false;
+            false
         }
-    };
-    logger(target, header.with_app_name(name), level)
-        .try_init()
-        .is_ok()
+    }
 }
 
 // env_logger writes each formatted record to its pipe in a single write.
@@ -62,7 +59,9 @@ fn connect(paths: &[&Path], tcp: u16, udp: u16) -> io::Result<(Target, SyslogHea
     Ok((target, header))
 }
 
-fn logger(target: Target, header: SyslogHeader, level: Level) -> Builder {
+fn logger(name: &str, level: Level, paths: &[&Path], tcp: u16, udp: u16) -> io::Result<Builder> {
+    let (target, header) = connect(paths, tcp, udp)?;
+    let header = header.with_app_name(name);
     let mut builder = Builder::new();
     builder
         .target(target)
@@ -83,7 +82,7 @@ fn logger(target: Target, header: SyslogHeader, level: Level) -> Builder {
             buf.write_all(&prefix)?;
             write!(buf, "{}", record.args())
         });
-    builder
+    Ok(builder)
 }
 
 #[cfg(test)]
@@ -96,13 +95,9 @@ mod tests {
     use std::time::Duration;
 
     fn send_records(paths: &[&Path], tcp: u16, udp: u16) {
-        let (target, header) = connect(paths, tcp, udp).unwrap();
-        let logger = logger(
-            target,
-            header.with_app_name("sccache-scheduler"),
-            Level::Warn,
-        )
-        .build();
+        let logger = logger("sccache-scheduler", Level::Warn, paths, tcp, udp)
+            .unwrap()
+            .build();
         for level in [log::Level::Info, log::Level::Warn] {
             logger.log(
                 &log::Record::builder()

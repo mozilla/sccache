@@ -15,7 +15,7 @@
 
 use std::{env, ffi::OsString, fmt, net::SocketAddr, path::PathBuf};
 
-use anyhow::{anyhow, bail};
+use anyhow::{Context, anyhow, bail};
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Arg, ArgGroup, Command as ClapCommand};
 use log::Level;
@@ -190,24 +190,18 @@ pub fn try_parse_from(
             _ => unreachable!("Subcommand is enforced by clap"),
         }),
         Some(("scheduler", matches)) => {
-            let config_path = matches
+            let path = matches
                 .get_one::<PathBuf>("config")
                 .expect("`config` is required");
-            if let Some(config) = config::scheduler::from_path(config_path)? {
-                Command::Scheduler(config, matches.get_one("syslog").copied())
-            } else {
-                bail!("Could not load config")
-            }
+            let config = config::scheduler::from_path(path)?.context("Could not load config")?;
+            Command::Scheduler(config, matches.get_one("syslog").copied())
         }
         Some(("server", matches)) => {
-            let config_path = matches
+            let path = matches
                 .get_one::<PathBuf>("config")
                 .expect("`config` is required");
-            if let Some(config) = config::server::from_path(config_path)? {
-                Command::Server(config, matches.get_one("syslog").copied())
-            } else {
-                bail!("Could not load config")
-            }
+            let config = config::server::from_path(path)?.context("Could not load config")?;
+            Command::Server(config, matches.get_one("syslog").copied())
         }
         _ => unreachable!("Subcommand is enforced by clap"),
     })
