@@ -381,6 +381,9 @@ pub fn open_output(path: &Path) -> std::io::Result<fs::File> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
+// The types of `f_type` and `PROC_SUPER_MAGIC` differ between targets, so a
+// cast that does nothing on one target is needed on another.
+#[allow(clippy::unnecessary_cast)]
 fn is_on_procfs(file: &fs::File) -> std::io::Result<bool> {
     use std::os::fd::AsRawFd;
 
