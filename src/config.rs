@@ -921,6 +921,7 @@ pub struct EnvConfig {
     dist_cache_dir: Option<PathBuf>,
     client_side_mode: Option<bool>,
     error_log_max_size: Option<u64>,
+    server_startup_timeout_ms: Option<u64>,
 }
 
 fn string_from_env_var(env_var_name: &str) -> Option<String> {
@@ -1377,6 +1378,8 @@ fn config_from_env() -> Result<EnvConfig> {
     let dist_cache_dir = env::var_os("SCCACHE_DIST_CLIENT_CACHE_DIR").map(PathBuf::from);
     let client_side_mode = bool_from_env_var("SCCACHE_CLIENT_SIDE")?;
     let error_log_max_size = size_from_env_var("SCCACHE_ERROR_LOG_MAX_SIZE")?;
+    let server_startup_timeout_ms =
+        number_from_env_var("SCCACHE_SERVER_STARTUP_TIMEOUT_MS").transpose()?;
 
     Ok(EnvConfig {
         cache,
@@ -1385,6 +1388,7 @@ fn config_from_env() -> Result<EnvConfig> {
         dist_cache_dir,
         client_side_mode,
         error_log_max_size,
+        server_startup_timeout_ms,
     })
 }
 
@@ -1491,15 +1495,12 @@ impl Config {
         let FileConfig {
             cache,
             mut dist,
-            server_startup_timeout_ms,
+            server_startup_timeout_ms: file_server_startup_timeout_ms,
             error_log_max_size: file_error_log_max_size,
             basedirs: file_basedirs,
             client_side_mode: file_client_side_mode,
         } = file_conf;
         conf_caches.merge(cache);
-
-        let server_startup_timeout =
-            server_startup_timeout_ms.map(std::time::Duration::from_millis);
 
         let EnvConfig {
             cache,
@@ -1508,6 +1509,7 @@ impl Config {
             dist_cache_dir: env_dist_cache_dir,
             client_side_mode: env_client_side_mode,
             error_log_max_size: env_error_log_max_size,
+            server_startup_timeout_ms: env_server_startup_timeout_ms,
         } = env_conf;
         conf_caches.merge(cache);
 
@@ -1519,6 +1521,10 @@ impl Config {
             };
             gcs.fallback = Some(fallback);
         }
+
+        let server_startup_timeout = env_server_startup_timeout_ms
+            .or(file_server_startup_timeout_ms)
+            .map(std::time::Duration::from_millis);
 
         let error_log_max_size = env_error_log_max_size.or(file_error_log_max_size);
 
@@ -2053,6 +2059,57 @@ fn config_overrides() {
             ..Default::default()
         }
     );
+}
+
+#[test]
+#[serial(config_from_env)]
+fn test_server_startup_timeout_from_env() {
+    const VAR: &str = "SCCACHE_SERVER_STARTUP_TIMEOUT_MS";
+
+    fn parse_with_timeout(value: Option<&str>) -> Result<EnvConfig> {
+        temp_env::with_var(VAR, value, config_from_env)
+    }
+
+    for (value, expected) in [
+        (None, None),
+        (Some(""), None),
+        (Some("1"), Some(1)),
+        (Some("30000"), Some(30_000)),
+    ] {
+        let env_conf = parse_with_timeout(value).unwrap();
+        assert_eq!(env_conf.server_startup_timeout_ms, expected);
+    }
+
+    for value in ["invalid", "-1", "18446744073709551616"] {
+        let err = parse_with_timeout(Some(value)).unwrap_err().to_string();
+        assert!(err.contains(VAR), "{value:?}: {err}");
+    }
+}
+
+#[test]
+fn config_server_startup_timeout_overrides() {
+    for (env_ms, file_ms, expected) in [
+        (Some(30_000), None, Some(30_000)),
+        (Some(30_000), Some(5_000), Some(30_000)),
+        (None, Some(5_000), Some(5_000)),
+        (None, None, None),
+    ] {
+        let config = Config::from_env_and_file_configs(
+            EnvConfig {
+                server_startup_timeout_ms: env_ms,
+                ..Default::default()
+            },
+            FileConfig {
+                server_startup_timeout_ms: file_ms,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            config.server_startup_timeout,
+            expected.map(std::time::Duration::from_millis)
+        );
+    }
 }
 
 #[test]
