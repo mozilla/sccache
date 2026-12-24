@@ -24,8 +24,8 @@
 # $HOME/.potcache
 #
 #     mkdir $HOME/.potcache
-#     fetch -o $HOME/.potcache/15.0-RELEASE_base.txz \
-#     https://ftp.freebsd.org/pub/FreeBSD/releases/amd64/15.0-RELEASE/base.txz
+#     fetch -o $HOME/.potcache/15.1-RELEASE_base.txz \
+#     https://ftp.freebsd.org/pub/FreeBSD/releases/amd64/15.1-RELEASE/base.txz
 #
 # This script can be run from a github action. When run locally, make
 # sure to install the required packages:
@@ -42,6 +42,8 @@ init()
 	OS_VERSION="$(freebsd-version | awk -F- '{print $1}')"
 	PUB_INTF="$(netstat -4rn | grep default | awk '{ print $4}')"
 	TEST_TMPDIR=$(mktemp -d "/tmp/sccache_freebsd.XXXXXXX") || exit 1
+	# The server runs as root and refuses a cache_dir another user controls
+	SERVER_DIR=$(sudo mktemp -d "/var/tmp/sccache_dist.XXXXXXX") || exit 1
 	chmod g+r "$TEST_TMPDIR"
 	export XDG_CONFIG_HOME="$TEST_TMPDIR/.config"
 	mkdir -p "$XDG_CONFIG_HOME"
@@ -110,7 +112,7 @@ prepare_and_run_sccache_dist()
 
 	# Create server.conf
 	cat >"$TEST_TMPDIR"/server.conf <<-EOF
-	cache_dir = "$TEST_TMPDIR/toolchains"
+	cache_dir = "$SERVER_DIR/toolchains"
 	public_addr = "127.0.0.1:10501"
 	scheduler_url = "http://127.0.0.1:10600"
 	[builder]
@@ -312,7 +314,7 @@ cleanup()
 		if [ -n "$MDUNIT" ]; then
 			sudo mdconfig -d -u "$MDUNIT"
 		fi
-		sudo rm -rf "$TEST_TMPDIR"
+		sudo rm -rf "$TEST_TMPDIR" "$SERVER_DIR"
 	fi
 	set -e
 }

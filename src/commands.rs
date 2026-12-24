@@ -36,7 +36,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,19 +54,36 @@ pub const DEFAULT_PORT: u16 = 4226;
 /// The number of milliseconds to wait for server startup.
 const SERVER_STARTUP_TIMEOUT: Duration = Duration::from_millis(10000);
 
-/// Get the port on which the server should listen.
-fn get_addr() -> crate::net::SocketAddr {
+/// Get the address on which the server should listen, or an error if it is invalid.
+fn get_addr() -> Result<crate::net::SocketAddr> {
+    server_addr(
+        env::var_os("SCCACHE_SERVER_UDS"),
+        env::var("SCCACHE_SERVER_PORT").ok(),
+    )
+}
+
+fn server_addr(uds: Option<OsString>, port: Option<String>) -> Result<crate::net::SocketAddr> {
+    // A socket in a private directory is how users keep other local accounts out, so a value
+    // we can't use must be an error, not a silent switch to the TCP port.
     #[cfg(unix)]
-    if let Ok(addr) = env::var("SCCACHE_SERVER_UDS")
-        && let Ok(uds) = crate::net::SocketAddr::parse_uds(&addr)
-    {
-        return uds;
+    if let Some(uds) = uds {
+        return match uds.to_str() {
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            Some(addr) if addr.starts_with("\\x00") => {
+                bail!("invalid SCCACHE_SERVER_UDS `{addr}`: abstract sockets need Linux")
+            }
+            Some(addr) => crate::net::SocketAddr::parse_uds(addr)
+                .with_context(|| format!("invalid SCCACHE_SERVER_UDS `{addr}`")),
+            None if uds.as_encoded_bytes().starts_with(b"\\x00") => {
+                bail!("invalid SCCACHE_SERVER_UDS: an abstract socket name must be UTF-8")
+            }
+            None => Ok(crate::net::SocketAddr::Unix(PathBuf::from(uds))),
+        };
     }
-    let port = env::var("SCCACHE_SERVER_PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_PORT);
-    crate::net::SocketAddr::with_port(port)
+    #[cfg(not(unix))]
+    let _ = uds;
+    let port = port.and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_PORT);
+    Ok(crate::net::SocketAddr::with_port(port))
 }
 
 /// Check if ignoring all response errors
@@ -139,25 +156,41 @@ fn run_server_process(startup_timeout: Option<Duration>) -> Result<ServerStartup
 #[cfg(not(windows))]
 fn redirect_stderr(f: File) {
     use libc::dup2;
-    use std::os::unix::io::IntoRawFd;
-    // Ignore errors here.
+    // Ignore errors here. Closing `f` keeps rotated error logs from leaking.
+    // SAFETY: `f` stays open for the call, so its descriptor is valid; dup2 only
+    // replaces fd 2 with a copy of it.
     unsafe {
-        dup2(f.into_raw_fd(), 2);
+        dup2(f.as_raw_fd(), 2);
     }
 }
 
 #[cfg(windows)]
 fn redirect_stderr(f: File) {
     use std::os::windows::io::IntoRawHandle;
-    use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, SetStdHandle};
-    // Ignore errors here.
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, SetStdHandle};
+    // Ignore errors here. Closing the old handle keeps rotated error logs from leaking.
+    // SAFETY: `into_raw_handle` hands us ownership of a valid handle, which is
+    // kept open as the new stderr. The previous handle is closed only once it
+    // has been replaced, and std looks up the stderr handle on every write.
     unsafe {
-        SetStdHandle(STD_ERROR_HANDLE, f.into_raw_handle() as _);
+        let previous = GetStdHandle(STD_ERROR_HANDLE);
+        if SetStdHandle(STD_ERROR_HANDLE, f.into_raw_handle() as _) != 0
+            && previous != 0
+            && previous != INVALID_HANDLE_VALUE
+        {
+            CloseHandle(previous);
+        }
     }
 }
 
-/// Create the log file and return an error if cannot be created
-fn create_error_log() -> Result<File> {
+/// How often the running server checks whether the error log has outgrown
+/// `error_log_max_size`.
+const ERROR_LOG_SIZE_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Create the log file and return it with its absolute path, or an error if
+/// it cannot be created.
+pub(crate) fn create_error_log() -> Result<(File, PathBuf)> {
     trace!("Create the log file");
     let name = match env::var("SCCACHE_ERROR_LOG") {
         Ok(filename) if !filename.is_empty() => filename,
@@ -172,7 +205,56 @@ fn create_error_log() -> Result<File> {
             bail!("Cannot open/write log file '{}'", name);
         }
     };
-    Ok(f)
+    let path = std::path::absolute(&name)
+        .with_context(|| format!("Cannot resolve log file path '{}'", name))?;
+    Ok((f, path))
+}
+
+/// If the error log at `path` is larger than `max_size` bytes, move it to
+/// `<path>.1`, replacing any earlier one, and return a fresh log at `path`.
+fn rotate_error_log_if_oversized(path: &Path, max_size: u64) -> io::Result<Option<File>> {
+    if std::fs::metadata(path)?.len() <= max_size {
+        return Ok(None);
+    }
+    std::fs::rename(path, path.with_added_extension("1"))?;
+    let f = OpenOptions::new().create(true).append(true).open(path)?;
+    Ok(Some(f))
+}
+
+/// Enforce `max_size` on the error log: once immediately, so a log left
+/// behind by a previous server is rotated before this one writes to it, and
+/// then periodically from a background thread for as long as the server runs.
+/// The server is already daemonized when this runs, so failures only warn.
+fn start_error_log_size_limiter(
+    path: PathBuf,
+    max_size: u64,
+    interval: Duration,
+    redirect: impl Fn(File) + Send + 'static,
+) {
+    let enforce = move || match rotate_error_log_if_oversized(&path, max_size) {
+        Ok(Some(f)) => {
+            redirect(f);
+            warn!(
+                "error log exceeded the configured maximum size ({max_size} bytes); \
+                 previous contents moved to {}",
+                path.with_added_extension("1").display()
+            );
+        }
+        Ok(None) => {}
+        Err(e) => warn!("failed to check/rotate error log: {e}"),
+    };
+    enforce();
+    let spawned = std::thread::Builder::new()
+        .name("error-log-size-limiter".to_owned())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(interval);
+                enforce();
+            }
+        });
+    if let Err(e) = spawned {
+        warn!("failed to spawn error log size limiter thread, the log will not be capped: {e}");
+    }
 }
 
 /// If `SCCACHE_ERROR_LOG` is set, redirect stderr to it.
@@ -249,8 +331,13 @@ fn run_server_process(startup_timeout: Option<Duration>) -> Result<ServerStartup
         dwProcessId: 0,
         dwThreadId: 0,
     };
+    // SAFETY: STARTUPINFOW is a plain C struct of integers and nullable
+    // pointers, for which all-zero is valid.
     let mut si: STARTUPINFOW = unsafe { mem::zeroed() };
     si.cb = mem::size_of::<STARTUPINFOW>() as _;
+    // SAFETY: `exe` and `workdir` are NUL-terminated UTF-16 and `envp` a
+    // double-NUL-terminated block, all alive for the call; `si` and `pi` are
+    // valid for reads and writes.
     if unsafe {
         CreateProcessW(
             exe.as_mut_ptr(),
@@ -265,6 +352,7 @@ fn run_server_process(startup_timeout: Option<Duration>) -> Result<ServerStartup
             &mut pi,
         ) != 0
     } {
+        // SAFETY: CreateProcessW succeeded, so both handles are open and ours.
         unsafe {
             CloseHandle(pi.hProcess);
             CloseHandle(pi.hThread);
@@ -819,6 +907,11 @@ struct StatsOutput<'a> {
     effective_cache_mode: Option<CacheMode>,
 }
 
+/// Printed to stderr with the text stats when no server answered, so the
+/// counters can't be mistaken for those of a running server.
+const NO_SERVER_STATS_NOTE: &str = "sccache: no server responded, so these counters are empty \
+     and do not include any earlier compilations";
+
 fn empty_server_info(config: &Config) -> Result<ServerInfo> {
     let runtime = new_client_runtime()?;
     let storage = storage_from_config(config, runtime.handle()).ok();
@@ -835,7 +928,7 @@ pub fn run_command(cmd: Command) -> Result<i32> {
     match cmd {
         Command::ShowStats(fmt, advanced) => {
             trace!("Command::ShowStats({:?})", fmt);
-            let (stats, effective_cache_mode) = match connect_to_server(&get_addr()) {
+            let (stats, effective_cache_mode) = match connect_to_server(&get_addr()?) {
                 Ok(srv) => {
                     let (info, cache_mode) = request_stats_with_cache_mode(srv)
                         .context("failed to get stats from server")?;
@@ -846,7 +939,12 @@ pub fn run_command(cmd: Command) -> Result<i32> {
                 Err(_) => (empty_server_info(config)?, None),
             };
             match fmt {
-                StatsFormat::Text => stats.print(advanced, effective_cache_mode),
+                StatsFormat::Text => {
+                    if effective_cache_mode.is_none() {
+                        eprintln!("{NO_SERVER_STATS_NOTE}");
+                    }
+                    stats.print(advanced, effective_cache_mode);
+                }
                 StatsFormat::Json => serde_json::to_writer(
                     &mut io::stdout(),
                     &StatsOutput {
@@ -854,6 +952,22 @@ pub fn run_command(cmd: Command) -> Result<i32> {
                         effective_cache_mode,
                     },
                 )?,
+            }
+        }
+        Command::Monitor { interval } => {
+            trace!("Command::Monitor({:?})", interval);
+            #[cfg(feature = "monitor")]
+            {
+                // Attach to whatever server is running; the monitor keeps
+                // retrying if there is none yet, so don't start one here.
+                crate::monitor::run(get_addr()?, interval)?;
+            }
+            #[cfg(not(feature = "monitor"))]
+            {
+                let _ = interval;
+                bail!(
+                    "The monitor UI was not compiled in, please rebuild with the `monitor` feature"
+                );
             }
         }
         Command::DebugPreprocessorCacheEntries => {
@@ -881,7 +995,7 @@ pub fn run_command(cmd: Command) -> Result<i32> {
         Command::InternalStartServer => {
             trace!("Command::InternalStartServer");
             if env::var("SCCACHE_ERROR_LOG").is_ok() {
-                let f = create_error_log()?;
+                let (f, log_path) = create_error_log()?;
                 #[cfg(not(windows))]
                 let preserve = [f.as_raw_fd()];
                 #[cfg(windows)]
@@ -889,14 +1003,24 @@ pub fn run_command(cmd: Command) -> Result<i32> {
                 // Can't report failure here, we're already daemonized.
                 daemonize(&preserve)?;
                 redirect_error_log(f)?;
+                if let Some(max_size) = config.error_log_max_size {
+                    start_error_log_size_limiter(
+                        log_path,
+                        max_size,
+                        ERROR_LOG_SIZE_CHECK_INTERVAL,
+                        redirect_stderr,
+                    );
+                }
             } else {
                 // We aren't asking for a log file
                 daemonize(&[])?;
             }
-            server::start_server(config, &get_addr())?;
+            server::start_server(config, &get_addr()?)?;
         }
         Command::StartServer => {
             trace!("Command::StartServer");
+            // The server runs detached and could only report a bad address as a timeout.
+            get_addr()?;
             println!("sccache: Starting the server...");
             let startup =
                 run_server_process(startup_timeout).context("failed to start server process")?;
@@ -912,13 +1036,13 @@ pub fn run_command(cmd: Command) -> Result<i32> {
         Command::StopServer => {
             trace!("Command::StopServer");
             println!("Stopping sccache server...");
-            let server = connect_to_server(&get_addr()).context("couldn't connect to server")?;
+            let server = connect_to_server(&get_addr()?).context("couldn't connect to server")?;
             let stats = request_shutdown(server)?;
             stats.print(false, None);
         }
         Command::ZeroStats => {
             trace!("Command::ZeroStats");
-            let conn = connect_or_start_server(&get_addr(), startup_timeout)?;
+            let conn = connect_or_start_server(&get_addr()?, startup_timeout)?;
             request_zero_stats(conn).context("couldn't zero stats on server")?;
             eprintln!("Statistics zeroed.");
         }
@@ -980,7 +1104,7 @@ pub fn run_command(cmd: Command) -> Result<i32> {
         ),
         Command::DistStatus => {
             trace!("Command::DistStatus");
-            let srv = connect_or_start_server(&get_addr(), startup_timeout)?;
+            let srv = connect_or_start_server(&get_addr()?, startup_timeout)?;
             let status =
                 request_dist_status(srv).context("failed to get dist-status from server")?;
             serde_json::to_writer(&mut io::stdout(), &status)?;
@@ -1011,6 +1135,10 @@ pub fn run_command(cmd: Command) -> Result<i32> {
         Command::PackageToolchain(_executable, _out) => bail!(
             "Toolchain packaging not compiled in, please rebuild with the dist-client feature"
         ),
+        Command::Dtlto(jobs) => {
+            trace!("Command::Dtlto({})", jobs.display());
+            return crate::dtlto::run(&jobs);
+        }
         Command::Compile {
             exe,
             cmdline,
@@ -1041,7 +1169,9 @@ pub fn run_command(cmd: Command) -> Result<i32> {
                 });
 
             let jobserver = Client::from_env_fifo().unwrap_or_else(Client::new);
-            let conn = match connect_or_start_server(&get_addr(), startup_timeout) {
+            // Not covered by SCCACHE_IGNORE_SERVER_IO_ERROR: a socket setting we can't honour
+            // must be fixed, not worked around for every compile.
+            let conn = match connect_or_start_server(&get_addr()?, startup_timeout) {
                 Ok(conn) => conn,
                 Err(error) if ignore_all_server_io_errors() => {
                     eprintln!(
@@ -1117,6 +1247,105 @@ mod test {
             .enable_all()
             .build()
             .unwrap()
+    }
+
+    // A socket path that is not UTF-8 used to make sccache silently listen on the TCP port.
+    #[cfg(unix)]
+    #[test]
+    fn test_server_addr_keeps_non_utf8_socket_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = OsStr::from_bytes(b"/home/\xe9quipe/sccache.sock");
+        match server_addr(Some(path.to_owned()), None).unwrap() {
+            crate::net::SocketAddr::Unix(p) => assert_eq!(p.as_os_str(), path),
+            a => panic!("expected the socket path, got {a:?}"),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn test_server_addr_rejects_bad_abstract_socket() {
+        assert!(server_addr(Some(r"\x00bad\xZZ".into()), None).is_err());
+    }
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    #[test]
+    fn test_server_addr_rejects_abstract_socket_without_linux() {
+        assert!(server_addr(Some(r"\x00name".into()), None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_server_addr_rejects_non_utf8_abstract_socket() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = OsStr::from_bytes(b"\\x00\xe9quipe");
+        assert!(server_addr(Some(name.to_owned()), None).is_err());
+    }
+
+    #[test]
+    fn test_server_addr_defaults_to_tcp() {
+        let addr = server_addr(None, Some("4321".into())).unwrap();
+        assert!(
+            matches!(addr, crate::net::SocketAddr::Net(a) if a.port() == 4321),
+            "{addr:?}"
+        );
+    }
+
+    #[test]
+    fn test_rotate_error_log_if_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.log");
+        let rotated = dir.path().join("server.log.1");
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(b"0123456789").unwrap();
+
+        // Under or at the limit: untouched.
+        assert!(rotate_error_log_if_oversized(&path, 10).unwrap().is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), b"0123456789");
+        assert!(!rotated.exists());
+
+        // Over the limit: the contents move to .1, and writes go to a fresh log.
+        let mut f = rotate_error_log_if_oversized(&path, 9).unwrap().unwrap();
+        assert_eq!(std::fs::read(&rotated).unwrap(), b"0123456789");
+        f.write_all(b"abcdefghij").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"abcdefghij");
+
+        // A second rotation replaces the earlier .1.
+        rotate_error_log_if_oversized(&path, 9).unwrap().unwrap();
+        assert_eq!(std::fs::read(&rotated).unwrap(), b"abcdefghij");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn test_error_log_size_limiter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.log");
+        let rotated = dir.path().join("server.log.1");
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(b"0123456789").unwrap();
+
+        // Stands in for stderr: each new log is sent here.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let redirect = move |f| {
+            let _ = tx.send(f);
+        };
+
+        // A log already over the limit is rotated before the call returns.
+        start_error_log_size_limiter(path.clone(), 5, Duration::from_millis(10), redirect);
+        assert_eq!(std::fs::read(&rotated).unwrap(), b"0123456789");
+
+        // Growth past the limit afterwards is caught by the background thread.
+        rx.try_recv().unwrap().write_all(b"abcdefghij").unwrap();
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(std::fs::read(&rotated).unwrap(), b"abcdefghij");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
     }
 
     #[test]
@@ -1206,9 +1435,7 @@ mod test {
 
         let tempdir = tempfile::tempdir().unwrap();
         let fifo = tempdir.path().join("jobserver");
-        let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
-        // SAFETY: a valid NUL-terminated path.
-        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        crate::util::make_fifo(&fifo);
         let out = tempdir.path().join("cargo_makeflags");
         let status = std::process::Command::new(env::current_exe().unwrap())
             .args([

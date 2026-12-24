@@ -181,8 +181,9 @@ Client-side mode is enabled with the `SCCACHE_CLIENT_SIDE` environment variable
 supported configuration in the future, with server-side mode eventually
 removed. It is currently mutually exclusive with:
 
-- **logging** (`SCCACHE_LOG`): the client always logs to stderr, ignoring `SCCACHE_ERROR_LOG`
-  (concurrent CLI processes would race on a shared log file), and
+- **logging** (`SCCACHE_LOG`): the client logs to stderr, or to `SCCACHE_ERROR_LOG`
+  when that is set and sccache runs as a compiler wrapper, where concurrent CLI
+  processes append to the same file, and
 - **distributed compilation** (a configured scheduler URL).
 
 If either is in use, the setting is ignored and sccache stays in server-side

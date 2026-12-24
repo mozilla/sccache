@@ -46,7 +46,7 @@ use ctor::ctor;
 use libc::dirent as dirent64;
 #[cfg(not(target_vendor = "apple"))]
 use libc::dirent64;
-use libc::{c_char, c_int, c_void, dirent, dlsym, DIR, RTLD_NEXT};
+use libc::{DIR, RTLD_NEXT, c_char, c_int, c_void, dirent, dlsym};
 use log::{error, info};
 use rand::seq::SliceRandom;
 use rand::thread_rng;
@@ -135,6 +135,8 @@ impl State {
                             break;
                         }
 
+                        // SAFETY: readdir returned a non-null pointer to an entry
+                        // that stays valid until the next readdir on `dirp`.
                         entries.push(unsafe { *entry });
                     }
 
@@ -159,6 +161,7 @@ impl State {
         self.wrapped_readdir_inner(
             dirp,
             |dirstate| &mut dirstate.iter,
+            // SAFETY: `dirp` is the stream the caller passed to readdir.
             || unsafe { (self.readdir)(dirp) },
         )
     }
@@ -167,6 +170,7 @@ impl State {
         self.wrapped_readdir_inner(
             dirp,
             |dirstate| &mut dirstate.iter64,
+            // SAFETY: `dirp` is the stream the caller passed to readdir64.
             || unsafe { (self.readdir64)(dirp) },
         )
     }
@@ -175,6 +179,8 @@ impl State {
 static STATE: OnceLock<State> = OnceLock::new();
 
 fn load_next<Prototype: Copy>(name: &[u8]) -> Prototype {
+    // SAFETY: `Prototype` is the function pointer type of the libc symbol being
+    // looked up, and the null case is handled before the cast.
     unsafe {
         let name = CStr::from_bytes_with_nul(name).expect("invalid c-string literal");
         let sym = dlsym(RTLD_NEXT, name.as_ptr());
@@ -226,11 +232,13 @@ fn init() {
 #[no_mangle]
 pub unsafe extern "C" fn opendir(dirname: *const c_char) -> *mut DIR {
     let state = STATE.wait();
+    // SAFETY: forwarded from our caller, who guarantees `dirname` is valid.
     let dirp = unsafe { (state.opendir)(dirname) };
 
     info!(
         "{:p}: opening directory '{}'",
         dirp,
+        // SAFETY: as above.
         unsafe { CStr::from_ptr(dirname) }.to_string_lossy()
     );
 
@@ -244,6 +252,7 @@ pub unsafe extern "C" fn opendir(dirname: *const c_char) -> *mut DIR {
 #[no_mangle]
 pub extern "C" fn fdopendir(dirfd: c_int) -> *mut DIR {
     let state = STATE.wait();
+    // SAFETY: libc's fdopendir validates the descriptor itself.
     let dirp = unsafe { (state.fdopendir)(dirfd) };
 
     info!("{:p}: opening directory fd {}", dirp, dirfd);
@@ -284,5 +293,6 @@ pub unsafe extern "C" fn closedir(dirp: *mut DIR) -> c_int {
         .expect("lock poisoned")
         .remove(&(dirp as usize));
 
+    // SAFETY: forwarded from our caller, who guarantees `dirp` is open.
     unsafe { (state.closedir)(dirp) }
 }

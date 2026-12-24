@@ -21,6 +21,7 @@ jobs:
     name: Run ${{ matrix.mode }} benchmarks (CodSpeed)
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         mode:
           - simulation
@@ -41,6 +42,12 @@ jobs:
       - name: Build benchmarks
         shell: bash
         run: cargo codspeed build
+        env:
+          # With fat LTO, four of sccache's targets built at once need more
+          # than the 16 GB the runner has: locally, it peaked at about 18GB
+          # with 4 jobs, and at about 11GB with thin LTO.
+          CARGO_BUILD_JOBS: 2
+          CARGO_PROFILE_BENCH_LTO: thin
 
       - name: Run benchmarks
         uses: CodSpeedHQ/action@v5

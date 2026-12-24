@@ -4,5 +4,8 @@ prefix: /
 
 users:
   - username: bar
-    password: baz
+    # webdav v6 only accepts bcrypt hashes, prefixed with "{bcrypt}". This
+    # one is for "baz", the password the tests use. Regenerate it with:
+    #   printf baz | docker run --rm -i docker.io/hacdias/webdav:v6 bcrypt
+    password: "{bcrypt}$2a$10$cLdAn/PYHGE2XbIXYtYbxuZ.b1DGjQ7YhgCH6E807Tyvk12NmBjnK"
     permissions: CRUD

@@ -1,6 +1,6 @@
 use crate::dist::Toolchain;
 use crate::lru_disk_cache::Result as LruResult;
-use crate::lru_disk_cache::{LruDiskCache, ReadSeek};
+use crate::lru_disk_cache::{LruDiskCache, ReadSeek, TEMPFILE_PREFIX};
 use anyhow::{Result, anyhow};
 use fs_err as fs;
 use std::io;
@@ -168,8 +168,11 @@ mod client {
         // TODO: by this point the toolchain should be known to exist
         pub fn get_toolchain(&self, tc: &Toolchain) -> Result<Option<fs::File>> {
             // TODO: be more relaxed about path casing and slashes on Windows
-            let file = if let Some(custom_tc_archive) =
-                self.custom_toolchain_archives.lock().unwrap().get(tc)
+            let file = if let Some(custom_tc_archive) = self
+                .custom_toolchain_archives
+                .lock()
+                .expect("custom toolchain archives lock poisoned")
+                .get(tc)
             {
                 fs::File::open(custom_tc_archive).with_context(|| {
                     format!(
@@ -178,7 +181,7 @@ mod client {
                     )
                 })?
             } else {
-                match self.cache.lock().unwrap().get_file(tc) {
+                match self.cache.lock().expect("cache lock poisoned").get_file(tc) {
                     Ok(file) => file,
                     Err(LruError::FileNotInCache) => return Ok(None),
                     Err(e) => return Err(e).context("error while retrieving toolchain from cache"),
@@ -206,7 +209,7 @@ mod client {
             }
             // Only permit one toolchain creation at a time. Not an issue if there are multiple attempts
             // to create the same toolchain, just a waste of time
-            let mut cache = self.cache.lock().unwrap();
+            let mut cache = self.cache.lock().expect("cache lock poisoned");
             if let Some(archive_id) = self.weak_to_strong(weak_key) {
                 let tc = Toolchain { archive_id };
                 match cache.get_file(&tc) {
@@ -242,7 +245,7 @@ mod client {
             match self
                 .custom_toolchain_paths
                 .lock()
-                .unwrap()
+                .expect("custom toolchain paths lock poisoned")
                 .get_mut(compiler_path)
             {
                 Some((custom_tc, Some(tc))) => Some(Ok((
@@ -261,7 +264,7 @@ mod client {
                     if let Some(old_path) = self
                         .custom_toolchain_archives
                         .lock()
-                        .unwrap()
+                        .expect("custom toolchain archives lock poisoned")
                         .insert(tc.clone(), custom_tc.archive.clone())
                     {
                         // Log a warning if the user has identical toolchains at two different locations - it's
@@ -287,12 +290,12 @@ mod client {
         fn weak_to_strong(&self, weak_key: &str) -> Option<String> {
             self.weak_map
                 .lock()
-                .unwrap()
+                .expect("weak map lock poisoned")
                 .get(weak_key)
                 .map(String::to_owned)
         }
         fn record_weak(&self, weak_key: String, key: String) -> Result<()> {
-            let mut weak_map = self.weak_map.lock().unwrap();
+            let mut weak_map = self.weak_map.lock().expect("weak map lock poisoned");
             weak_map.insert(weak_key, key);
             let weak_map_path = self.cache_dir.join("weak_map.json");
             fs::File::create(weak_map_path)
@@ -571,15 +574,20 @@ impl TcCache {
         tc: &Toolchain,
         with: F,
     ) -> Result<()> {
-        self.inner
-            .insert_with(make_lru_key_path(&tc.archive_id), with)?;
-        let verified_archive_id = file_key(self.get(tc)?)?;
-        // TODO: remove created toolchain?
-        if verified_archive_id == tc.archive_id {
-            Ok(())
-        } else {
-            Err(anyhow!("written file does not match expected hash key"))
+        // Only a file whose digest matches goes under the archive id: otherwise later jobs
+        // for that id would be told it is cached and run another client's upload.
+        let tmp = tempfile::Builder::new()
+            .prefix(TEMPFILE_PREFIX)
+            .tempfile_in(self.inner.path())?
+            .into_temp_path();
+        with(fs::File::create(&*tmp)?)?;
+        let verified_archive_id = file_key(fs::File::open(&*tmp)?)?;
+        if verified_archive_id != tc.archive_id {
+            return Err(anyhow!("written file does not match expected hash key"));
         }
+        self.inner
+            .insert_file(make_lru_key_path(&tc.archive_id), &*tmp)?;
+        Ok(())
     }
 
     pub fn get_file(&mut self, tc: &Toolchain) -> LruResult<fs::File> {
@@ -622,4 +630,65 @@ fn file_key<R: Read>(rdr: R) -> Result<String> {
 /// Make a path to the cache entry with key `key`.
 fn make_lru_key_path(key: &str) -> PathBuf {
     Path::new(&key[0..1]).join(&key[1..2]).join(key)
+}
+
+#[cfg(test)]
+mod tc_cache_test {
+    use super::{TcCache, file_key};
+    use crate::dist::Toolchain;
+    use std::io::{self, Write};
+
+    fn upload(cache: &mut TcCache, tc: &Toolchain, contents: &'static [u8]) -> anyhow::Result<()> {
+        cache.insert_with(tc, |mut f| f.write_all(contents))
+    }
+
+    fn cache_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        walkdir::WalkDir::new(dir)
+            .into_iter()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_type().is_file() && e.file_name() != "CACHEDIR.TAG")
+            .map(|e| e.into_path())
+            .collect()
+    }
+
+    // An empty cache, and the toolchain whose archive is b"genuine toolchain".
+    fn genuine_toolchain_cache() -> (tempfile::TempDir, TcCache, Toolchain) {
+        let td = tempfile::tempdir().unwrap();
+        let cache = TcCache::new(td.path(), 1024).unwrap();
+        let tc = Toolchain {
+            archive_id: file_key(&b"genuine toolchain"[..]).unwrap(),
+        };
+        (td, cache, tc)
+    }
+
+    #[test]
+    fn test_insert_with_keeps_matching_upload() {
+        let (td, mut cache, tc) = genuine_toolchain_cache();
+        upload(&mut cache, &tc, b"genuine toolchain").unwrap();
+        assert!(cache.contains_toolchain(&tc));
+        assert_eq!(cache_files(td.path()).len(), 1);
+    }
+
+    #[test]
+    fn test_insert_with_drops_upload_failing_hash_check() {
+        let (td, mut cache, tc) = genuine_toolchain_cache();
+        assert!(upload(&mut cache, &tc, b"another client's toolchain").is_err());
+        assert!(!cache.contains_toolchain(&tc));
+        assert!(cache_files(td.path()).is_empty());
+        // The genuine upload must still be accepted afterwards.
+        upload(&mut cache, &tc, b"genuine toolchain").unwrap();
+        assert!(cache.contains_toolchain(&tc));
+    }
+
+    #[test]
+    fn test_insert_with_drops_interrupted_upload() {
+        let (td, mut cache, tc) = genuine_toolchain_cache();
+        let res = cache.insert_with(&tc, |mut f| {
+            f.write_all(b"genuine")?;
+            Err(io::Error::new(io::ErrorKind::ConnectionReset, "reset"))
+        });
+        assert!(res.is_err());
+        assert!(!cache.contains_toolchain(&tc));
+        assert!(cache_files(td.path()).is_empty());
+    }
 }

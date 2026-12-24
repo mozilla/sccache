@@ -2,7 +2,9 @@
 
 To use the [GitHub Actions cache](https://docs.github.com/en/actions/using-workflows/caching-dependencies-to-speed-up-workflows), you need to set `SCCACHE_GHA_ENABLED` to `on` to enable it.
 
-By changing `SCCACHE_GHA_VERSION`, we can purge all the cache.
+By changing `SCCACHE_GHA_VERSION`, we can purge all the cache. Setting `SCCACHE_GHA_VERSION` alone also enables the cache.
+
+Setting `SCCACHE_GHA_ENABLED` to `off` disables the cache, even when `SCCACHE_GHA_VERSION` or a `[cache.gha]` section is set. In the config file, `enabled = false` disables it too.
 
 This cache type will need tokens like `ACTIONS_RESULTS_URL` and `ACTIONS_RUNTIME_TOKEN` to work. You can set these environmental variables using the following step in a GitHub Actions workflow.
 

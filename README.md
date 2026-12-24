@@ -166,11 +166,13 @@ cargo build
 
 sccache supports gcc, clang, MSVC, rustc, [NVCC](https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/index.html), [NVC++](https://docs.nvidia.com/hpc-sdk//compilers/hpc-compilers-user-guide/index.html), [hipcc](https://rocm.docs.amd.com/projects/HIP/en/latest/index.html), and [Wind River's diab compiler](https://www.windriver.com/products/development-tools/#diab_compiler). Both gcc and msvc support Response Files, read more about their implementation [here](docs/ResponseFiles.md).
 
+With clang and lld, sccache can also cache the ThinLTO code generation that runs at link time, see [ThinLTO](docs/ThinLTO.md).
+
 If you don't [specify otherwise](#storage-options), sccache will use a local disk cache.
 
 sccache works using a client-server model, where the server runs locally on the same machine as the client. The client-server model allows the server to be more efficient by keeping some state in memory. The sccache command will spawn a server process if one is not already running, or you can run `sccache --start-server` to start the background server process without performing any compilation.
 
-By default sccache server will listen on `127.0.0.1:4226`, you can specify environment variable `SCCACHE_SERVER_PORT` to use a different port or `SCCACHE_SERVER_UDS` to listen on unix domain socket. Abstract unix socket is also supported as long as the path is escaped following the [format](https://doc.rust-lang.org/std/ascii/fn.escape_default.html). For example:
+By default sccache server will listen on `127.0.0.1:4226`, you can specify environment variable `SCCACHE_SERVER_PORT` to use a different port or `SCCACHE_SERVER_UDS` to listen on unix domain socket. Abstract unix socket is also supported as long as the path is escaped following the [format](https://doc.rust-lang.org/std/ascii/fn.escape_default.html). On Unix, if `SCCACHE_SERVER_UDS` is set but cannot be parsed, sccache fails instead of falling back to the TCP port. Windows ignores it. For example:
 
 ```
 % env SCCACHE_SERVER_UDS=$HOME/sccache.sock sccache --start-server # unix socket
@@ -180,6 +182,10 @@ By default sccache server will listen on `127.0.0.1:4226`, you can specify envir
 You can run `sccache --stop-server` to terminate the server. It will also terminate after (by default) 10 minutes of inactivity.
 
 Running `sccache --show-stats` will print a summary of cache statistics.
+
+For a live view of the running server, `sccache --monitor` opens a terminal
+dashboard. It is not built by default: it requires the `monitor` feature (see
+[Build](#build) below). See [Monitoring](docs/Monitoring.md).
 
 Some notes about using `sccache` with [Jenkins](https://jenkins.io) are [here](docs/Jenkins.md).
 
@@ -252,6 +258,13 @@ The list of features can be found in the `Cargo.toml` file, `[features]` section
 
 By default, `sccache` builds with support for all storage backends, but individual backends may be disabled by resetting the list of features and enabling all the other backends. Refer the [Cargo Documentation](http://doc.crates.io/manifest.html#the-features-section) for details on how to select features with Cargo.
 
+The `monitor` feature, for the [`sccache --monitor`](docs/Monitoring.md)
+terminal dashboard, is part of `all` but not of the default build:
+
+```bash
+cargo build --release --features monitor
+```
+
 ### Profile-guided optimization
 
 The official release binaries are built with profile-guided optimization (PGO), which makes sccache itself faster on every compilation it wraps. `scripts/build-pgo.sh` builds sccache this way:
@@ -315,7 +328,7 @@ In situations where the cache contains broken build artifacts, it can be necessa
 Debugging
 ---------
 
-You can set the `SCCACHE_ERROR_LOG` environment variable to a path and set `SCCACHE_LOG` to get the server process to redirect its logging there (including the output of unhandled panics, since the server sets `RUST_BACKTRACE=1` internally).
+You can set the `SCCACHE_ERROR_LOG` environment variable to a path and set `SCCACHE_LOG` to get the server process, and the client when it runs as a compiler wrapper, to redirect its logging there (including the output of unhandled panics, since the server sets `RUST_BACKTRACE=1` internally).
 
     SCCACHE_ERROR_LOG=/tmp/sccache_log.txt SCCACHE_LOG=debug sccache
 
@@ -359,7 +372,7 @@ Base directories are stripped from the preprocessed source and from the compiler
 
 In an argument only the places that are expected to spell a pathname are considered: the whole argument, the value of an option written with an `=` (either half of a prefix map), and the value glued to a short option such as `-I`. A base directory appearing anywhere else is left alone, so a definition the compiler bakes into the output verbatim, `-DROOT="/home/user/project"`, still counts. A match also has to end where a path component ends, so a sibling `/home/user/project-docs` is not one.
 
-For Rust, base directories are also stripped from the working directory, from the `CARGO_*` environment variables such as `CARGO_MANIFEST_DIR`, and from the variables a crate reads with `env!` or `option_env!`, such as a build script's `OUT_DIR`. A hit then returns a crate compiled in another directory: its debug info and panic messages name that directory unless `--remap-path-prefix` maps it away, and so does any `env!("CARGO_MANIFEST_DIR")` the crate keeps.
+For Rust, base directories are also stripped from the working directory, from the `CARGO_*` environment variables such as `CARGO_MANIFEST_DIR`, and from the variables a crate reads with `env!` or `option_env!`, such as a build script's `OUT_DIR`. From those variables sccache also strips the Cargo build directory, which a shared `build.build-dir` can put outside every base directory; it finds that directory by the `.rustc_info.json` or `CACHEDIR.TAG` Cargo writes at its top. A hit then returns a crate compiled in another directory: its debug info and panic messages name that directory unless `--remap-path-prefix` maps it away, and so does any `env!("CARGO_MANIFEST_DIR")` or `env!("OUT_DIR")` the crate keeps, so a file it opens there at run time may no longer exist.
 
 For how base directories interact with preprocessor cache mode, see [the local doc](docs/Local.md).
 
@@ -381,6 +394,12 @@ basedirs = ["/home/user/project"]
 basedirs = ["/home/user/project", "/home/user/workspace"]
 ```
 
+### Sharing the cache between git worktrees
+
+Instead of listing every worktree, sccache can strip the root of the one each source file is in (C and C++), or the ones Cargo runs rustc in and writes its outputs to (Rust): the nearest directory above it holding `.git`, without running git. This is off by default; set `SCCACHE_BASEDIRS_GIT_ROOT=true` to turn it on.
+
+[Preprocessor cache mode](docs/Local.md) keeps its entries per worktree, as it does not notice a header that only one worktree has: the first build of a C or C++ file in a new worktree runs the preprocessor, and then gets the object another worktree built.
+
 ---
 
 Known Caveats
@@ -392,7 +411,7 @@ Known Caveats
 
 ### Rust
 
-* Crates that invoke the system linker cannot be cached. This includes `bin`, `dylib`, `cdylib`, and `proc-macro` crates. You may be able to improve compilation time of large `bin` crates by converting them to a `lib` crate with a thin `bin` wrapper.
+* Crates that invoke the system linker cannot be cached. This includes `bin`, `dylib`, `cdylib`, and `proc-macro` crates; `SCCACHE_CACHE_PROC_MACROS=1` caches `proc-macro` crates, see [Rust caveats](docs/Rust.md). You may be able to improve compilation time of large `bin` crates by converting them to a `lib` crate with a thin `bin` wrapper.
 * Incrementally compiled crates are not cached by default. In the debug profile Cargo uses incremental compilation for workspace members and path dependencies. [You can disable incremental compilation.](https://doc.rust-lang.org/cargo/reference/profiles.html#incremental) sccache exits with an error if `CARGO_INCREMENTAL=1` is set; `SCCACHE_ALLOW_INCREMENTAL=1` lets the build proceed, leaving only those crates uncached, and `SCCACHE_ALLOW_INCREMENTAL=cache` caches them too.
 
 [More details on Rust caveats](/docs/Rust.md)

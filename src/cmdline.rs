@@ -13,14 +13,20 @@
 // limitations under the License.
 
 use crate::errors::*;
-use clap::{Arg, ArgAction, ArgGroup, ValueEnum, error::ErrorKind};
+use clap::{Arg, ArgAction, ArgGroup, ValueEnum, error::ErrorKind, parser::ValueSource};
 use std::env;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::time::Duration;
 use which::which_in_all;
 
 const ENV_VAR_INTERNAL_START_SERVER: &str = "SCCACHE_START_SERVER";
+
+/// Accepted range of `--monitor-interval`, also the bounds the monitor keeps
+/// to when the interval is changed with `+`/`-`.
+pub const MIN_MONITOR_INTERVAL: Duration = Duration::from_millis(200);
+pub const MAX_MONITOR_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, ValueEnum, Default)]
 pub enum StatsFormat {
@@ -54,6 +60,11 @@ impl FromStr for StatsFormat {
 pub enum Command {
     /// Show cache statistics and exit.
     ShowStats(StatsFormat, bool),
+    /// Watch cache statistics in a terminal dashboard, polling every
+    /// `interval`.
+    Monitor {
+        interval: Duration,
+    },
     /// Run background server.
     InternalStartServer,
     /// Start background server as a subprocess.
@@ -68,6 +79,8 @@ pub enum Command {
     DistAuth,
     /// Package a toolchain for distributed compilation (executable, out)
     PackageToolchain(PathBuf, PathBuf),
+    /// Run the ThinLTO backend jobs lld describes in a DTLTO JSON file.
+    Dtlto(PathBuf),
     /// Run a compiler command.
     Compile {
         /// The binary to execute.
@@ -123,6 +136,9 @@ fn get_clap_command() -> clap::Command {
             "\n",
             "    COS:       ",
             cfg!(feature = "cos"),
+            "\n",
+            "    Monitor:   ",
+            cfg!(feature = "monitor"),
             "\n"
         ))
         .args(&[
@@ -132,6 +148,18 @@ fn get_clap_command() -> clap::Command {
             flag_infer_long("show-adv-stats")
                 .help("show advanced cache statistics")
                 .action(ArgAction::SetTrue),
+            flag_infer_long("monitor")
+                .help("watch cache statistics live in a terminal dashboard")
+                .action(ArgAction::SetTrue),
+            flag_infer_long("monitor-interval")
+                .help(format!(
+                    "polling interval of `--monitor`, in seconds ({} to {})",
+                    MIN_MONITOR_INTERVAL.as_secs_f64(),
+                    MAX_MONITOR_INTERVAL.as_secs_f64()
+                ))
+                .value_name("SECS")
+                .value_parser(clap::value_parser!(f64))
+                .default_value("1"),
             flag_infer_long("start-server")
                 .help("start background server")
                 .action(ArgAction::SetTrue),
@@ -155,6 +183,13 @@ fn get_clap_command() -> clap::Command {
                 .value_parser(clap::value_parser!(PathBuf))
                 .num_args(2)
                 .value_names(["EXE", "OUT"]),
+            flag_infer_long("dtlto")
+                .help(
+                    "run the ThinLTO backend jobs from lld's DTLTO job file through sccache; \
+                     use as `-fthinlto-distributor=/path/to/sccache -Xthinlto-distributor=--dtlto`",
+                )
+                .value_parser(clap::value_parser!(PathBuf))
+                .value_name("JOBS"),
             flag_infer_long("stats-format")
                 .help("set output format of statistics")
                 .value_name("FMT")
@@ -173,10 +208,12 @@ fn get_clap_command() -> clap::Command {
                     "dist-status",
                     "show-stats",
                     "show-adv-stats",
+                    "monitor",
                     "start-server",
                     "stop-server",
                     "zero-stats",
                     "package-toolchain",
+                    "dtlto",
                     "CMD",
                 ])
                 .required(true),
@@ -249,6 +286,15 @@ pub fn try_parse() -> Result<Command> {
             bail!("`{ENV_VAR_INTERNAL_START_SERVER}=1` can't be used with other commands");
         }
         (false, Ok(matches)) => {
+            // Not `Arg::requires`: clap considers `requires("monitor")` met as
+            // soon as any member of the `one_and_only_one` group `--monitor` is
+            // in is present, so e.g. `--show-stats --monitor-interval 2` would
+            // be accepted.
+            if matches.value_source("monitor-interval") == Some(ValueSource::CommandLine)
+                && !matches.get_flag("monitor")
+            {
+                bail!("`--monitor-interval` can only be used with `--monitor`");
+            }
             if matches.get_flag("show-stats") {
                 let fmt = matches
                     .get_one("stats-format")
@@ -261,6 +307,23 @@ pub fn try_parse() -> Result<Command> {
                     .cloned()
                     .expect("There is a default value");
                 Ok(Command::ShowStats(fmt, true))
+            } else if matches.get_flag("monitor") {
+                let secs: f64 = matches
+                    .get_one("monitor-interval")
+                    .copied()
+                    .expect("There is a default value");
+                match Duration::try_from_secs_f64(secs) {
+                    Ok(interval)
+                        if (MIN_MONITOR_INTERVAL..=MAX_MONITOR_INTERVAL).contains(&interval) =>
+                    {
+                        Ok(Command::Monitor { interval })
+                    }
+                    _ => bail!(
+                        "`--monitor-interval` must be between {} and {} seconds",
+                        MIN_MONITOR_INTERVAL.as_secs_f64(),
+                        MAX_MONITOR_INTERVAL.as_secs_f64()
+                    ),
+                }
             } else if matches.get_flag("start-server") {
                 Ok(Command::StartServer)
             } else if matches.get_flag("debug-preprocessor-cache") {
@@ -285,6 +348,8 @@ pub fn try_parse() -> Result<Command> {
                     (Some(exe), Some(out)) => Ok(Command::PackageToolchain(exe, out)),
                     _ => unreachable!("clap should enforce two values"),
                 }
+            } else if let Some(jobs) = matches.get_one::<PathBuf>("dtlto") {
+                Ok(Command::Dtlto(jobs.clone()))
             } else if matches.contains_id("CMD") {
                 let mut env_vars = env::vars_os().collect::<Vec<_>>();
 

@@ -1,0 +1,72 @@
+name: End-to-end benchmark comment
+
+# Posts the report of e2e-bench.yml on its pull request. The run of a pull
+# request from a fork only gets a read-only token, so this runs separately, in
+# the context of the base repository. It never checks out nor runs the code of
+# the pull request, and treats the report it gets from that run as untrusted.
+
+on:
+  workflow_run:
+    workflows: ["End-to-end benchmark"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  comment:
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read # to download the report of the run
+      pull-requests: write # to comment
+    steps:
+      - name: Download the report
+        id: download
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          # A cancelled run, or one that failed before running the benchmark,
+          # has nothing to say.
+          if gh run download "$RUN_ID" -R "$REPO" -n e2e-bench-report -D report; then
+            echo "found=true" >>"$GITHUB_OUTPUT"
+          fi
+
+      - name: Comment
+        if: steps.download.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          set -euo pipefail
+          pr=$(head -c 16 report/pr-number | tr -d '[:space:]')
+          [[ "$pr" =~ ^[0-9]+$ ]] || { echo "Bad pull request number: $pr"; exit 1; }
+          # The number comes from the run, so make sure that run tested this
+          # pull request rather than trusting it.
+          pr_head=$(gh api "repos/$REPO/pulls/$pr" --jq .head.sha)
+          if [ "$pr_head" != "$HEAD_SHA" ]; then
+            echo "Pull request #$pr is now at $pr_head, not $HEAD_SHA; not commenting."
+            exit 0
+          fi
+
+          marker="<!-- e2e-bench-report -->"
+          {
+            echo "$marker"
+            # Keep a report from pinging anyone, and under the size limit of a
+            # comment.
+            head -c 60000 report/report.md | sed 's/@/@\&#8203;/g'
+            echo
+            echo "[Run]($RUN_URL) for $HEAD_SHA."
+          } >body.md
+
+          id=$(gh api "repos/$REPO/issues/$pr/comments" --paginate \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" |
+            tail -n 1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@body.md >/dev/null
+          else
+            gh api "repos/$REPO/issues/$pr/comments" -F body=@body.md >/dev/null
+          fi

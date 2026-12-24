@@ -3,7 +3,7 @@
 edition = "2024"
 name = "sccache"
 rust-version = "1.91.0"
-version = "0.20.1"
+version = "0.23.0"
 
 categories = ["command-line-utilities", "development-tools::build-utils"]
 description = "Sccache is a ccache-like tool. It is used as a compiler wrapper and avoids compilation when possible. Sccache has the capability to utilize caching in remote storage environments, including various cloud storage options, or alternatively, in local storage."
@@ -22,6 +22,12 @@ pkg-fmt = "zip"
 
 [package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
 pkg-fmt = "zip"
+
+# One package per binary, so `sccache-dist` is installed too. cargo-binstall
+# 1.29 and older don't support this and keep using the default above.
+[package.metadata.binstall.overrides.'cfg(binstall_version_at_least = "1.30")']
+bin-dir = "{ bin }-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-url = "{ repo }/releases/download/v{ version }/{ bin }-v{ version }-{ target }{ archive-suffix }"
 
 [[bin]]
 name = "sccache"
@@ -71,7 +77,9 @@ hyper-util = { version = "0.1.3", optional = true, features = [
 ] }
 itertools = "0.14"
 jobserver = "0.1"
-jwt = { package = "jsonwebtoken", version = "9", optional = true }
+jwt = { package = "jsonwebtoken", version = "10.4", optional = true, features = [
+  "aws_lc_rs",
+] }
 libc = "0.2.153"
 linked-hash-map = "0.5"
 log = "0.4"
@@ -79,13 +87,15 @@ memchr = "2"
 memmap2 = "0.9.4"
 mime = "0.3"
 object = "0.40"
-opendal = { version = "0.58.1", optional = true, default-features = false }
-opendal-http-transport-reqwest = { version = "0.58.1", optional = true }
-opendal-layer-logging = { version = "0.58.1", optional = true }
-opendal-layer-timeout = { version = "0.58.1", optional = true }
+opendal = { version = "0.59.4", optional = true, default-features = false }
+opendal-http-transport-reqwest = { version = "0.59.4", optional = true }
+opendal-layer-logging = { version = "0.59.4", optional = true }
+opendal-layer-timeout = { version = "0.59.4", optional = true }
 openssl = { version = "0.10.75", optional = true }
 rand = "0.8.4"
+ratatui = { version = "0.30", optional = true }
 regex = "1.10.3"
+reqsign-core = { version = "3.3", optional = true }
 reqsign-google = { version = "3.2", optional = true }
 reqwest = { version = "0.13", features = [
   "json",
@@ -126,6 +136,7 @@ zstd = "0.13"
 
 # dist-server only
 nix = { version = "0.30.0", optional = true, features = [
+  "fs",
   "mount",
   "user",
   "sched",
@@ -189,6 +200,7 @@ all = [
   "webdav",
   "oss",
   "cos",
+  "monitor",
 ]
 azure = [
   "opendal/services-azblob",
@@ -202,11 +214,25 @@ cos = [
   "opendal-http-transport-reqwest",
   "reqwest",
 ]
-default = ["all"]
+# Everything in `all` but the `monitor` dashboard, which pulls in a TUI stack
+# that most builds have no use for.
+default = [
+  "dist-client",
+  "redis",
+  "s3",
+  "memcached",
+  "gcs",
+  "azure",
+  "gha",
+  "webdav",
+  "oss",
+  "cos",
+]
 gcs = [
   "opendal/services-gcs",
   "opendal-layer-logging",
   "opendal-http-transport-reqwest",
+  "reqsign-core",
   "reqsign-google",
   "url",
   "reqwest",
@@ -218,6 +244,8 @@ gha = [
   "reqwest",
 ]
 memcached = ["opendal/services-memcached", "opendal-layer-logging"]
+# Enables the `sccache --monitor` terminal dashboard
+monitor = ["ratatui"]
 native-zlib = []
 oss = [
   "opendal/services-oss",
@@ -289,6 +317,11 @@ harness = false
 name = "preprocessor_cache_bench"
 test = false
 
+[[bench]]
+harness = false
+name = "time_macro_bench"
+test = false
+
 [lints]
 workspace = true
 
@@ -305,4 +338,5 @@ manual_string_new = "warn"
 ptr_as_ptr = "warn"
 ref_option = "warn"
 semicolon_if_nothing_returned = "warn"
+undocumented_unsafe_blocks = "warn"
 unnecessary_semicolon = "warn"

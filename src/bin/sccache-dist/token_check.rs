@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use sccache::dist::http::{ClientAuthCheck, ClientVisibleMsg};
-use sccache::util::{BASE64_URL_SAFE_ENGINE, new_reqwest_blocking_client};
+use sccache::util::{
+    BASE64_URL_SAFE_ENGINE, new_reqwest_blocking_builder, new_reqwest_blocking_client,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::result::Result as StdResult;
@@ -59,7 +61,7 @@ impl ClientAuthCheck for EqCheck {
         if self.s == token {
             Ok(())
         } else {
-            warn!("User token {} != expected token {}", token, self.s);
+            warn!("User token does not match the expected token");
             Err(ClientVisibleMsg::from_nonsensitive(
                 "Fixed token mismatch".to_owned(),
             ))
@@ -77,8 +79,52 @@ impl EqCheck {
 // an API and check for success
 pub struct ProxyTokenCheck {
     client: reqwest::blocking::Client,
-    maybe_auth_cache: Option<Mutex<(HashMap<String, Instant>, Duration)>>,
+    maybe_auth_cache: Option<Mutex<AuthCache>>,
     url: String,
+}
+
+// Tokens are keyed by digest and the number of entries is capped, so clients sending many
+// distinct tokens cannot grow it without bound.
+struct AuthCache {
+    validated_at: HashMap<String, Instant>,
+    duration: Duration,
+}
+
+impl AuthCache {
+    const MAX_ENTRIES: usize = 10_000;
+
+    fn new(duration: Duration) -> Self {
+        Self {
+            validated_at: HashMap::new(),
+            duration,
+        }
+    }
+
+    fn key(token: &str) -> String {
+        blake3::hash(token.as_bytes()).to_hex().to_string()
+    }
+
+    fn is_valid(&mut self, token: &str) -> bool {
+        let key = Self::key(token);
+        match self.validated_at.get(&key) {
+            Some(at) if at.elapsed() < self.duration => true,
+            Some(_) => {
+                self.validated_at.remove(&key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn insert(&mut self, token: &str) {
+        if self.validated_at.len() >= Self::MAX_ENTRIES {
+            let duration = self.duration;
+            self.validated_at.retain(|_, at| at.elapsed() < duration);
+        }
+        if self.validated_at.len() < Self::MAX_ENTRIES {
+            self.validated_at.insert(Self::key(token), Instant::now());
+        }
+    }
 }
 
 impl ClientAuthCheck for ProxyTokenCheck {
@@ -97,28 +143,34 @@ impl ClientAuthCheck for ProxyTokenCheck {
 
 impl ProxyTokenCheck {
     pub(super) fn new(url: String, cache_secs: Option<u64>) -> Result<Self> {
-        let maybe_auth_cache: Option<Mutex<(HashMap<String, Instant>, Duration)>> =
-            cache_secs.map(|secs| Mutex::new((HashMap::new(), Duration::from_secs(secs))));
+        let maybe_auth_cache =
+            cache_secs.map(|secs| Mutex::new(AuthCache::new(Duration::from_secs(secs))));
+        // A redirect is not an answer about the token: sign-in front ends redirect rejected
+        // requests to a login page that returns 200.
+        let client = new_reqwest_blocking_builder()
+            .and_then(|b| {
+                b.pool_max_idle_per_host(0)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+            })
+            .context("failed to build proxy-token validation HTTP client")?;
         Ok(Self {
-            client: new_reqwest_blocking_client()
-                .context("failed to build proxy-token validation HTTP client")?,
+            client,
             maybe_auth_cache,
             url,
         })
     }
 
     fn check_token_with_forwarding(&self, token: &str) -> Result<()> {
-        trace!("Validating token by forwarding to {}", self.url);
-        // If the token is cached and not cache has not expired, return it
-        if let Some(ref auth_cache) = self.maybe_auth_cache {
-            let mut auth_cache = auth_cache.lock().unwrap();
-            let (ref mut auth_cache, cache_duration) = *auth_cache;
-            if let Some(cached_at) = auth_cache.get(token)
-                && cached_at.elapsed() < cache_duration
-            {
-                return Ok(());
-            }
-            auth_cache.remove(token);
+        // The url may carry credentials, so it is kept out of logs and errors.
+        trace!("Validating token by forwarding");
+        if let Some(ref auth_cache) = self.maybe_auth_cache
+            && auth_cache
+                .lock()
+                .expect("auth cache lock poisoned")
+                .is_valid(token)
+        {
+            return Ok(());
         }
         // Make a request to another API, which as a side effect should actually check the token
         let res = self
@@ -128,13 +180,13 @@ impl ProxyTokenCheck {
             .send()
             .context("Failed to make request to proxying url")?;
         if !res.status().is_success() {
-            bail!("Token forwarded to {} returned {}", self.url, res.status());
+            bail!("Token forwarding returned {}", res.status());
         }
-        // Cache the token
         if let Some(ref auth_cache) = self.maybe_auth_cache {
-            let mut auth_cache = auth_cache.lock().unwrap();
-            let (ref mut auth_cache, _) = *auth_cache;
-            auth_cache.insert(token.to_owned(), Instant::now());
+            auth_cache
+                .lock()
+                .expect("auth cache lock poisoned")
+                .insert(token);
         }
         Ok(())
     }
@@ -199,11 +251,143 @@ impl ValidJWTCheck {
         let mut validation = jwt::Validation::new(header.alg);
         validation.set_audience(&[&self.audience]);
         validation.set_issuer(&[&self.issuer]);
+        // jsonwebtoken only checks aud and iss when the token has them, so a token for another
+        // service of the same identity provider that leaves them out would be accepted.
+        validation.set_required_spec_claims(&["exp", "iss", "aud"]);
         #[derive(Deserialize)]
         struct Claims {}
         // Decode the JWT, discarding any claims - we just care about validity
         let _tokendata = jwt::decode::<Claims>(token, &pkcs1, &validation)
             .context("Unable to validate and decode jwt")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn tamper_jwt_signature(token: &str) -> String {
+    let (header_payload, sig) = token.rsplit_once('.').unwrap();
+    let mut sig_bytes = BASE64_URL_SAFE_ENGINE.decode(sig).unwrap();
+    sig_bytes[0] ^= 0xff;
+    format!(
+        "{header_payload}.{}",
+        BASE64_URL_SAFE_ENGINE.encode(sig_bytes)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A token endpoint that answers 200 for one token, 401 for most others, and redirects one to
+    // a login page that answers 200, as sign-in front ends do.
+    fn spawn_token_endpoint() -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut lines = vec![];
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    lines.push(line.to_ascii_lowercase());
+                }
+                let has = |s: &str| lines.iter().any(|l| l.contains(s));
+                let response = if has("get /login") || has("bearer good") {
+                    "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"
+                } else if has("bearer redirected") {
+                    "HTTP/1.1 302 Found\r\nlocation: /login\r\ncontent-length: 0\r\n\r\n"
+                } else {
+                    "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n"
+                };
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        format!("http://{addr}/check?key=url-secret")
+    }
+
+    #[test]
+    fn proxy_token_check_does_not_follow_redirects() {
+        let check = ProxyTokenCheck::new(spawn_token_endpoint(), None).unwrap();
+        check.check_token_with_forwarding("good").unwrap();
+        let err = check.check_token_with_forwarding("bad").unwrap_err();
+        assert!(!format!("{err:#}").contains("url-secret"), "{err:#}");
+        check.check_token_with_forwarding("redirected").unwrap_err();
+    }
+
+    #[test]
+    fn auth_cache_is_bounded() {
+        let mut cache = AuthCache::new(Duration::from_secs(3600));
+        for i in 0..AuthCache::MAX_ENTRIES + 100 {
+            cache.insert(&format!("token {i}"));
+        }
+        assert_eq!(cache.validated_at.len(), AuthCache::MAX_ENTRIES);
+        assert!(cache.is_valid("token 0"));
+        assert!(!cache.is_valid("never validated"));
+    }
+
+    #[test]
+    fn valid_jwt_check_verifies_rs256_token_against_jwk() {
+        let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
+        let jwk = Jwk {
+            kid: "key".to_owned(),
+            kty: "RSA".to_owned(),
+            n: BASE64_URL_SAFE_ENGINE.encode(rsa.n().to_vec()),
+            e: BASE64_URL_SAFE_ENGINE.encode(rsa.e().to_vec()),
+        };
+        let check = ValidJWTCheck {
+            audience: "aud".to_owned(),
+            issuer: "iss".to_owned(),
+            kid_to_pkcs1: HashMap::from([(jwk.kid.clone(), jwk.to_der_pkcs1().unwrap())]),
+        };
+        let mut header = jwt::Header::new(jwt::Algorithm::RS256);
+        header.kid = Some(jwk.kid);
+        let key = jwt::EncodingKey::from_rsa_der(&rsa.private_key_to_der().unwrap());
+        let exp = jwt::get_current_timestamp() + 3600;
+        let sign = |aud: &str| {
+            let claims = serde_json::json!({ "aud": aud, "iss": "iss", "exp": exp });
+            jwt::encode(&header, &claims, &key).unwrap()
+        };
+
+        let jwt_err_kind = |token: &str| {
+            check
+                .check_jwt_validity(token)
+                .unwrap_err()
+                .downcast_ref::<jwt::errors::Error>()
+                .unwrap()
+                .kind()
+                .clone()
+        };
+
+        let valid_token = sign("aud");
+        check.check_jwt_validity(&valid_token).unwrap();
+        assert_eq!(
+            jwt_err_kind(&sign("other")),
+            jwt::errors::ErrorKind::InvalidAudience
+        );
+
+        let sign_claims = |claims: serde_json::Value| jwt::encode(&header, &claims, &key).unwrap();
+        assert_eq!(
+            jwt_err_kind(&sign_claims(
+                serde_json::json!({ "iss": "iss", "exp": exp })
+            )),
+            jwt::errors::ErrorKind::MissingRequiredClaim("aud".to_owned())
+        );
+        assert_eq!(
+            jwt_err_kind(&sign_claims(
+                serde_json::json!({ "aud": "aud", "exp": exp })
+            )),
+            jwt::errors::ErrorKind::MissingRequiredClaim("iss".to_owned())
+        );
+
+        let tampered = tamper_jwt_signature(&valid_token);
+        assert_eq!(
+            jwt_err_kind(&tampered),
+            jwt::errors::ErrorKind::InvalidSignature
+        );
     }
 }

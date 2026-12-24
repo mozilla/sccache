@@ -162,6 +162,9 @@ pub fn from_local_codepage(multi_byte_str: &[u8]) -> io::Result<String> {
     if multi_byte_str.is_empty() {
         return Ok(String::new());
     }
+    // SAFETY: the input pointer and length come from a live slice, the output
+    // buffer has the capacity the first call reported, and `set_len` only
+    // covers the characters MultiByteToWideChar says it wrote.
     unsafe {
         // Get length of UTF-16 string
         let len = MultiByteToWideChar(
@@ -334,6 +337,7 @@ ArgData! {
     ClangModuleFile(OsString),
     ClangModuleOutput(OsString),
     ClangLanguage(OsString),
+    ClangProfileGenerate(OsString),
     ClangProfileUse(PathBuf),
 }
 
@@ -488,6 +492,7 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     msvc_flag!("Ze", PassThrough),
     msvc_flag!("Zf", PassThrough),
     msvc_flag!("Zi", DebugInfo),
+    msvc_flag!("Zl", PassThrough), // omit default library name in .obj
     msvc_take_arg!("Zm", OsString, Concatenated, PassThroughWithSuffix),
     msvc_flag!("Zo", PassThrough),
     msvc_flag!("Zo-", PassThrough),
@@ -521,6 +526,7 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     msvc_flag!("dynamicdeopt:sync", TooHardFlag), // Dynamic deoptimization is not supported.
     msvc_take_arg!("errorReport:", OsString, Concatenated, PassThroughWithSuffix), // Deprecated.
     msvc_take_arg!("execution-charset:", OsString, Concatenated, PassThroughWithSuffix),
+    msvc_flag!("experimental:c11atomics", PassThrough),
     msvc_flag!("experimental:deterministic", PassThrough),
     msvc_flag!("experimental:external", PassThrough),
     msvc_take_arg!("experimental:log", PathBuf, Concatenated, TooHardPath), // SARIF logging is not supported.
@@ -547,6 +553,7 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     msvc_flag!("forceInterlockedFunctions-", PassThrough),
     msvc_take_arg!("fp:", OsString, Concatenated, PassThroughWithSuffix),
     msvc_take_arg!("fpcvt:", OsString, Concatenated, PassThroughWithSuffix),
+    msvc_take_arg!("fprofile-instr-generate", OsString, Concatenated(b'='), ClangProfileGenerate),
     msvc_take_arg!("fprofile-instr-use", PathBuf, Concatenated(b'='), ClangProfileUse),
     msvc_take_arg!("fprofile-use", PathBuf, Concatenated(b'='), ClangProfileUse),
     msvc_flag!("fsanitize-address-asan-compat-lib", PassThrough),
@@ -654,10 +661,15 @@ fn is_cl_env_var(key: &OsStr) -> bool {
 
 /// `cl` applies `CL` and `_CL_` itself, so drop them after they have been
 /// folded into the command line.
+///
+/// `VS_UNICODE_OUTPUT` is dropped too: MSBuild sets it to a handle of its own
+/// process, and `cl` writes its diagnostics to that handle instead of stdout.
+/// The handle is not valid in a compiler spawned by the sccache server, so the
+/// diagnostics would be lost.
 fn without_cl_env_vars(env_vars: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
     env_vars
         .iter()
-        .filter(|(key, _)| !is_cl_env_var(key))
+        .filter(|(key, _)| !is_cl_env_var(key) && !env_var_name_matches(key, "VS_UNICODE_OUTPUT"))
         .cloned()
         .collect()
 }
@@ -693,7 +705,7 @@ pub fn parse_arguments(
 
     // Custom iterator to expand `@` arguments which stand for reading a file
     // and interpreting it as a list of more arguments.
-    let it = ExpandIncludeFile::new(cwd, arguments);
+    let it = ExpandIncludeFile::new(cwd, arguments, is_clang);
     let mut it = ArgsIter::new(it, (&ARGS[..], &SLASH_ARGS[..]));
     if is_clang {
         it = it.with_double_dashes();
@@ -712,7 +724,8 @@ pub fn parse_arguments(
             }
             Some(ShowIncludes) => {
                 show_includes = true;
-                dependency_args.push(arg.to_os_string());
+                // hashed: a hit must replay the include lines
+                common_args.push(arg.to_os_string());
             }
             Some(Output(out)) => {
                 output_arg = Some(out.clone());
@@ -755,13 +768,15 @@ pub fn parse_arguments(
             }
             Some(ClangModuleOutput(p)) if !p.is_empty() => module_output = Some(PathBuf::from(p)),
             Some(ClangLanguage(lang)) if is_clang && lang == "c++-module" => cxx_module = true,
+            Some(ClangProfileGenerate(_)) if is_clang => profile_generate = true,
             Some(ClangProfileUse(path)) if is_clang => {
                 extra_hash_files.push(clang::resolve_profile_use_path(path, cwd));
             }
-            Some(ClangProfileUse(_)) => {
-                cannot_cache!(arg.flag_str().expect("Profile-use flag expected"))
-            }
-            Some(ClangModuleFile(_)) | Some(ClangModuleOutput(_)) | Some(ClangLanguage(_)) => {
+            Some(ClangProfileGenerate(_))
+            | Some(ClangProfileUse(_))
+            | Some(ClangModuleFile(_))
+            | Some(ClangModuleOutput(_))
+            | Some(ClangLanguage(_)) => {
                 cannot_cache!(arg.flag_str().expect("Can't be Argument::Raw/UnknownFlag"))
             }
             None => {
@@ -791,6 +806,7 @@ pub fn parse_arguments(
                         .iter_os_strings(),
                 ),
             Some(ProgramDatabase(_))
+            | Some(ClangProfileGenerate(_))
             | Some(ClangProfileUse(_))
             | Some(ClangModuleFile(_))
             | Some(ClangModuleOutput(_))
@@ -809,10 +825,14 @@ pub fn parse_arguments(
                         .iter_os_strings(),
                 );
             }
-            Some(ExternalIncludePath(_)) => common_args.extend(
-                arg.normalize(NormalizedDisposition::Separated)
-                    .iter_os_strings(),
-            ),
+            Some(ExternalIncludePath(_)) => {
+                let arg = arg.normalize(NormalizedDisposition::Separated);
+                // Splitting `/external:I@file` makes clang-cl expand the file.
+                if arg.emits_at_file() {
+                    cannot_cache!("@");
+                }
+                common_args.extend(arg.iter_os_strings());
+            }
             // We ignore -MP and -FS and never pass them down to the compiler.
             //
             // -MP tells the compiler to build with multiple processes and is used
@@ -851,13 +871,27 @@ pub fn parse_arguments(
         args.push(a);
     }
 
-    for (args, append_fn) in Iterator::zip(
-        [xclangs, clangs].iter(),
-        &[xclang_append, dash_clang_append],
-    ) {
+    for (args, append_fn, is_xclang) in [
+        (
+            &xclangs,
+            xclang_append as fn(OsString, &mut Vec<OsString>),
+            true,
+        ),
+        (
+            &clangs,
+            dash_clang_append as fn(OsString, &mut Vec<OsString>),
+            false,
+        ),
+    ] {
         let it = gcc::ExpandIncludeFile::new(cwd, args);
+        let mut follows_plugin_arg = false;
         for arg in ArgsIter::new(it, (&gcc::ARGS[..], &clang::ARGS[..])) {
             let arg = try_or_cannot_cache!(arg, "argument parse");
+            // A raw value after -plugin-arg-NAME is the plugin's argument, as in gcc.rs.
+            let value_of_plugin_arg = std::mem::replace(
+                &mut follows_plugin_arg,
+                arg.flag_str() == Some("-plugin-arg"),
+            );
             // Eagerly bail if it looks like we need to do more complicated work
             use crate::compiler::gcc::ArgData::*;
             let args = match arg.get_data() {
@@ -874,12 +908,21 @@ pub fn parse_arguments(
                 | Some(ModuleOnlyFlag)
                 | Some(IntegratedAs)
                 | Some(NoIntegratedAs)
+                | Some(ThinLtoIndex(_))
                 | Some(TooHard(_)) => cannot_cache!(
                     arg.flag_str()
                         .unwrap_or("Can't handle complex arguments through clang",)
                 ),
+                // An unknown -Xclang value may name a file (a plugin or a bitcode
+                // link), and it would be hashed as text. gcc::parse_arguments
+                // refuses it for the same reason.
                 None => match arg {
-                    Argument::Raw(_) | Argument::UnknownFlag(_) => &mut common_args,
+                    Argument::Raw(_) if value_of_plugin_arg => &mut common_args,
+                    Argument::Raw(_) | Argument::UnknownFlag(_) if !is_xclang => &mut common_args,
+                    Argument::Raw(flag) | Argument::UnknownFlag(flag) => cannot_cache!(
+                        "Can't handle Raw or UnknownFlag arguments with -Xclang",
+                        flag.to_str().unwrap_or("").to_string()
+                    ),
                     _ => unreachable!(),
                 },
                 Some(DiagnosticsColor(_))
@@ -894,7 +937,7 @@ pub fn parse_arguments(
                 | Some(SerializeDiagnostics(_)) => &mut common_args,
                 Some(UnhashedFlag) | Some(Unhashed(_)) => &mut unhashed_args,
 
-                Some(ProfileGenerate) => {
+                Some(ProfileGenerate | ProfileGenerateWithPath(_)) => {
                     profile_generate = true;
                     &mut common_args
                 }
@@ -922,7 +965,11 @@ pub fn parse_arguments(
                 Some(s) if s.len() == 2 => NormalizedDisposition::Concatenated,
                 _ => NormalizedDisposition::Separated,
             };
-            for arg in arg.normalize(norm).iter_os_strings() {
+            let arg = arg.normalize(norm);
+            if arg.emits_at_file() {
+                cannot_cache!("@");
+            }
+            for arg in arg.iter_os_strings() {
                 append_fn(arg, args);
             }
         }
@@ -1118,11 +1165,14 @@ fn normpath(path: &str) -> String {
     File::open(path)
         .and_then(|f| {
             let handle = f.as_raw_handle() as _;
+            // SAFETY: `handle` belongs to the open `f`; a null buffer of size 0
+            // only asks for the required length.
             let size = unsafe { GetFinalPathNameByHandleW(handle, ptr::null_mut(), 0, 0) };
             if size == 0 {
                 return Err(io::Error::last_os_error());
             }
             let mut wchars = vec![0; size as usize];
+            // SAFETY: the buffer is valid for `wchars.len()` UTF-16 units.
             if unsafe {
                 GetFinalPathNameByHandleW(handle, wchars.as_mut_ptr(), wchars.len() as u32, 0)
             } == 0
@@ -1461,15 +1511,18 @@ struct ExpandIncludeFile<'a> {
     /// These are also reversed compared to the order in the response file,
     /// so they can be visited in front-to-back order by popping from the end.
     stack: Vec<OsString>,
+    /// clang-cl reads response files as UTF-8, where cl.exe uses the code page.
+    is_clang: bool,
 }
 
 impl<'a> ExpandIncludeFile<'a> {
-    pub fn new(cwd: &'a Path, args: &[OsString]) -> Self {
+    pub fn new(cwd: &'a Path, args: &[OsString], is_clang: bool) -> Self {
         ExpandIncludeFile {
             // Reverse the provided iterator so we can pop from end to visit in the original order.
             args: args.iter().rev().map(|a| a.to_owned()).collect(),
             stack: Vec::new(),
             cwd,
+            is_clang,
         }
     }
 }
@@ -1494,7 +1547,9 @@ impl Iterator for ExpandIncludeFile<'_> {
             };
             let file_path = self.cwd.join(file_arg);
             // Read the contents of the response file, accounting for non-utf8 encodings.
-            let content = match File::open(&file_path).and_then(|mut file| read_text(&mut file)) {
+            let content = match File::open(&file_path)
+                .and_then(|mut file| read_text(&mut file, self.is_clang))
+            {
                 Ok(content) => content,
                 Err(err) => {
                     debug!("failed to read @-file `{}`: {}", file_path.display(), err);
@@ -1524,8 +1579,9 @@ fn decode_with_codepage(codepage: u32, buf: &[u8]) -> io::Result<String> {
 }
 
 /// Reads text with a UTF-8 or UTF-16 BOM; without a BOM, uses the Windows ANSI code page
-/// (GetACP) on Windows and Windows-1252 on other platforms.
-fn read_text<R>(reader: &mut R) -> io::Result<String>
+/// (GetACP) on Windows and Windows-1252 on other platforms. clang-cl reads it as UTF-8 instead.
+/// Text that doesn't decode is an error, so the `@file` is left for the compiler to read.
+fn read_text<R>(reader: &mut R, is_clang: bool) -> io::Result<String>
 where
     R: Read,
 {
@@ -1534,11 +1590,16 @@ where
 
     // Without a BOM, cl.exe reads response files in the system ANSI code page.
     #[cfg(windows)]
-    if encoding_rs::Encoding::for_bom(&buf).is_none() {
+    if !is_clang && encoding_rs::Encoding::for_bom(&buf).is_none() {
         return decode_with_codepage(windows_sys::Win32::Globalization::CP_ACP, &buf);
     }
 
-    let (result, _, has_error) = encoding_rs::WINDOWS_1252.decode(&buf);
+    let encoding = if is_clang {
+        encoding_rs::UTF_8
+    } else {
+        encoding_rs::WINDOWS_1252
+    };
+    let (result, _, has_error) = encoding.decode(&buf);
 
     if has_error {
         Err(io::Error::new(
@@ -2105,6 +2166,44 @@ mod test {
     }
 
     #[test]
+    fn parse_clang_response_file_is_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let rsp = dir.path().join("args.rsp");
+        // UTF-8 "é" without a BOM: clang-cl reads it as one character.
+        std::fs::write(&rsp, "-DFOO=café\n").unwrap();
+        let at_file = OsString::from(format!("@{}", rsp.display()));
+        let args = vec![OsString::from("-c"), OsString::from("foo.c"), at_file];
+        let ParsedArguments {
+            preprocessor_args, ..
+        } = match parse_arguments_clang(args.clone()) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_eq!(ovec!["-DFOO=café"], preprocessor_args);
+
+        // A BOM names another encoding.
+        let utf16: Vec<u8> = "\u{feff}-DFOO=café\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        std::fs::write(&rsp, utf16).unwrap();
+        let ParsedArguments {
+            preprocessor_args, ..
+        } = match parse_arguments_clang(args.clone()) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_eq!(ovec!["-DFOO=café"], preprocessor_args);
+
+        // Bytes that aren't UTF-8 are left to the compiler: the @file is not expanded.
+        std::fs::write(&rsp, b"-DFOO=caf\xe9\n").unwrap();
+        assert_eq!(
+            CompilerArguments::CannotCache("@", None),
+            parse_arguments_clang(args)
+        );
+    }
+
+    #[test]
     fn parse_argument_slashes() {
         let args = ovec!["-c", "foo.c", "/Fofoo.obj"];
         let ParsedArguments {
@@ -2191,6 +2290,24 @@ mod test {
     }
 
     #[test]
+    fn test_parse_arguments_clang_profile_generate() {
+        for flag in [
+            "-fprofile-instr-generate",
+            "-fprofile-instr-generate=training.profraw",
+            "-clang:-fprofile-instr-generate=training.profraw",
+        ] {
+            let CompilerArguments::Ok(parsed) = parse_arguments_clang(ovec!["-c", "foo.c", flag])
+            else {
+                panic!("Expected cacheable clang-cl arguments for {flag}");
+            };
+            // Passing the flag through is not enough: profile_generate selects -E
+            // instead of -EP so preprocessing preserves line markers.
+            assert!(parsed.profile_generate, "{flag}");
+            assert_eq!(parsed.common_args, ovec![flag]);
+        }
+    }
+
+    #[test]
     fn test_parse_arguments_clang_profile_use() {
         let cwd = std::env::current_dir().unwrap();
         for flag in ["-fprofile-instr-use", "-fprofile-use"] {
@@ -2207,6 +2324,57 @@ mod test {
                 CompilerArguments::CannotCache(..)
             ));
         }
+    }
+
+    #[test]
+    fn test_parse_arguments_xclang_plugin_arg_value_cacheable() {
+        let a = match parse_arguments_clang(ovec![
+            "-c",
+            "-Xclang",
+            "-add-plugin",
+            "-Xclang",
+            "blink-gc-plugin",
+            "-Xclang",
+            "-plugin-arg-blink-gc-plugin",
+            "-Xclang",
+            "no-members-in-stack-allocated",
+            "foo.c"
+        ]) {
+            CompilerArguments::Ok(a) => a,
+            other => panic!("Unexpected parse result: {other:?}"),
+        };
+        assert_eq!(
+            ovec![
+                "-Xclang",
+                "-add-plugin",
+                "-Xclang",
+                "blink-gc-plugin",
+                "-Xclang",
+                "-plugin-arg-blink-gc-plugin",
+                "-Xclang",
+                "no-members-in-stack-allocated"
+            ],
+            a.common_args
+        );
+    }
+
+    #[test]
+    fn test_parse_arguments_xclang_unknown_value_not_cacheable() {
+        let args = ovec![
+            "-c",
+            "-Xclang",
+            "-mlink-bitcode-file",
+            "-Xclang",
+            "policy.bc",
+            "foo.c"
+        ];
+        assert!(matches!(
+            parse_arguments_clang(args),
+            CompilerArguments::CannotCache(
+                "Can't handle Raw or UnknownFlag arguments with -Xclang",
+                _
+            )
+        ));
     }
 
     #[test]
@@ -2426,8 +2594,13 @@ mod test {
             )
         );
         assert_eq!(preprocessor_args, ovec!["-FIfile", "-imsvc/a/b/c"]);
-        assert_eq!(dependency_args, ovec!["/showIncludes"]);
-        assert_eq!(common_args, ovec!["/winsysroot../../some/dir"]);
+        // /showIncludes changes the stdout a cache hit must replay, so it belongs
+        // in common_args, which is hashed into the cache key.
+        assert!(dependency_args.is_empty());
+        assert_eq!(
+            common_args,
+            ovec!["/showIncludes", "/winsysroot../../some/dir"]
+        );
         assert!(msvc_show_includes);
     }
 
@@ -2697,6 +2870,21 @@ mod test {
     }
 
     #[test]
+    fn test_parse_arguments_split_option_at_file() {
+        for args in [
+            ovec!["-c", "foo.c", "-Fofoo.obj", "-external:I@rsp"],
+            ovec!["-c", "foo.c", "-Fofoo.obj", "-Xclang", "-include@rsp"],
+            ovec!["-c", "foo.c", "-Fofoo.obj", "-clang:-include@rsp"],
+        ] {
+            assert_eq!(
+                CompilerArguments::CannotCache("@", None),
+                parse_arguments(args.clone()),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_parse_arguments_external_include() {
         // Parsing -external:I relies on -experimental:external being parsed
         // and placed into common_args.
@@ -2794,6 +2982,23 @@ mod test {
     }
 
     #[test]
+    fn test_parse_arguments_experimental_c11atomics() {
+        let args = ovec!["/experimental:c11atomics", "-c", "foo.c", "/Fofoo.obj"];
+        let ParsedArguments {
+            input,
+            language,
+            common_args,
+            ..
+        } = match parse_arguments(args) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {o:?}"),
+        };
+        assert_eq!(Some("foo.c"), input.to_str());
+        assert_eq!(Language::C, language);
+        assert_eq!(common_args, ovec!["/experimental:c11atomics"]);
+    }
+
+    #[test]
     fn test_parse_arguments_feature() {
         let args = ovec!["/feature:rcpc", "-c", "foo.c", "/Fofoo.obj"];
         let ParsedArguments {
@@ -2853,6 +3058,37 @@ mod test {
         assert_eq!(1, outputs.len());
         assert!(preprocessor_args.is_empty());
         assert_eq!(common_args, ovec!["/openmp:llvm"]);
+    }
+
+    #[test]
+    fn test_parse_arguments_zl() {
+        let args = ovec!["/Zl", "-c", "foo.c", "/Fofoo.obj"];
+        let ParsedArguments {
+            input,
+            language,
+            outputs,
+            preprocessor_args,
+            common_args,
+            ..
+        } = match parse_arguments(args) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {o:?}"),
+        };
+        assert_eq!(Some("foo.c"), input.to_str());
+        assert_eq!(Language::C, language);
+        assert_map_contains!(
+            outputs,
+            (
+                "obj",
+                ArtifactDescriptor {
+                    path: PathBuf::from("foo.obj"),
+                    optional: false,
+                }
+            )
+        );
+        assert_eq!(1, outputs.len());
+        assert!(preprocessor_args.is_empty());
+        assert_eq!(common_args, ovec!["/Zl"]);
     }
 
     #[test]
@@ -3834,6 +4070,62 @@ mod test {
     }
 
     #[test]
+    fn test_compile_strips_vs_unicode_output() {
+        let msvc = Msvc {
+            includes_prefix: String::new(),
+            is_clang: false,
+            version: None,
+        };
+        let cwd = std::env::current_dir().unwrap();
+        let args = ovec!["-c", "foo.c", "-Fofoo.obj"];
+        let env = vec![
+            ("VS_UNICODE_OUTPUT".into(), "1956".into()),
+            ("INCLUDE".into(), "C:\\inc".into()),
+        ];
+        let parsed_args = match msvc.parse_arguments(&args, &cwd, &env) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        let f = TestFixture::new();
+        let compiler = &f.bins[0];
+        let mut path_transformer = dist::PathTransformer::new();
+        let (command, dist_command, _) = generate_compile_commands(
+            &mut path_transformer,
+            compiler,
+            &parsed_args,
+            f.tempdir.path(),
+            &env,
+        )
+        .unwrap();
+        assert!(
+            command
+                .env_vars
+                .iter()
+                .all(|(key, _)| key != "VS_UNICODE_OUTPUT"),
+            "VS_UNICODE_OUTPUT reached the compile command: {:?}",
+            command.env_vars
+        );
+        assert!(
+            command
+                .env_vars
+                .iter()
+                .any(|(key, value)| key == "INCLUDE" && value == "C:\\inc")
+        );
+        #[cfg(feature = "dist-client")]
+        {
+            let dist_command = dist_command.expect("dist command");
+            assert!(
+                dist_command
+                    .env_vars
+                    .iter()
+                    .all(|(key, _)| key != "VS_UNICODE_OUTPUT")
+            );
+        }
+        #[cfg(not(feature = "dist-client"))]
+        assert!(dist_command.is_none());
+    }
+
+    #[test]
     fn test_compile_not_cacheable_pdb() {
         let creator = new_creator();
         let f = TestFixture::new();
@@ -3962,6 +4254,7 @@ mod test {
         use crate::util::wide_char_to_multi_byte;
         use windows_sys::Win32::Globalization::GetOEMCP;
 
+        // SAFETY: GetOEMCP has no preconditions.
         let current_oemcp = unsafe { GetOEMCP() };
         // We don't control the local OEM codepage so test only if it is one of:
         // United Stats, Latin-1 and Latin-1 + euro symbol

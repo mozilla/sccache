@@ -14,11 +14,11 @@
 
 use crate::cache::readonly::ReadOnlyStorage;
 use crate::cache::{CacheMode, Storage, storage_from_config};
-use crate::compiler::PreprocessorCacheEntry;
 use crate::compiler::{
     CacheControl, CompileResult, Compiler, CompilerArguments, CompilerHasher, CompilerKind,
     CompilerProxy, DistType, Language, MissType, NO_CRATE_TYPE_PASSED, get_compiler_info,
 };
+use crate::compiler::{DirectCacheType, PreprocessorCacheEntry};
 #[cfg(feature = "dist-client")]
 use crate::config;
 use crate::config::Config;
@@ -40,7 +40,7 @@ use futures::future::FutureExt;
 use futures::{Sink, SinkExt, Stream, StreamExt, TryFutureExt, future};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::ffi::OsString;
 use std::future::Future;
@@ -315,7 +315,9 @@ impl DistClientContainer {
                 warn!("State reset. Will recreate");
                 *state = DistClientState::RetryCreateAt(
                     cfg,
-                    Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
+                    Instant::now()
+                        .checked_sub(Duration::from_secs(1))
+                        .expect("the monotonic clock started more than a second ago"),
                 );
             }
             DistClientState::Disabled => (),
@@ -373,7 +375,9 @@ impl DistClientContainer {
             // re-create on our next attempt.
             *state = DistClientState::RetryCreateAt(
                 config,
-                Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
+                Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .expect("the monotonic clock started more than a second ago"),
             );
         }
         res
@@ -576,7 +580,8 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
                     cache_mode,
                 );
                 Ok((
-                    srv.local_addr().unwrap(),
+                    srv.local_addr()?
+                        .expect("a TCP listener always has an address"),
                     Box::new(move |f| srv.run(f)) as Box<dyn FnOnce(_) -> _>,
                 ))
             }
@@ -596,7 +601,8 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
                     cache_mode,
                 );
                 Ok((
-                    srv.local_addr().unwrap(),
+                    srv.local_addr()?
+                        .expect("a listener bound to a path reports that path"),
                     Box::new(move |f| srv.run(f)) as Box<dyn FnOnce(_) -> _>,
                 ))
             }
@@ -619,7 +625,7 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
                     cache_mode,
                 );
                 Ok((
-                    srv.local_addr()
+                    srv.local_addr()?
                         .unwrap_or_else(|| crate::net::SocketAddr::UnixAbstract(p.clone())),
                     Box::new(move |f| srv.run(f)) as Box<dyn FnOnce(_) -> _>,
                 ))
@@ -675,7 +681,9 @@ impl<C: CommandCreatorSync> SccacheServer<tokio::net::TcpListener, C> {
         cache_mode: CacheMode,
     ) -> Result<Self> {
         let addr = crate::net::SocketAddr::with_port(port);
-        let listener = runtime.block_on(tokio::net::TcpListener::bind(addr.as_net().unwrap()))?;
+        let listener = runtime.block_on(tokio::net::TcpListener::bind(
+            addr.as_net().expect("with_port builds a TCP address"),
+        ))?;
 
         Ok(Self::with_listener(
             listener,
@@ -741,8 +749,8 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
 
     /// Returns the port that this server is bound to
     #[allow(dead_code)]
-    pub fn local_addr(&self) -> Option<crate::net::SocketAddr> {
-        self.listener.local_addr().unwrap()
+    pub fn local_addr(&self) -> io::Result<Option<crate::net::SocketAddr>> {
+        self.listener.local_addr()
     }
 
     /// Runs this server to completion.
@@ -1659,7 +1667,6 @@ where
             };
 
             let mut stats = me.stats.lock().await;
-
             match result {
                 Ok((compiled, out)) => {
                     let mut dist_type = DistType::NoDist;
@@ -1670,14 +1677,30 @@ where
 
                             stats.cache_errors.increment(&kind, &lang);
                         }
-                        CompileResult::CacheHit(duration) => {
-                            debug!("[{}]: compile result: cache hit", out_pretty);
-
+                        CompileResult::CacheHit(duration, direct_cache_type) => {
+                            debug!(
+                                "[{}]: compile result: cache hit ({})",
+                                out_pretty, direct_cache_type
+                            );
                             stats.cache_hits.increment(&kind, &lang);
+                            if direct_cache_type == DirectCacheType::Hit {
+                                stats.direct_cache_hits.increment(&kind, &lang);
+                            } else if direct_cache_type == DirectCacheType::Miss {
+                                stats.direct_cache_misses.increment(&kind, &lang);
+                            }
                             stats.cache_read_hit_duration += duration;
                         }
-                        CompileResult::CacheMiss(miss_type, dt, duration, future) => {
-                            debug!("[{}]: compile result: cache miss", out_pretty);
+                        CompileResult::CacheMiss(
+                            miss_type,
+                            dt,
+                            duration,
+                            direct_cache_type,
+                            future,
+                        ) => {
+                            debug!(
+                                "[{}]: compile result: cache miss ({:?}, {})",
+                                out_pretty, miss_type, direct_cache_type
+                            );
                             dist_type = dt;
 
                             match miss_type {
@@ -1696,6 +1719,11 @@ where
                             }
                             stats.compilations += 1;
                             stats.cache_misses.increment(&kind, &lang);
+                            // A direct hit whose object could not be read (e.g. it was
+                            // evicted) still ends in a compilation, so it is a direct miss.
+                            if direct_cache_type != DirectCacheType::NotAttempted {
+                                stats.direct_cache_misses.increment(&kind, &lang);
+                            }
                             stats.compiler_write_duration += duration;
                             debug!("stats after compile result: {stats:?}");
                             cache_write = Some(future);
@@ -1824,8 +1852,8 @@ where
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct PerLanguageCount {
-    counts: HashMap<String, u64>,
-    adv_counts: HashMap<String, u64>,
+    counts: BTreeMap<String, u64>,
+    adv_counts: BTreeMap<String, u64>,
 }
 
 impl PerLanguageCount {
@@ -1851,6 +1879,16 @@ impl PerLanguageCount {
         self.adv_counts.get(key)
     }
 
+    /// The per-language counts, keyed by language.
+    pub fn counts(&self) -> &BTreeMap<String, u64> {
+        &self.counts
+    }
+
+    /// The per-language-and-compiler counts, keyed by `language (compiler)`.
+    pub fn adv_counts(&self) -> &BTreeMap<String, u64> {
+        &self.adv_counts
+    }
+
     pub fn new() -> PerLanguageCount {
         Self::default()
     }
@@ -1868,7 +1906,7 @@ impl std::ops::AddAssign for PerLanguageCount {
 }
 
 /// Statistics about the server.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct ServerStats {
     /// The count of client compile requests.
     pub compile_requests: u64,
@@ -1884,8 +1922,12 @@ pub struct ServerStats {
     pub cache_errors: PerLanguageCount,
     /// The count of cache hits for handled compile requests (per language).
     pub cache_hits: PerLanguageCount,
+    /// The count of direct cache hits for handled compile requests (per language).
+    pub direct_cache_hits: PerLanguageCount,
     /// The count of cache misses for handled compile requests (per language).
     pub cache_misses: PerLanguageCount,
+    /// The count of direct cache misses for handled compile requests (per language).
+    pub direct_cache_misses: PerLanguageCount,
     /// The count of cache misses because the cache took too long to respond.
     pub cache_timeouts: u64,
     /// The count of errors reading cache entries.
@@ -1909,10 +1951,10 @@ pub struct ServerStats {
     /// The count of compilation failures.
     pub compile_fails: u64,
     /// Counts of reasons why compiles were not cached.
-    pub not_cached: HashMap<String, usize>,
+    pub not_cached: BTreeMap<String, usize>,
     /// The count of compilations that were successfully distributed indexed
     /// by the server that ran those compilations.
-    pub dist_compiles: HashMap<String, usize>,
+    pub dist_compiles: BTreeMap<String, usize>,
     /// The count of compilations that were distributed but failed and had to be re-run locally
     pub dist_errors: u64,
     /// Multi-level cache statistics (if multi-level caching is enabled)
@@ -1980,36 +2022,6 @@ pub enum DistInfo {
     SchedulerStatus(Option<config::HTTPUrl>, dist::SchedulerStatusResult),
 }
 
-impl Default for ServerStats {
-    fn default() -> ServerStats {
-        ServerStats {
-            compile_requests: u64::default(),
-            requests_unsupported_compiler: u64::default(),
-            requests_not_compile: u64::default(),
-            requests_not_cacheable: u64::default(),
-            requests_executed: u64::default(),
-            cache_errors: PerLanguageCount::new(),
-            cache_hits: PerLanguageCount::new(),
-            cache_misses: PerLanguageCount::new(),
-            cache_timeouts: u64::default(),
-            cache_read_errors: u64::default(),
-            non_cacheable_compilations: u64::default(),
-            forced_recaches: u64::default(),
-            cache_write_errors: u64::default(),
-            cache_writes: u64::default(),
-            cache_write_duration: Duration::new(0, 0),
-            cache_read_hit_duration: Duration::new(0, 0),
-            compilations: u64::default(),
-            compiler_write_duration: Duration::new(0, 0),
-            compile_fails: u64::default(),
-            not_cached: HashMap::new(),
-            dist_compiles: HashMap::new(),
-            dist_errors: u64::default(),
-            multi_level: None,
-        }
-    }
-}
-
 pub trait ServerStatsWriter {
     fn write(&mut self, text: &str);
 }
@@ -2022,12 +2034,23 @@ impl ServerStatsWriter for StdoutServerStatsWriter {
     }
 }
 
+/// The rustc crate types sccache does not cache. Anything else comes from the command line as-is,
+/// so it is counted under one key: a new key per value would grow the stats map without bound.
+const UNCACHED_CRATE_TYPES: &[&str] = &["bin", "cdylib", "dylib", "proc-macro"];
+
 impl ServerStats {
     fn record_not_cacheable(&mut self, why: &str, extra_info: Option<&str>) {
         self.requests_not_cacheable += 1;
         let reason = match (why, extra_info) {
             ("crate-type", Some(crate_type)) if crate_type != NO_CRATE_TYPE_PASSED => {
-                format!("crate-type ({crate_type})")
+                if crate_type
+                    .split(',')
+                    .all(|t| UNCACHED_CRATE_TYPES.contains(&t))
+                {
+                    format!("crate-type ({crate_type})")
+                } else {
+                    "crate-type (unknown)".to_string()
+                }
             }
             _ => why.to_string(),
         };
@@ -2088,10 +2111,14 @@ impl ServerStats {
         );
         if advanced {
             set_compiler_stat!(stats_vec, self.cache_hits, "Cache hits");
+            set_compiler_stat!(stats_vec, self.direct_cache_hits, "Direct cache hits");
             set_compiler_stat!(stats_vec, self.cache_misses, "Cache misses");
+            set_compiler_stat!(stats_vec, self.direct_cache_misses, "Direct cache misses");
         } else {
             set_lang_stat!(stats_vec, self.cache_hits, "Cache hits");
+            set_lang_stat!(stats_vec, self.direct_cache_hits, "Direct cache hits");
             set_lang_stat!(stats_vec, self.cache_misses, "Cache misses");
+            set_lang_stat!(stats_vec, self.direct_cache_misses, "Direct cache misses");
         }
 
         self.set_percentage_stats(&mut stats_vec, advanced);
@@ -2160,8 +2187,8 @@ impl ServerStats {
             }
         }
 
-        let name_width = stats_vec.iter().map(|(n, _, _)| n.len()).max().unwrap();
-        let stat_width = stats_vec.iter().map(|(_, s, _)| s.len()).max().unwrap();
+        let name_width = stats_vec.iter().map(|(n, _, _)| n.len()).max().unwrap_or(0);
+        let stat_width = stats_vec.iter().map(|(_, s, _)| s.len()).max().unwrap_or(0);
         for (name, stat, suffix_len) in stats_vec {
             writer.write(&format!(
                 "{:<name_width$} {:>stat_width$}",
@@ -2218,6 +2245,13 @@ impl ServerStats {
             self.cache_hits.all(),
             self.cache_misses.all() + self.cache_hits.all(),
             "Cache hits rate",
+        );
+
+        set_percentage_stat(
+            stats_vec,
+            self.direct_cache_hits.all(),
+            self.direct_cache_misses.all() + self.direct_cache_hits.all(),
+            "Direct cache hits rate",
         );
 
         let (stats_hits, stats_misses): (Vec<_>, Vec<_>) = if advanced {
@@ -2800,15 +2834,16 @@ mod tests {
         let output = writer.get_output();
 
         assert!(output.contains("Cache hits rate                       -"));
+        assert!(output.contains("Direct cache hits rate                -"));
     }
 
     #[test]
     fn test_print_cache_hits_rate_server_stats() {
-        let mut cache_hits_counts = HashMap::new();
+        let mut cache_hits_counts = BTreeMap::new();
         cache_hits_counts.insert("Rust".to_string(), 100);
         cache_hits_counts.insert("C/C++".to_string(), 200);
 
-        let mut cache_misses_counts = HashMap::new();
+        let mut cache_misses_counts = BTreeMap::new();
         cache_misses_counts.insert("Rust".to_string(), 50);
         cache_misses_counts.insert("Cuda".to_string(), 300);
 
@@ -2830,6 +2865,7 @@ mod tests {
         let output = writer.get_output();
 
         assert!(output.contains("Cache hits rate                    46.15 %"));
+        assert!(output.contains("Direct cache hits rate                 -"));
         assert!(output.contains("Cache hits rate (C/C++)           100.00 %"));
         assert!(output.contains("Cache hits rate (Cuda)              0.00 %"));
         assert!(output.contains("Cache hits rate (Rust)             66.67 %"));
@@ -2837,11 +2873,11 @@ mod tests {
 
     #[test]
     fn test_print_cache_hits_rate_advanced_server_stats() {
-        let mut cache_hits_counts = HashMap::new();
+        let mut cache_hits_counts = BTreeMap::new();
         cache_hits_counts.insert("rust".to_string(), 50);
         cache_hits_counts.insert("c/c++ [clang]".to_string(), 30);
 
-        let mut cache_misses_counts = HashMap::new();
+        let mut cache_misses_counts = BTreeMap::new();
         cache_misses_counts.insert("rust".to_string(), 100);
         cache_misses_counts.insert("cuda".to_string(), 70);
 
@@ -2863,6 +2899,7 @@ mod tests {
         let output = writer.get_output();
 
         assert!(output.contains("Cache hits rate                        -"));
+        assert!(output.contains("Direct cache hits rate                 -"));
         assert!(output.contains("Cache hits rate (c/c++ [clang])   100.00 %"));
         assert!(output.contains("Cache hits rate (cuda)              0.00 %"));
         assert!(output.contains("Cache hits rate (rust)             33.33 %"));
@@ -2894,6 +2931,31 @@ mod tests {
                 .unwrap();
             assert!(find_s1 < find_s2);
         }
+    }
+
+    #[test]
+    fn test_json_stats_sorted() {
+        let mut stats = ServerStats::default();
+        let clang = CompilerKind::C(crate::compiler::CCompilerKind::Clang);
+        for lang in [Language::Cxx, Language::Assembler, Language::C] {
+            stats.cache_hits.increment(&clang, &lang);
+        }
+        stats
+            .cache_hits
+            .increment(&CompilerKind::Rust, &Language::Rust);
+        for reason in ["-o", "-E", "crate-type (bin)", "-"] {
+            stats.not_cached.insert(reason.to_string(), 1);
+        }
+        for server in ["server2", "server1"] {
+            stats.dist_compiles.insert(server.to_string(), 1);
+        }
+
+        let json = serde_json::to_string(&stats).unwrap();
+        assert!(json.contains(
+            r#""cache_hits":{"counts":{"Assembler":1,"C/C++":2,"Rust":1},"adv_counts":{"assembler [clang]":1,"c [clang]":1,"c++ [clang]":1,"rust":1}}"#
+        ));
+        assert!(json.contains(r#""not_cached":{"-":1,"-E":1,"-o":1,"crate-type (bin)":1}"#));
+        assert!(json.contains(r#""dist_compiles":{"server1":1,"server2":1}"#));
     }
 
     const RMETA_NOTIFICATION: &[u8] = b"{\"artifact\":\"/t/libdep.rmeta\",\"emit\":\"metadata\"}\n";
@@ -3279,6 +3341,24 @@ mod tests {
         assert_eq!(stats.not_cached.get("crate-type (proc-macro)"), Some(&1));
         assert_eq!(stats.not_cached.get("crate-type"), Some(&1));
         assert_eq!(stats.not_cached.get("missing input"), Some(&1));
+    }
+
+    #[test]
+    fn unknown_crate_type_values_share_one_stats_key() {
+        let mut stats = ServerStats::default();
+        for i in 0..1000 {
+            stats.record_not_cacheable("crate-type", Some(&format!("made-up-{i}")));
+        }
+        stats.record_not_cacheable("crate-type", Some("bin,made-up-x"));
+        stats.record_not_cacheable("crate-type", Some("bin,proc-macro"));
+
+        assert_eq!(stats.requests_not_cacheable, 1002);
+        assert_eq!(stats.not_cached.get("crate-type (unknown)"), Some(&1001));
+        assert_eq!(
+            stats.not_cached.get("crate-type (bin,proc-macro)"),
+            Some(&1)
+        );
+        assert_eq!(stats.not_cached.len(), 2);
     }
 
     #[test]

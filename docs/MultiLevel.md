@@ -148,6 +148,11 @@ best-effort. With `all`, every configured level must pass its startup check.
 A tolerated check failure is treated as potentially writable so a temporarily
 unavailable backend is not permanently disabled by the server's startup mode.
 
+Each level is checked once, at startup, and its mode is then reused for every
+write. For remote levels the check reads and writes a `.sccache_check` object, so
+repeating it on every write would add two requests per compilation and, on GCS,
+quickly hit the rate limit for writes to a single object.
+
 #### Write Error Policy Examples
 
 **Example 1: Default Behavior (l0 policy)**
@@ -170,6 +175,12 @@ export SCCACHE_MULTILEVEL_CHAIN="disk,redis,s3"
 export SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY="all"
 ```
 Compilation succeeds only if all read-write levels succeed. Any write failure fails the compilation. **Best for critical environments** where cache consistency is mandatory.
+
+#### A second GCS bucket
+
+A GCS cache with `SCCACHE_GCS_FALLBACK_BUCKET` set gets the fallback bucket as
+a read-only level right after it, without listing it in the chain; see
+[Gcs.md](Gcs.md#fallback-bucket).
 
 #### Read-Only Levels
 

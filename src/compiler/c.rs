@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::cache::{FileObjectSource, Storage};
+use crate::compiler::basedirs::{compile_basedirs, compile_uses_git_root, with_worktree_roots};
 use crate::compiler::preprocessor_cache::{
     compilation_tree_root, preprocessor_cache_entry_hash_key, time_macro_adjusted_digest,
 };
@@ -22,7 +23,7 @@ use crate::compiler::{
 };
 #[cfg(feature = "dist-client")]
 use crate::compiler::{DistPackagers, NoopOutputsRewriter};
-use crate::config::{PreprocessorCacheModeConfig, compile_basedirs};
+use crate::config::PreprocessorCacheModeConfig;
 use crate::dist;
 #[cfg(feature = "dist-client")]
 use crate::dist::pkg;
@@ -31,6 +32,7 @@ use crate::util::{
     Digest, HashToDigest, MetadataCtimeExt, TimeMacroFinder, Timestamp, decode_path, encode_path,
     hash_all, strip_basedirs, strip_basedirs_from_arg,
 };
+use crate::{compiler::DirectCacheType, errors::*};
 use async_trait::async_trait;
 use fs_err as fs;
 use std::borrow::Cow;
@@ -43,8 +45,6 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::{Arc, LazyLock};
-
-use crate::errors::*;
 
 use super::CacheControl;
 use super::preprocessor_cache::PreprocessorCacheEntry;
@@ -167,6 +167,7 @@ struct CCompilation<I: CCompilerImpl> {
     compiler: I,
     cwd: PathBuf,
     env_vars: Vec<(OsString, OsString)>,
+    tree_root: Option<PathBuf>,
 }
 
 /// Supported C compilers.
@@ -205,7 +206,14 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
     fn version(&self) -> Option<String>;
     /// Return the identity of the assembler the compiler would run, when it
     /// runs one at all.
-    fn assembler_digest(&self) -> Option<String> {
+    async fn assembler_digest<T>(
+        &self,
+        _creator: &T,
+        _pool: &tokio::runtime::Handle,
+    ) -> Option<String>
+    where
+        T: CommandCreatorSync,
+    {
         None
     }
     /// Adjust the stdout replayed from a cache hit.
@@ -417,12 +425,13 @@ where
         cache_control: CacheControl,
     ) -> Result<HashResult<T>> {
         let start_of_compilation = std::time::SystemTime::now();
+        let out_pretty: &str = &self.parsed_args.output_pretty();
 
         let extra_hashes = hash_all(&self.parsed_args.extra_hash_files, &pool.clone()).await?;
         // The assembler that turns the compiler's output into the object file is
         // as much a part of the result as the compiler itself.
         let assembler_digest = if self.parsed_args.uses_external_assembler {
-            self.compiler.assembler_digest()
+            self.compiler.assembler_digest(creator, pool).await
         } else {
             None
         };
@@ -442,21 +451,20 @@ where
         // Try to look for a cached preprocessing step for this compilation
         // request.
         let preprocessor_cache_mode_config = storage.preprocessor_cache_mode_config();
-        let basedirs = compile_basedirs(&env_vars, storage.basedirs());
         let too_hard_for_preprocessor_cache_mode = self
             .parsed_args
             .too_hard_for_preprocessor_cache_mode
             .is_some();
         if let Some(arg) = &self.parsed_args.too_hard_for_preprocessor_cache_mode {
-            debug!(
-                "generate_hash_key: Cannot use preprocessor cache because of {:?}",
-                arg
-            );
+            debug!("[{out_pretty}]: Cannot use preprocessor cache because of {arg:?}");
         }
 
         let needs_preprocessing = self.parsed_args.language.needs_c_preprocessing();
 
         let use_preprocessor_cache_mode = if needs_preprocessing {
+            if !preprocessor_cache_mode_config.use_preprocessor_cache_mode {
+                debug!("[{out_pretty}]: Preprocessor cache mode is off in the configuration");
+            }
             let can_use_preprocessor_cache_mode = preprocessor_cache_mode_config
                 .use_preprocessor_cache_mode
                 && !too_hard_for_preprocessor_cache_mode;
@@ -477,18 +485,29 @@ where
             }
 
             if can_use_preprocessor_cache_mode && !use_preprocessor_cache_mode {
-                debug!(
-                    "generate_hash_key: Disabling preprocessor cache because SCCACHE_DIRECT=false"
-                );
+                debug!("[{out_pretty}]: Disabling preprocessor cache because SCCACHE_DIRECT=false");
             }
 
             use_preprocessor_cache_mode
         } else {
             debug!(
-                "generate_hash_key: Disabling preprocessor cache because {} language doesn't need C preprocessing",
+                "[{}]: Disabling preprocessor cache because {} language doesn't need C preprocessing",
+                out_pretty,
                 self.parsed_args.language.as_str()
             );
             false
+        };
+
+        // Preprocessor cache mode leaves the git roots out, so each worktree gets its own entries:
+        // an entry only checks the headers the compile that wrote it opened, and would miss one
+        // that only this worktree has. The object an entry names is still shared.
+        let direct_basedirs = compile_basedirs(&env_vars, storage.basedirs());
+        let uses_git_root = compile_uses_git_root(&env_vars);
+        let basedirs = if uses_git_root {
+            let source_dir = absolute_input_path.parent().unwrap_or(&cwd);
+            with_worktree_roots(&direct_basedirs, &[source_dir])
+        } else {
+            Cow::Borrowed(&*direct_basedirs)
         };
 
         let mut preprocessor_key = if use_preprocessor_cache_mode {
@@ -503,20 +522,30 @@ where
                 self.compiler.plusplus(),
                 self.parsed_args.is_multiarch(),
                 preprocessor_cache_mode_config,
-                &basedirs,
+                &direct_basedirs,
+                uses_git_root,
             )?
         } else {
             None
         };
+        if use_preprocessor_cache_mode && preprocessor_key.is_none() {
+            debug!(
+                "[{out_pretty}]: Disabling preprocessor cache because of a time macro in the input file"
+            );
+        }
+
+        let direct_attempted = preprocessor_key.is_some() && cache_control == CacheControl::Default;
 
         // The checkout this compilation belongs to. Basedirs make every checkout
-        // listed share one preprocessor cache entry, so the include files it
-        // records have to be checked against this tree's copies and not against
-        // the ones that happened to write the entry.
-        let tree_root = if preprocessor_key.is_some() {
-            compilation_tree_root(&absolute_input_path, &cwd, &basedirs)?
+        // listed share one cache entry, so the include files a preprocessor
+        // cache entry records have to be checked against this tree's copies and
+        // not against the ones that happened to write the entry, and the
+        // dependency file has to name this tree's files.
+        let tree_root = compilation_tree_root(&absolute_input_path, &cwd, &basedirs)?;
+        let entry_root = if uses_git_root {
+            compilation_tree_root(&absolute_input_path, &cwd, &direct_basedirs)?
         } else {
-            None
+            tree_root.clone()
         };
 
         let (preprocessor_output, preprocessor_stderr, include_files) = if needs_preprocessing {
@@ -526,13 +555,13 @@ where
                     .get_preprocessor_cache_entry(preprocessor_key)
                     .await?
                 && let Some(preprocessor_cache_entry) =
-                    read_preprocessor_cache_entry(&mut seekable, preprocessor_key)
+                    read_preprocessor_cache_entry(&mut seekable, preprocessor_key, out_pretty)
             {
                 let hit = preprocessor_cache_entry
-                    .lookup_result_digest(preprocessor_cache_mode_config, tree_root.as_deref());
+                    .lookup_result_digest(preprocessor_cache_mode_config, entry_root.as_deref());
 
                 if let Some(key) = hit {
-                    debug!("Preprocessor cache hit: {preprocessor_key}");
+                    debug!("[{out_pretty}]: Preprocessor cache hit: {preprocessor_key}");
                     // A compiler binary may be a symlink to another and
                     // so has the same digest, but that means
                     // the toolchain will not contain the correct path
@@ -555,12 +584,24 @@ where
                             compiler: self.compiler.to_owned(),
                             cwd: cwd.clone(),
                             env_vars: env_vars.clone(),
+                            tree_root: tree_root.clone(),
                         }),
                         weak_toolchain_key,
+                        direct_cache_type: DirectCacheType::Hit,
                     });
                 } else {
-                    debug!("Preprocessor cache miss: {preprocessor_key}");
+                    debug!(
+                        "[{out_pretty}]: Preprocessor cache miss: {preprocessor_key}, no result matches the include files"
+                    );
                 }
+            } else if direct_attempted && let Some(preprocessor_key) = &preprocessor_key {
+                debug!(
+                    "[{out_pretty}]: Preprocessor cache miss: {preprocessor_key}, no usable entry"
+                );
+            } else if preprocessor_key.is_some() {
+                debug!(
+                    "[{out_pretty}]: Skipping the preprocessor cache lookup because of {cache_control:?}"
+                );
             }
 
             let result = self
@@ -576,7 +617,6 @@ where
                     use_preprocessor_cache_mode,
                 )
                 .await;
-            let out_pretty = self.parsed_args.output_pretty().into_owned();
             let result = result.map_err(|e| {
                 debug!("[{}]: preprocessor failed: {:?}", out_pretty, e);
                 e
@@ -634,14 +674,14 @@ where
                     start_of_compilation,
                     StandardFsAbstraction,
                 )? {
-                    debug!("Disabling preprocessor cache mode");
+                    debug!("[{out_pretty}]: Disabling preprocessor cache mode");
                     preprocessor_key = None;
                 }
             }
 
             trace!(
                 "[{}]: Preprocessor output is {} bytes",
-                self.parsed_args.output_pretty(),
+                out_pretty,
                 preprocessor_result.stdout.len()
             );
 
@@ -695,15 +735,15 @@ where
                 start_of_compilation,
                 &key,
                 files,
-                &basedirs,
-                tree_root.as_deref(),
+                &direct_basedirs,
+                entry_root.as_deref(),
             );
 
             if let Err(e) = storage
                 .put_preprocessor_cache_entry(&preprocessor_key, preprocessor_cache_entry)
                 .await
             {
-                debug!("Failed to update preprocessor cache: {}", e);
+                debug!("[{out_pretty}]: Failed to update preprocessor cache: {e}");
             }
         }
 
@@ -727,8 +767,14 @@ where
                 compiler: self.compiler.clone(),
                 cwd,
                 env_vars,
+                tree_root,
             }),
             weak_toolchain_key,
+            direct_cache_type: if direct_attempted {
+                DirectCacheType::Miss
+            } else {
+                DirectCacheType::NotAttempted
+            },
         })
     }
 
@@ -760,6 +806,7 @@ const COMPRESSED_CLANG_OFFLOAD_BUNDLE_MAGIC: &[u8] = b"CCOB";
 fn read_preprocessor_cache_entry(
     mut entry: impl io::Read,
     key: &str,
+    out_pretty: &str,
 ) -> Option<PreprocessorCacheEntry> {
     let mut buf = vec![];
     let result = entry
@@ -769,7 +816,7 @@ fn read_preprocessor_cache_entry(
     match result {
         Ok(entry) => Some(entry),
         Err(e) => {
-            debug!("Ignoring unreadable preprocessor cache entry {key}: {e}");
+            debug!("[{out_pretty}]: Ignoring unreadable preprocessor cache entry {key}: {e}");
             None
         }
     }
@@ -957,12 +1004,16 @@ fn process_preprocessor_line(
     // `start` points to the beginning of an include file path
     digest.update(&bytes[hash_start..start]);
     hash_start = start;
-    slice = &bytes[start..];
-    while start < total_len && slice[0] != b'"' {
-        start += 1;
-        if start < total_len {
-            slice = &bytes[start..];
+    // The compilers escape quotes, backslashes and newlines in the name, so an
+    // unescaped newline means this was not a line marker.
+    while start < total_len && bytes[start] != b'"' && bytes[start] != b'\n' {
+        if bytes[start] == b'\\' && bytes.get(start + 1).is_some_and(|&b| b != b'\n') {
+            start += 1;
         }
+        start += 1;
+    }
+    if start >= total_len || bytes[start] == b'\n' {
+        return Ok(ControlFlow::Break((start, hash_start, true)));
     }
     if start == hash_start {
         // Skip empty file name.
@@ -990,22 +1041,28 @@ fn process_preprocessor_line(
             None => include_path,
         }
     } else {
-        let path_buf = decode_path(include_path)?;
+        let unescaped = unescape_line_marker_path(include_path);
+        let path_buf = match fs_impl.decode_path(&unescaped) {
+            Ok(path) => path,
+            Err(e) => {
+                debug!("Failed to decode include path: {e}");
+                return Ok(ControlFlow::Break((start, hash_start, false)));
+            }
+        };
         let normalized = normalize_path(&path_buf);
-        if normalized == path_buf {
-            // `None` is a marker that the normalization is the same
+        if normalized == path_buf && matches!(unescaped, Cow::Borrowed(_)) {
+            // `None` is a marker that unescaping and normalization changed nothing
             normalized_include_paths.insert(include_path.to_owned(), None);
             include_path
         } else {
-            let mut encoded = Vec::with_capacity(include_path.len());
+            let mut encoded = Vec::with_capacity(unescaped.len());
             encode_path(&mut encoded, &normalized)?;
             normalized_include_paths.insert(include_path.to_owned(), Some(encoded));
             // No entry API on hashmaps, so we need to query again
             normalized_include_paths
                 .get(include_path)
-                .unwrap()
-                .as_ref()
-                .unwrap()
+                .and_then(Option::as_ref)
+                .expect("inserted as Some just above")
         }
     };
 
@@ -1025,6 +1082,35 @@ fn process_preprocessor_line(
     // Everything of interest between hash_start and start has been hashed now.
     hash_start = start;
     Ok(ControlFlow::Continue((start, hash_start)))
+}
+
+/// Undo the escaping that GCC and Clang apply to the file name in a line
+/// marker: `\\`, `\"`, `\n`, `\t` and three-digit octal bytes (Clang writes
+/// non-ASCII bytes that way). Anything else is left as it is.
+fn unescape_line_marker_path(path: &[u8]) -> Cow<'_, [u8]> {
+    if !path.contains(&b'\\') {
+        return Cow::Borrowed(path);
+    }
+    let mut out = Vec::with_capacity(path.len());
+    let mut rest = path;
+    while let Some(&first) = rest.first() {
+        let (byte, used) = match rest {
+            [b'\\', c @ (b'\\' | b'"'), ..] => (*c, 2),
+            [b'\\', b'n', ..] => (b'\n', 2),
+            [b'\\', b't', ..] => (b'\t', 2),
+            [
+                b'\\',
+                d0 @ b'0'..=b'3',
+                d1 @ b'0'..=b'7',
+                d2 @ b'0'..=b'7',
+                ..,
+            ] => (((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0'), 4),
+            _ => (first, 1),
+        };
+        out.push(byte);
+        rest = &rest[used..];
+    }
+    Cow::Owned(out)
 }
 
 /// Copied from cargo.
@@ -1094,6 +1180,10 @@ trait PreprocessorFSAbstraction {
 
     fn open(&self, path: impl AsRef<Path>) -> io::Result<Box<dyn std::io::Read>> {
         Ok(Box::new(std::fs::File::open(path)?))
+    }
+
+    fn decode_path(&self, bytes: &[u8]) -> io::Result<PathBuf> {
+        decode_path(bytes)
     }
 }
 
@@ -1323,6 +1413,10 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
         self.is_locally_preprocessed
     }
 
+    fn depfile_root(&self) -> Option<&Path> {
+        self.tree_root.as_deref()
+    }
+
     fn cached_stdout(&self, stdout: Vec<u8>) -> Vec<u8> {
         if !self.is_locally_preprocessed {
             return stdout;
@@ -1511,7 +1605,8 @@ impl pkg::ToolchainPackager for CToolchainPackager {
                 // Clang uses internal header files, so add them.
                 if let Some(limits_h) = named_file("file", "include/limits.h") {
                     info!("limits_h = {}", limits_h.display());
-                    package_builder.add_dir_contents(limits_h.parent().unwrap())?;
+                    package_builder
+                        .add_dir_contents(limits_h.parent().expect("a file path has a parent"))?;
                 }
             }
 
@@ -1558,7 +1653,7 @@ fn hashed_input_file_name(language: Language, input: &Path) -> Option<&OsStr> {
 }
 
 /// The cache is versioned by the inputs to `HashKeyParams::compute`.
-pub const CACHE_VERSION: &[u8] = b"14";
+pub const CACHE_VERSION: &[u8] = b"15";
 
 /// Environment variables that are factored into the cache key.
 static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
@@ -1579,6 +1674,7 @@ static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
         "WATCHOS_DEPLOYMENT_TARGET",
         "SDKROOT",
         "CCC_OVERRIDE_OPTIONS",
+        crate::dtlto::INPUTS_DIGEST_VAR,
     ]
     .iter()
     .map(OsStr::new)
@@ -2116,10 +2212,11 @@ mod test {
         let files = included_files
             .into_iter()
             .map(|(path, digest)| (digest, path));
-        entry.add_result(later, "result", files, &[], None);
+        let result_key = Digest::reader_sync(&b"result"[..]).unwrap();
+        entry.add_result(later, &result_key, files, &[], None);
         assert_eq!(
             entry.lookup_result_digest(config, None).as_deref(),
-            Some("result")
+            Some(result_key.as_str())
         );
     }
 
@@ -2284,6 +2381,185 @@ int value;
         );
     }
 
+    /// A filesystem where each of `paths` is a regular file with some contents.
+    fn fs_with_files(paths: &[PathBuf]) -> TestFs {
+        let meta = PreprocessorFileMetadata {
+            is_dir: false,
+            is_file: true,
+            modified: Some(Timestamp::new(12341234, 0)),
+            ctime_or_creation: None,
+        };
+        TestFs {
+            metadata_results: Mutex::new(paths.iter().map(|p| (p.clone(), meta.clone())).collect()),
+            open_results: Mutex::new(
+                paths
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.clone(),
+                            Box::new(&b"contents"[..]) as Box<dyn std::io::Read>,
+                        )
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    fn process_with_fs(
+        input: &[u8],
+        include_files: &mut HashMap<PathBuf, String>,
+        fs_impl: impl PreprocessorFSAbstraction,
+    ) -> bool {
+        let mut bytes = input.to_vec();
+        process_preprocessed_file(
+            Path::new("tests/test.c"),
+            Path::new(""),
+            &mut bytes,
+            include_files,
+            PreprocessorCacheModeConfig::activated(),
+            std::time::SystemTime::now(),
+            fs_impl,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_unescape_line_marker_path() {
+        let check = |input: &[u8], expected: &[u8]| {
+            assert_eq!(
+                unescape_line_marker_path(input).as_ref(),
+                expected,
+                "{}",
+                String::from_utf8_lossy(input)
+            );
+        };
+        check(b"plain/path.h", b"plain/path.h");
+        check(br"pol\303\255tica.h", "pol\u{ed}tica.h".as_bytes());
+        check(br"\377\376", &[0xff, 0xfe]);
+        check(br"a\\b", br"a\b");
+        check(br#"a\"b"#, br#"a"b"#);
+        check(br"a\nb", b"a\nb");
+        check(br"a\tb", b"a\tb");
+        // Not valid escapes: kept as they are.
+        check(br"a\qb", br"a\qb");
+        check(br"a\400", br"a\400");
+        check(br"a\38b", br"a\38b");
+        check(br"a\30", br"a\30");
+        check(br"a\", br"a\");
+        // An escaped backslash must not start another escape.
+        check(br"a\\303", br"a\303");
+        assert!(matches!(
+            unescape_line_marker_path(b"plain/path.h"),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_process_preprocessor_line_octal_escapes() {
+        let header = PathBuf::from("pol\u{ed}tica.h");
+        let fs_impl = fs_with_files(std::slice::from_ref(&header));
+        let mut include_files = HashMap::new();
+        assert!(matches!(
+            do_single_preprocessor_line_call(
+                br#"# 1 "./pol\303\255tica.h""#,
+                &mut include_files,
+                &fs_impl,
+                false,
+            ),
+            ControlFlow::Continue(_)
+        ));
+        assert!(include_files.contains_key(&header), "{include_files:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_process_preprocessor_line_escaped_backslash_and_quote() {
+        for (line, name) in [
+            (&br#"# 1 "a\\b.h""#[..], r"a\b.h"),
+            (&br#"# 1 "a\"b.h" 1"#[..], r#"a"b.h"#),
+            (&br#"# 1 "dir\"/\\x.h""#[..], r#"dir"/\x.h"#),
+            (&br#"# 1 "a\tb.h""#[..], "a\tb.h"),
+        ] {
+            let header = PathBuf::from(name);
+            let fs_impl = fs_with_files(std::slice::from_ref(&header));
+            let mut include_files = HashMap::new();
+            assert!(matches!(
+                do_single_preprocessor_line_call(line, &mut include_files, &fs_impl, false),
+                ControlFlow::Continue(_)
+            ));
+            assert!(
+                include_files.contains_key(&header),
+                "{name}: {include_files:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_process_preprocessor_line_invalid_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let header = PathBuf::from(OsStr::from_bytes(b"\xff\xfe.h"));
+        let fs_impl = fs_with_files(std::slice::from_ref(&header));
+        let mut include_files = HashMap::new();
+        assert!(process_with_fs(
+            b"# 1 \"\\377\\376.h\"\nint a;\n# 1 \"\xff\xfe.h\"\n",
+            &mut include_files,
+            fs_impl,
+        ));
+        assert!(include_files.contains_key(&header), "{include_files:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_process_preprocessed_file_repeated_escaped_header() {
+        // The second marker takes the cached path. If that were still the
+        // escaped one, it would look the header up under that name.
+        let header = PathBuf::from("pol\u{ed}tica.h");
+        let fs_impl = fs_with_files(std::slice::from_ref(&header));
+        let mut include_files = HashMap::new();
+        assert!(process_with_fs(
+            b"# 1 \"pol\\303\\255tica.h\"\nint a;\n# 2 \"pol\\303\\255tica.h\"\nint b;\n",
+            &mut include_files,
+            fs_impl,
+        ));
+        assert_eq!(include_files.len(), 1);
+        assert!(include_files.contains_key(&header), "{include_files:?}");
+    }
+
+    #[test]
+    fn test_process_preprocessed_file_unterminated_name_is_not_a_marker() {
+        // The last line of a C++ raw string: it has a quote but no name.
+        let header = PathBuf::from("tests/test.h");
+        let fs_impl = fs_with_files(std::slice::from_ref(&header));
+        let mut include_files = HashMap::new();
+        assert!(process_with_fs(
+            b"# 1 \"tests/test.c\"\nconst char *s = R\"(\n# 1 )\";\n# 1 \"tests/test.h\" 1\nint x;\n",
+            &mut include_files,
+            fs_impl,
+        ));
+        assert_eq!(include_files.len(), 1);
+        assert!(include_files.contains_key(&header), "{include_files:?}");
+    }
+
+    #[test]
+    fn test_process_preprocessed_file_unterminated_name_at_end() {
+        for input in [
+            &b"int x;\n# 1 \"tests/never-closed.h"[..],
+            b"int x;\n# 1 \"tests/never-closed.h\\",
+            b"int x;\n# 1 \"tests/never-closed.h\\\n",
+            b"int x;\n# 1 \"tests/never-closed.h\n",
+        ] {
+            let mut include_files = HashMap::new();
+            assert!(
+                process_with_fs(input, &mut include_files, PanicFs),
+                "{}",
+                String::from_utf8_lossy(input)
+            );
+            assert!(include_files.is_empty());
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn test_process_preprocessed_file_msvc_line_markers() {
@@ -2419,6 +2695,24 @@ int bar;
             fs_impl,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_undecodable_line_marker_disables_preprocessor_cache() {
+        // On Windows a name may not be valid in the OEM code page.
+        struct UndecodableFs;
+        impl PreprocessorFSAbstraction for UndecodableFs {
+            fn decode_path(&self, _bytes: &[u8]) -> io::Result<PathBuf> {
+                Err(io::ErrorKind::InvalidData.into())
+            }
+        }
+        let mut include_files = HashMap::new();
+        assert!(!process_with_fs(
+            b"# 1 \"header.h\" 1\nint x;\n",
+            &mut include_files,
+            UndecodableFs,
+        ));
+        assert!(include_files.is_empty());
     }
 
     /// Test cases where we don't access the filesystem

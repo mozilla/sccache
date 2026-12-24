@@ -110,7 +110,7 @@ services:
       - azblob
 
   webdav:
-    image: docker.io/hacdias/webdav:latest
+    image: docker.io/hacdias/webdav:v6
     ports:
       - "8080:8080"
     volumes:
@@ -276,6 +276,17 @@ services:
     profiles:
       - test
       - clang
+
+  test-thinlto:
+    <<: *test-runner
+    image: docker.io/silkeh/clang:21-trixie
+    entrypoint: /sccache/tests/integration/scripts/test-thinlto.sh
+    environment:
+      <<: *common-env
+      SCCACHE_DIR: /build/sccache
+    profiles:
+      - test
+      - thinlto
 
   test-cmake:
     <<: *test-runner

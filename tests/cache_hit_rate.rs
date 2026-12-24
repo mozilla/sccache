@@ -4,19 +4,17 @@ use std::process::Command;
 
 use anyhow::Result;
 use assert_cmd::assert::OutputAssertExt;
-use helpers::{CARGO, CRATE_DIR, SccacheTest, cargo_clean};
+use helpers::{CARGO, SccacheTest, cargo_clean};
 use predicates::{boolean::PredicateBooleanExt, str::PredicateStrExt};
-use serial_test::serial;
 
 #[test]
-#[serial]
 fn test_cache_hit_rate() -> Result<()> {
     let test_info = SccacheTest::new(None)?;
 
     Command::new(CARGO.as_os_str())
         .args(["build", "--color=never"])
         .envs(test_info.env.iter().cloned())
-        .current_dir(CRATE_DIR.as_os_str())
+        .current_dir(&test_info.crate_dir)
         .assert()
         .try_stderr(predicates::str::contains("\x1b[").from_utf8().not())?
         .try_success()?;
@@ -41,7 +39,7 @@ fn test_cache_hit_rate() -> Result<()> {
     Command::new(CARGO.as_os_str())
         .args(["run", "--color=always"])
         .envs(test_info.env.iter().cloned())
-        .current_dir(CRATE_DIR.as_os_str())
+        .current_dir(&test_info.crate_dir)
         .assert()
         .try_stderr(predicates::str::contains("\x1b[").from_utf8())?
         .try_success()?;
@@ -64,14 +62,13 @@ fn test_cache_hit_rate() -> Result<()> {
 }
 
 #[test]
-#[serial]
 fn test_adv_cache_hit_rate() -> Result<()> {
     let test_info = SccacheTest::new(None)?;
 
     Command::new(CARGO.as_os_str())
         .args(["build", "--color=never"])
         .envs(test_info.env.iter().cloned())
-        .current_dir(CRATE_DIR.as_os_str())
+        .current_dir(&test_info.crate_dir)
         .assert()
         .try_stderr(predicates::str::contains("\x1b[").from_utf8().not())?
         .try_success()?;
@@ -95,7 +92,7 @@ fn test_adv_cache_hit_rate() -> Result<()> {
     Command::new(CARGO.as_os_str())
         .args(["run", "--color=always"])
         .envs(test_info.env.iter().cloned())
-        .current_dir(CRATE_DIR.as_os_str())
+        .current_dir(&test_info.crate_dir)
         .assert()
         .try_stderr(predicates::str::contains("\x1b[").from_utf8())?
         .try_success()?;

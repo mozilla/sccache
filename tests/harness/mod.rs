@@ -37,11 +37,20 @@ const DIST_CACHE_RELPATH: &str = "client-dist-cache";
 const DIST_SERVER_TOKEN: &str = "THIS IS THE TEST TOKEN";
 
 const CONFIGS_CONTAINER_PATH: &str = "/sccache-bits";
-const BUILD_DIR_CONTAINER_PATH: &str = "/sccache-bits/build-dir";
-const SCHEDULER_PORT: u16 = 10500;
-const SERVER_PORT: u16 = 12345; // arbitrary
+const BUILD_DIR_CONTAINER_PATH: &str = "/var/lib/sccache-dist/build";
+#[cfg(feature = "dist-server")]
+const SERVER_CACHE_CONTAINER_PATH: &str = "/var/lib/sccache-dist/toolchains";
 
 const TC_CACHE_SIZE: u64 = 1024 * 1024 * 1024; // 1 gig
+
+#[path = "../helpers/server_addr.rs"]
+mod server_addr;
+
+#[cfg(feature = "dist-server")]
+#[path = "../helpers/port_reservation.rs"]
+mod port_reservation;
+#[cfg(feature = "dist-server")]
+use port_reservation::PortReservation;
 
 pub fn start_local_daemon(cfg_path: &Path, cached_cfg_path: &Path) {
     // Don't run this with run() because on Windows `wait_with_output`
@@ -127,7 +136,8 @@ pub fn init_cargo(path: &Path, cargo_name: &str) -> PathBuf {
     cargo_path
 }
 
-// Prune any environment variables that could adversely affect test execution.
+// Prune any environment variables that could adversely affect test execution,
+// and point the command at this test's own server.
 pub fn prune_command(mut cmd: Command) -> Command {
     use sccache::util::OsStrExt;
 
@@ -136,6 +146,7 @@ pub fn prune_command(mut cmd: Command) -> Command {
             cmd.env_remove(var);
         }
     }
+    server_addr::with_server_env(&mut cmd);
     cmd
 }
 
@@ -171,37 +182,22 @@ pub fn sccache_client_cfg(
     };
     sccache::config::FileConfig {
         cache: sccache::config::CacheConfigs {
-            azure: None,
             disk: Some(disk_cache),
-            gcs: None,
-            gha: None,
-            memcached: None,
-            redis: None,
-            s3: None,
-            webdav: None,
-            oss: None,
-            cos: None,
-            multilevel: None,
+            ..Default::default()
         },
         dist: sccache::config::DistConfig {
-            auth: Default::default(), // dangerously_insecure
-            scheduler_url: None,
             cache_dir: tmpdir.join(dist_cache_relpath),
-            toolchains: vec![],
             toolchain_cache_size: TC_CACHE_SIZE,
-            rewrite_includes_only: false, // TODO
-            fallback: true,
+            ..Default::default()
         },
-        server_startup_timeout_ms: None,
-        basedirs: vec![],
-        client_side_mode: false,
+        ..Default::default()
     }
 }
 
 #[cfg(feature = "dist-server")]
-fn sccache_scheduler_cfg() -> sccache::config::scheduler::Config {
+fn sccache_scheduler_cfg(port: u16) -> sccache::config::scheduler::Config {
     sccache::config::scheduler::Config {
-        public_addr: SocketAddr::from(([0, 0, 0, 0], SCHEDULER_PORT)),
+        public_addr: SocketAddr::from(([0, 0, 0, 0], port)),
         client_auth: sccache::config::scheduler::ClientAuth::Insecure,
         server_auth: sccache::config::scheduler::ServerAuth::Token {
             token: DIST_SERVER_TOKEN.to_owned(),
@@ -211,21 +207,20 @@ fn sccache_scheduler_cfg() -> sccache::config::scheduler::Config {
 
 #[cfg(feature = "dist-server")]
 fn sccache_server_cfg(
-    tmpdir: &Path,
     scheduler_url: HTTPUrl,
     server_ip: IpAddr,
+    port: u16,
 ) -> sccache::config::server::Config {
-    let relpath = "server-cache";
-    fs::create_dir(tmpdir.join(relpath)).unwrap();
-
     sccache::config::server::Config {
         builder: sccache::config::server::BuilderType::Overlay {
             build_dir: BUILD_DIR_CONTAINER_PATH.into(),
             bwrap_path: DIST_IMAGE_BWRAP_PATH.into(),
         },
-        cache_dir: Path::new(CONFIGS_CONTAINER_PATH).join(relpath),
-        public_addr: SocketAddr::new(server_ip, SERVER_PORT),
-        bind_address: Some(SocketAddr::from(([0, 0, 0, 0], SERVER_PORT))),
+        // Not under the bind mount: the server, root in the container, refuses
+        // a cache dir owned by the user running the tests.
+        cache_dir: SERVER_CACHE_CONTAINER_PATH.into(),
+        public_addr: SocketAddr::new(server_ip, port),
+        bind_address: Some(SocketAddr::from(([0, 0, 0, 0], port))),
         scheduler_url,
         scheduler_auth: sccache::config::server::SchedulerAuth::Token {
             token: DIST_SERVER_TOKEN.to_owned(),
@@ -252,6 +247,11 @@ pub enum ServerHandle {
 pub struct DistSystem {
     sccache_dist: PathBuf,
     tmpdir: PathBuf,
+    // The containers use host networking, so each dist system needs its own
+    // ports to run alongside others.
+    scheduler_port: PortReservation,
+    server_port: PortReservation,
+    custom_server_ports: Vec<PortReservation>,
 
     scheduler_name: Option<String>,
     server_names: Vec<String>,
@@ -298,6 +298,9 @@ impl DistSystem {
         Self {
             sccache_dist: sccache_dist.to_owned(),
             tmpdir,
+            scheduler_port: PortReservation::new(),
+            server_port: PortReservation::new(),
+            custom_server_ports: vec![],
 
             scheduler_name: None,
             server_names: vec![],
@@ -310,7 +313,7 @@ impl DistSystem {
         let scheduler_cfg_path = self.tmpdir.join(scheduler_cfg_relpath);
         let scheduler_cfg_container_path =
             Path::new(CONFIGS_CONTAINER_PATH).join(scheduler_cfg_relpath);
-        let scheduler_cfg = sccache_scheduler_cfg();
+        let scheduler_cfg = sccache_scheduler_cfg(self.scheduler_port.port);
         fs::File::create(scheduler_cfg_path)
             .unwrap()
             .write_all(&serde_json::to_vec(&scheduler_cfg).unwrap())
@@ -399,6 +402,10 @@ impl DistSystem {
                 "RUST_BACKTRACE=1",
                 "--network",
                 "host",
+                // The overlay can't be on the container's own overlayfs, and the server
+                // refuses directories under the bind mount, which the host user owns.
+                "--tmpfs",
+                "/var/lib/sccache-dist:exec,mode=755",
                 "-v",
                 &format!("{}:/sccache-dist:z", self.sccache_dist.to_str().unwrap()),
                 "-v",
@@ -427,7 +434,7 @@ impl DistSystem {
         check_output(&output);
 
         let server_ip = IpAddr::from_str("127.0.0.1").unwrap();
-        let server_cfg = sccache_server_cfg(&self.tmpdir, self.scheduler_url(), server_ip);
+        let server_cfg = sccache_server_cfg(self.scheduler_url(), server_ip, self.server_port.port);
         fs::File::create(&server_cfg_path)
             .unwrap()
             .write_all(&serde_json::to_vec(&server_cfg).unwrap())
@@ -435,7 +442,8 @@ impl DistSystem {
         fs::File::create(format!("{}.ready", server_cfg_path.to_str().unwrap())).unwrap();
 
         let url = HTTPUrl::from_url(
-            reqwest::Url::parse(&format!("https://{}:{}", server_ip, SERVER_PORT)).unwrap(),
+            reqwest::Url::parse(&format!("https://{}:{}", server_ip, self.server_port.port))
+                .unwrap(),
         );
         let handle = ServerHandle::Container {
             cid: server_name,
@@ -449,11 +457,9 @@ impl DistSystem {
         &mut self,
         handler: S,
     ) -> ServerHandle {
-        let server_addr = {
-            let ip = IpAddr::from_str("127.0.0.1").unwrap();
-            let listener = net::TcpListener::bind(SocketAddr::from((ip, 0))).unwrap();
-            listener.local_addr().unwrap()
-        };
+        let port = PortReservation::new();
+        let server_addr = SocketAddr::from(([127, 0, 0, 1], port.port));
+        self.custom_server_ports.push(port);
         let token = create_server_token(ServerId::new(server_addr), DIST_SERVER_TOKEN);
         let server = dist::http::Server::new(
             server_addr,
@@ -463,6 +469,8 @@ impl DistSystem {
             handler,
         )
         .unwrap();
+        // SAFETY: the child only starts the server and exits; it never returns
+        // into the test harness.
         let pid = match unsafe { nix::unistd::fork() }.unwrap() {
             ForkResult::Parent { child } => {
                 self.server_pids.push(child);
@@ -552,7 +560,7 @@ impl DistSystem {
     }
 
     pub fn scheduler_url(&self) -> HTTPUrl {
-        let url = format!("http://127.0.0.1:{}", SCHEDULER_PORT);
+        let url = format!("http://127.0.0.1:{}", self.scheduler_port.port);
         HTTPUrl::from_url(reqwest::Url::parse(&url).unwrap())
     }
 
