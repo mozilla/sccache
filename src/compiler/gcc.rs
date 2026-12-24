@@ -769,6 +769,28 @@ where
         Some(l) => l,
         None => cannot_cache!("unknown source language"),
     };
+    // Without -o the compiler names the output itself, and <stem>.o is only its
+    // default for object files: headers become <name>.gch, -S writes <stem>.s,
+    // and --precompile or -emit-* pick their own suffixes. Passing -o <stem>.o
+    // there would write the wrong file, and could overwrite a real object.
+    if output_arg.is_none() {
+        if language.is_c_like_header() {
+            cannot_cache!("no -o with a header input");
+        }
+        for arg in &common_args {
+            let non_object_output = match arg.to_str() {
+                Some("-S") | Some("--precompile") => true,
+                Some(s) => s.starts_with("-emit-"),
+                None => false,
+            };
+            if non_object_output {
+                cannot_cache!(
+                    "no -o with an option that changes the default output name",
+                    arg.to_string_lossy().into_owned()
+                );
+            }
+        }
+    }
     let mut outputs = HashMap::new();
     let output = match output_arg {
         // We can't cache compilation that doesn't go to a file
@@ -1578,6 +1600,55 @@ mod test {
         assert!(preprocessor_args.is_empty());
         assert!(common_args.is_empty());
         assert!(!msvc_show_includes);
+    }
+
+    #[test]
+    fn test_parse_arguments_no_output_non_object_default() {
+        for args in [
+            stringvec!["-c", "util.h"],
+            stringvec!["-c", "util.hpp"],
+            stringvec!["-x", "c-header", "-c", "util.h"],
+            stringvec!["-x", "objective-c-header", "-c", "util.m"],
+            stringvec!["-c", "util.c", "-S"],
+            stringvec!["-S", "-c", "util.c"],
+            stringvec!["-c", "--precompile", "m.cppm"],
+            stringvec!["-c", "util.c", "-emit-llvm"],
+        ] {
+            match parse_arguments_(args.clone(), false) {
+                CompilerArguments::CannotCache(_, _) => {}
+                o => panic!("Expected CannotCache for {:?}, got {:?}", args, o),
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_arguments_no_output_object_default_still_cached() {
+        let args = stringvec!["-c", "foo.c"];
+        let ParsedArguments { outputs, .. } = match parse_arguments_(args, false) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_map_contains!(
+            outputs,
+            (
+                "obj",
+                ArtifactDescriptor {
+                    path: "foo.o".into(),
+                    optional: false
+                }
+            )
+        );
+
+        // An explicit -o names the output, so -S and headers stay cacheable.
+        for args in [
+            stringvec!["-c", "util.c", "-S", "-o", "util.s"],
+            stringvec!["-c", "util.h", "-o", "util.h.gch"],
+        ] {
+            match parse_arguments_(args.clone(), false) {
+                CompilerArguments::Ok(_) => {}
+                o => panic!("Expected Ok for {:?}, got {:?}", args, o),
+            }
+        }
     }
 
     #[test]
