@@ -13,12 +13,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{env, ffi::OsString, fmt, net::SocketAddr, path::PathBuf, str::FromStr};
+use std::{env, ffi::OsString, fmt, net::SocketAddr, path::PathBuf};
 
-use anyhow::{anyhow, bail};
-use clap::{Arg, ArgGroup, Command as ClapCommand, ValueEnum};
+use anyhow::{Context, anyhow, bail};
+use clap::builder::{PossibleValuesParser, TypedValueParser};
+use clap::{Arg, ArgGroup, Command as ClapCommand};
+use log::Level;
 use sccache::{config, dist::ServerId};
-use syslog::Facility;
 
 use crate::cmdline::{AuthSubcommand, Command};
 
@@ -53,44 +54,6 @@ impl fmt::Display for TokenLength {
     }
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum LogLevel {
-    Error,
-    Warn,
-    Info,
-    Debug,
-    Trace,
-}
-
-impl FromStr for LogLevel {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let variant = match s {
-            "error" => Self::Error,
-            "warn" => Self::Warn,
-            "info" => Self::Info,
-            "debug" => Self::Debug,
-            "trace" => Self::Trace,
-            _ => bail!("Unknown log level: {:?}", s),
-        };
-
-        Ok(variant)
-    }
-}
-
-impl From<LogLevel> for log::LevelFilter {
-    fn from(log_level: LogLevel) -> Self {
-        match log_level {
-            LogLevel::Error => Self::Error,
-            LogLevel::Warn => Self::Warn,
-            LogLevel::Info => Self::Info,
-            LogLevel::Debug => Self::Debug,
-            LogLevel::Trace => Self::Trace,
-        }
-    }
-}
-
 fn flag_infer_long(name: &'static str) -> Arg {
     Arg::new(name).long(name)
 }
@@ -99,7 +62,10 @@ fn get_clap_command() -> ClapCommand {
     let syslog = flag_infer_long("syslog")
         .help("Log to the syslog with LEVEL")
         .value_name("LEVEL")
-        .value_parser(clap::value_parser!(LogLevel));
+        .value_parser(
+            PossibleValuesParser::new(["error", "warn", "info", "debug", "trace"])
+                .try_map(|value| value.parse::<Level>()),
+        );
     let config_with_help_message = |help: &'static str| {
         flag_infer_long("config")
             .help(help)
@@ -169,11 +135,6 @@ fn get_clap_command() -> ClapCommand {
         )
 }
 
-fn check_init_syslog(name: &str, log_level: LogLevel) {
-    let level = log::LevelFilter::from(log_level);
-    drop(syslog::init(Facility::LOG_DAEMON, level, Some(name)));
-}
-
 /// Parse commandline `args` into a `Result<Command>` to execute.
 pub fn try_parse_from(
     args: impl IntoIterator<Item = impl Into<OsString> + Clone>,
@@ -229,38 +190,18 @@ pub fn try_parse_from(
             _ => unreachable!("Subcommand is enforced by clap"),
         }),
         Some(("scheduler", matches)) => {
-            if matches.contains_id("syslog") {
-                let log_level = matches
-                    .get_one::<LogLevel>("syslog")
-                    .expect("`syslog` is required");
-                check_init_syslog("sccache-scheduler", *log_level);
-            }
-
-            let config_path = matches
+            let path = matches
                 .get_one::<PathBuf>("config")
                 .expect("`config` is required");
-            if let Some(config) = config::scheduler::from_path(config_path)? {
-                Command::Scheduler(config)
-            } else {
-                bail!("Could not load config")
-            }
+            let config = config::scheduler::from_path(path)?.context("Could not load config")?;
+            Command::Scheduler(config, matches.get_one("syslog").copied())
         }
         Some(("server", matches)) => {
-            if matches.contains_id("syslog") {
-                let log_level = matches
-                    .get_one::<LogLevel>("syslog")
-                    .expect("`syslog` is required");
-                check_init_syslog("sccache-buildserver", *log_level);
-            }
-
-            let config_path = matches
+            let path = matches
                 .get_one::<PathBuf>("config")
                 .expect("`config` is required");
-            if let Some(config) = config::server::from_path(config_path)? {
-                Command::Server(config)
-            } else {
-                bail!("Could not load config")
-            }
+            let config = config::server::from_path(path)?.context("Could not load config")?;
+            Command::Server(config, matches.get_one("syslog").copied())
         }
         _ => unreachable!("Subcommand is enforced by clap"),
     })
@@ -280,6 +221,44 @@ mod tests {
         let mut args = vec![EXE, "auth", "generate-jwt-hs256-server-token"];
         args.extend_from_slice(subcommand_args);
         args
+    }
+
+    #[test]
+    fn daemon_syslog_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for (daemon, config) in [
+            (
+                "scheduler",
+                r#"
+public_addr = "127.0.0.1:0"
+client_auth = { type = "DANGEROUSLY_INSECURE" }
+server_auth = { type = "DANGEROUSLY_INSECURE" }
+"#,
+            ),
+            (
+                "server",
+                r#"
+public_addr = "127.0.0.1:0"
+cache_dir = "/tmp"
+scheduler_url = "http://127.0.0.1:10600"
+builder = { type = "docker" }
+scheduler_auth = { type = "DANGEROUSLY_INSECURE" }
+"#,
+            ),
+        ] {
+            std::fs::write(&path, config).unwrap();
+            let args = [EXE, daemon, "--config", path.to_str().unwrap()];
+            let parse = |extra: &[&str]| {
+                try_parse_from(args.into_iter().chain(extra.iter().copied())).map(|cmd| match cmd {
+                    Command::Scheduler(_, level) | Command::Server(_, level) => level,
+                    Command::Auth(_) => unreachable!(),
+                })
+            };
+            assert_eq!(parse(&[]).unwrap(), None);
+            assert_eq!(parse(&["--syslog", "warn"]).unwrap(), Some(Level::Warn));
+            assert!(parse(&["--syslog", "off"]).is_err());
+        }
     }
 
     #[test]

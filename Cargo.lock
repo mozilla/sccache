@@ -1304,17 +1304,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hostname"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "617aaa3557aef3810a6369d0a99fac8a080891b68bd9f9812a1eeda0c0730cbd"
-dependencies = [
- "cfg-if 1.0.5",
- "libc",
- "windows-link",
-]
-
-[[package]]
 name = "http"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1852,6 +1841,15 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "logforth-syslog"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "115cdb64d8449f59187031871f962d7e0c15203db29c7df2e1cca7ef01705b0f"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "lru-slab"
@@ -3406,6 +3404,7 @@ dependencies = [
  "libmount",
  "linked-hash-map",
  "log",
+ "logforth-syslog",
  "memchr",
  "memmap2",
  "mime",
@@ -3431,7 +3430,6 @@ dependencies = [
  "shlex",
  "socket2",
  "strip-ansi-escapes",
- "syslog",
  "tar",
  "temp-env",
  "tempfile",
@@ -3855,18 +3853,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "syslog"
-version = "7.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "019f1500a13379b7d051455df397c75770de6311a7a188a699499502704d9f10"
-dependencies = [
- "hostname",
- "libc",
- "log",
- "time",
 ]
 
 [[package]]
