@@ -123,12 +123,26 @@ where
     S: SearchableArgInfo<ArgData>,
 {
     let mut args = arguments.to_vec();
+    // An option is never the input, even when it ends in the input suffix.
+    let is_option = |arg: &OsString| arg.to_string_lossy().starts_with('-');
     let input_loc = match language {
-        Language::Ptx => arguments.iter().position(is_cicc_input),
-        Language::Cubin => arguments.iter().position(is_ptxas_input),
+        Language::Ptx => arguments
+            .iter()
+            .position(|a| is_cicc_input(a) && !is_option(a)),
+        Language::Cubin => arguments
+            .iter()
+            .position(|a| is_ptxas_input(a) && !is_option(a)),
         _ => None,
     }
-    .unwrap_or(arguments.len() - input_arg_offset_from_end);
+    .or_else(|| {
+        arguments
+            .len()
+            .checked_sub(input_arg_offset_from_end)
+            .filter(|&i| arguments.get(i).is_some_and(|a| !is_option(a)))
+    });
+    let Some(input_loc) = input_loc else {
+        return CompilerArguments::CannotCache("no input file", None);
+    };
     let input = args
         .splice(input_loc..input_loc + 1, [])
         .next()
@@ -375,7 +389,7 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::compiler::ptxas;
+    use crate::compiler::{cudafe, ptxas};
 
     fn os_strings(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
@@ -436,5 +450,173 @@ mod test {
                 parsed.outputs.get("obj")
             );
         }
+    }
+
+    fn assert_no_input(result: CompilerArguments<ParsedArguments>) {
+        assert_eq!(
+            CompilerArguments::CannotCache("no input file", None),
+            result
+        );
+    }
+
+    fn assert_ok(result: CompilerArguments<ParsedArguments>) -> ParsedArguments {
+        match result {
+            CompilerArguments::Ok(parsed) => parsed,
+            other => panic!("Got unexpected parse result: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_parse_input_found_by_position() {
+        let cwd = Path::new(".");
+
+        let args = os_strings(&[
+            "--gen_c_file_name",
+            "kernel.cudafe1.cpp",
+            "--stub_file_name",
+            "kernel.cudafe1.stub.c",
+            "--gen_module_id_file",
+            "--module_id_file_name",
+            "kernel.module_id",
+            "--simt-only",
+            "my-kernel.cpp4.ii",
+        ]);
+        let parsed = assert_ok(parse_arguments(
+            &args,
+            cwd,
+            Language::CudaFE,
+            &cudafe::ARGS[..],
+            1,
+        ));
+        assert_eq!(PathBuf::from("my-kernel.cpp4.ii"), parsed.input);
+        assert_eq!(
+            os_strings(&["--gen_module_id_file", "--simt-only"]),
+            parsed.common_args
+        );
+        assert_eq!(
+            Some(&ArtifactDescriptor {
+                path: PathBuf::from(".").join("kernel.module_id"),
+                optional: false
+            }),
+            parsed.outputs.get("obj")
+        );
+
+        let args = os_strings(&[
+            "-arch=sm_80",
+            "--compile-only",
+            "my-kernel.asm",
+            "-o",
+            "kernel.cubin",
+        ]);
+        let parsed = assert_ok(parse_arguments(
+            &args,
+            cwd,
+            Language::Cubin,
+            &ptxas::ARGS[..],
+            3,
+        ));
+        assert_eq!(PathBuf::from("my-kernel.asm"), parsed.input);
+        assert_eq!(
+            os_strings(&["-arch=sm_80", "--compile-only"]),
+            parsed.common_args
+        );
+        assert_eq!(
+            Some(&ArtifactDescriptor {
+                path: PathBuf::from(".").join("kernel.cubin"),
+                optional: false
+            }),
+            parsed.outputs.get("obj")
+        );
+
+        let args = os_strings(&["kernel.ptx", "-o=kernel.cubin"]);
+        let parsed = assert_ok(parse_arguments(
+            &args,
+            cwd,
+            Language::Cubin,
+            &ptxas::ARGS[..],
+            3,
+        ));
+        assert_eq!(PathBuf::from("kernel.ptx"), parsed.input);
+        assert_eq!(
+            Some(&ArtifactDescriptor {
+                path: PathBuf::from(".").join("kernel.cubin"),
+                optional: false
+            }),
+            parsed.outputs.get("obj")
+        );
+    }
+
+    #[test]
+    fn test_parse_short_command_line_has_no_input() {
+        let cwd = Path::new(".");
+        let cicc =
+            |args: &[&str]| parse_arguments(&os_strings(args), cwd, Language::Ptx, &ARGS[..], 3);
+        let ptxas = |args: &[&str]| {
+            parse_arguments(&os_strings(args), cwd, Language::Cubin, &ptxas::ARGS[..], 3)
+        };
+        let cudafe = |args: &[&str]| {
+            parse_arguments(
+                &os_strings(args),
+                cwd,
+                Language::CudaFE,
+                &cudafe::ARGS[..],
+                1,
+            )
+        };
+
+        assert_no_input(cicc(&["-h"]));
+        assert_no_input(cicc(&[]));
+        assert_no_input(cicc(&["kernel.ii", "--version"]));
+        assert_no_input(ptxas(&["--version"]));
+        assert_no_input(ptxas(&[]));
+        assert_no_input(cudafe(&[]));
+    }
+
+    #[test]
+    fn test_parse_option_at_fallback_index_is_not_input() {
+        let args = os_strings(&["kernel", "--some-flag", "-o", "kernel.ptx"]);
+        assert_no_input(parse_arguments(
+            &args,
+            ".".as_ref(),
+            Language::Ptx,
+            &ARGS[..],
+            3,
+        ));
+
+        for arg in ["--version", "-h"] {
+            let args = os_strings(&[arg]);
+            assert_no_input(parse_arguments(
+                &args,
+                ".".as_ref(),
+                Language::CudaFE,
+                &cudafe::ARGS[..],
+                1,
+            ));
+        }
+    }
+
+    #[test]
+    fn test_parse_option_with_input_suffix_is_not_input() {
+        let args = os_strings(&["--tool.cpp1.ii", "kernel.cpp1.ii", "-o", "kernel.ptx"]);
+        let parsed = assert_ok(parse_arguments(
+            &args,
+            ".".as_ref(),
+            Language::Ptx,
+            &ARGS[..],
+            3,
+        ));
+        assert_eq!(PathBuf::from("kernel.cpp1.ii"), parsed.input);
+        assert_eq!(os_strings(&["--tool.cpp1.ii"]), parsed.common_args);
+
+        let args = os_strings(&["--tool.ptx", "kernel.ptx", "-o", "kernel.cubin"]);
+        let parsed = assert_ok(parse_arguments(
+            &args,
+            ".".as_ref(),
+            Language::Cubin,
+            &ptxas::ARGS[..],
+            3,
+        ));
+        assert_eq!(PathBuf::from("kernel.ptx"), parsed.input);
+        assert_eq!(os_strings(&["--tool.ptx"]), parsed.common_args);
     }
 }
