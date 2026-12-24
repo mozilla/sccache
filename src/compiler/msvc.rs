@@ -1755,7 +1755,7 @@ mod test {
 
     #[test]
     fn test_detect_showincludes_prefix() {
-        drop(env_logger::try_init());
+        let _ = logforth::starter_log::testing().try_install();
         let creator = new_creator();
         let runtime = single_threaded_runtime();
         let pool = runtime.handle().clone();
