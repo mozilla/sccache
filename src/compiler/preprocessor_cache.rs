@@ -43,7 +43,7 @@ use crate::{
 };
 
 use super::Language;
-use super::c::hash_arguments;
+use super::c::{filter_env_vars, hash_arguments, hashed_arguments};
 
 /// Returns true if `digest` is a lowercase BLAKE3 hex digest as produced by `Digest::finish`.
 fn is_valid_result_digest(digest: &str) -> bool {
@@ -492,12 +492,10 @@ pub fn preprocessor_cache_entry_hash_key(
         m.update(assembler_digest.as_bytes());
     }
 
-    for (var, val) in env_vars.iter() {
-        if CACHED_ENV_VARS.contains(var.as_os_str()) {
-            var.hash(&mut HashToDigest { digest: &mut m });
-            m.update(&b"="[..]);
-            val.hash(&mut HashToDigest { digest: &mut m });
-        }
+    for (var, val) in filter_env_vars(env_vars, &CACHED_ENV_VARS) {
+        var.hash(&mut HashToDigest { digest: &mut m });
+        m.update(&b"="[..]);
+        val.hash(&mut HashToDigest { digest: &mut m });
     }
 
     // Hash the input file otherwise:
@@ -540,6 +538,7 @@ pub fn preprocessor_cache_entry_hash_key(
   format_version = {FORMAT_VERSION}
   language = {language:?}
   multiarch = {multiarch}
+  git_root = {git_root}
   arguments = {:?}
   extra_hashes = {extra_hashes:?}
   assembler_digest = {assembler_digest:?}
@@ -547,11 +546,8 @@ pub fn preprocessor_cache_entry_hash_key(
   input_file (basedir-stripped, encoded) = {:?}
   input_file content digest = {digest}
   final key = {key}",
-        super::c::hashed_arguments(arguments, basedirs),
-        env_vars
-            .iter()
-            .filter(|(var, _)| CACHED_ENV_VARS.contains(var.as_os_str()))
-            .collect::<Vec<_>>(),
+        hashed_arguments(arguments, basedirs),
+        filter_env_vars(env_vars, &CACHED_ENV_VARS).collect::<Vec<_>>(),
         String::from_utf8_lossy(&buf_to_hash),
     );
     Ok(Some(key))

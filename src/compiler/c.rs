@@ -1674,6 +1674,17 @@ static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
     .collect()
 });
 
+/// The variables of `env_vars` whose name is in `cached`. The object key and the
+/// preprocessor cache key each have their own list.
+pub fn filter_env_vars<'a>(
+    env_vars: &'a [(OsString, OsString)],
+    cached: &'a HashSet<&'static OsStr>,
+) -> impl Iterator<Item = &'a (OsString, OsString)> {
+    env_vars
+        .iter()
+        .filter(move |(var, _)| cached.contains(var.as_os_str()))
+}
+
 /// The arguments as [`hash_arguments`] hashes them, with the basedirs stripped,
 /// for the `hash_key` trace.
 pub fn hashed_arguments(arguments: &[OsString], basedirs: &[Vec<u8>]) -> Vec<String> {
@@ -1830,12 +1841,10 @@ impl<'a> HashKeyParams<'a> {
             input_file_name.hash(&mut HashToDigest { digest: &mut m });
         }
 
-        for (var, val) in self.env_vars.iter() {
-            if CACHED_ENV_VARS.contains(var.as_os_str()) {
-                var.hash(&mut HashToDigest { digest: &mut m });
-                m.update(&b"="[..]);
-                val.hash(&mut HashToDigest { digest: &mut m });
-            }
+        for (var, val) in filter_env_vars(self.env_vars, &CACHED_ENV_VARS) {
+            var.hash(&mut HashToDigest { digest: &mut m });
+            m.update(&b"="[..]);
+            val.hash(&mut HashToDigest { digest: &mut m });
         }
 
         // Strip basedirs from preprocessor output if configured
@@ -1866,10 +1875,7 @@ impl<'a> HashKeyParams<'a> {
             hashed_arguments(self.arguments, self.basedirs),
             self.extra_hashes,
             self.assembler_digest,
-            self.env_vars
-                .iter()
-                .filter(|(var, _)| CACHED_ENV_VARS.contains(var.as_os_str()))
-                .collect::<Vec<_>>(),
+            filter_env_vars(self.env_vars, &CACHED_ENV_VARS).collect::<Vec<_>>(),
             preprocessor_output_to_hash.len(),
             {
                 let mut d = Digest::new();
