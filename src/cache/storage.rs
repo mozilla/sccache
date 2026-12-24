@@ -176,6 +176,24 @@ pub trait Storage: CacheStorage + PreprocessorCacheStorage {}
 
 impl<T: CacheStorage + PreprocessorCacheStorage> Storage for T {}
 
+#[cfg(any_cache_remote)]
+const DEFAULT_CACHE_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a cache write may take, from `SCCACHE_CACHE_WRITE_TIMEOUT_SECS`.
+#[cfg(any_cache_remote)]
+fn cache_write_timeout() -> Duration {
+    let value = std::env::var("SCCACHE_CACHE_WRITE_TIMEOUT_SECS").unwrap_or_default();
+    match value.trim().parse() {
+        Ok(secs) if secs > 0 => Duration::from_secs(secs),
+        _ => {
+            if !value.trim().is_empty() {
+                warn!("Ignoring invalid SCCACHE_CACHE_WRITE_TIMEOUT_SECS value {value:?}");
+            }
+            DEFAULT_CACHE_WRITE_TIMEOUT
+        }
+    }
+}
+
 /// Wrapper for opendal::Operator that adds basedirs support
 #[cfg(any_cache_remote)]
 pub struct RemoteStorage {
@@ -183,22 +201,79 @@ pub struct RemoteStorage {
     basedirs: Vec<Vec<u8>>,
     rw_mode: CacheMode,
     skip_cache_check: bool,
+    read_timeout: Duration,
+    write_timeout: Duration,
+    memcached_writes: Option<std::sync::Arc<tokio::sync::Semaphore>>,
 }
 
 #[cfg(any_cache_remote)]
 impl RemoteStorage {
     pub fn new(operator: opendal::Operator, basedirs: Vec<Vec<u8>>, rw_mode: CacheMode) -> Self {
+        // Stalled memcached writes are never cancelled, so cap how many can pile up.
+        let memcached_writes = (operator.info().scheme() == "memcached")
+            .then(|| std::sync::Arc::new(tokio::sync::Semaphore::new(64)));
         Self {
+            memcached_writes,
             operator,
             basedirs,
             rw_mode,
             skip_cache_check: false,
+            read_timeout: crate::compiler::cache_read_timeout(),
+            write_timeout: cache_write_timeout(),
         }
     }
 
     pub fn with_skip_cache_check(mut self, skip_cache_check: bool) -> Self {
         self.skip_cache_check = skip_cache_check;
         self
+    }
+
+    /// Writes to the backend, giving up after the write timeout so that one
+    /// which stops answering can't hang the build.
+    async fn write(
+        &self,
+        path: &str,
+        data: impl Into<opendal::Buffer> + Send + 'static,
+    ) -> opendal::Result<()> {
+        use opendal::{Error, ErrorKind};
+
+        let timed_out = || {
+            Error::new(
+                ErrorKind::Unexpected,
+                format!("write timed out after {:?}", self.write_timeout),
+            )
+        };
+        let deadline = tokio::time::Instant::now() + self.write_timeout;
+        let slot = match &self.memcached_writes {
+            Some(slots) => Some(
+                tokio::time::timeout_at(deadline, slots.clone().acquire_owned())
+                    .await
+                    .map_err(|_| timed_out())?
+                    .expect("semaphore is never closed"),
+            ),
+            None => None,
+        };
+
+        let operator = self.operator.clone();
+        let path = path.to_owned();
+        let mut write = tokio::spawn(async move {
+            let _slot = slot;
+            operator.write(&path, data).await
+        });
+
+        match tokio::time::timeout_at(deadline, &mut write).await {
+            Ok(Ok(result)) => result.map(|_| ()),
+            Ok(Err(e)) => Err(Error::new(ErrorKind::Unexpected, "write task failed").set_source(e)),
+            Err(_) => {
+                // memcached puts a cancelled request's connection back in the pool
+                // with the reply unread, and the next request would take that reply
+                // for its own, so leave its writes running.
+                if self.memcached_writes.is_none() {
+                    write.abort();
+                }
+                Err(timed_out())
+            }
+        }
     }
 }
 
@@ -276,7 +351,15 @@ impl CacheStorage for RemoteStorage {
         let path = ".sccache_check";
 
         // Read is required, return error directly if we can't read .
-        match self.operator.read(path).await {
+        let read = tokio::time::timeout(self.read_timeout, self.operator.read(path))
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "cache storage read check timed out after {:?}",
+                    self.read_timeout
+                )
+            })?;
+        match read {
             Ok(_) => (),
             // Read not exist file with not found is ok.
             Err(err) if err.kind() == ErrorKind::NotFound => (),
@@ -302,7 +385,7 @@ impl CacheStorage for RemoteStorage {
             return Ok(mode);
         }
 
-        let mode = decode_remote_write_check(self.operator.write(path, "Hello, World!").await);
+        let mode = decode_remote_write_check(self.write(path, "Hello, World!").await);
 
         debug!("storage check result: {mode:?}");
 
@@ -380,7 +463,7 @@ impl CacheStorage for RemoteStorage {
             bail!("storage is read-only");
         }
 
-        self.operator.write(&normalize_key(key), data).await?;
+        self.write(&normalize_key(key), data).await?;
 
         Ok(start.elapsed())
     }
@@ -398,6 +481,123 @@ mod test {
     mod remote_storage {
         use super::*;
         use opendal::{Error, ErrorKind};
+
+        /// A write to a server which accepts connections and never answers must fail.
+        #[cfg(all(feature = "memcached", feature = "webdav"))]
+        #[tokio::test]
+        async fn write_to_stalled_server_times_out() {
+            use crate::cache::memcached::MemcachedCache;
+            use crate::cache::webdav::WebdavCache;
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let mut connections = Vec::new();
+                loop {
+                    connections.push(listener.accept().await.unwrap());
+                }
+            });
+
+            let operators = [
+                MemcachedCache::build(&format!("tcp://{address}"), None, None, "", 0).unwrap(),
+                WebdavCache::build(&format!("http://{address}"), "", None, None, None, false)
+                    .unwrap(),
+            ];
+
+            for operator in operators {
+                let scheme = operator.info().scheme();
+                let mut storage = RemoteStorage::new(operator, vec![], CacheMode::ReadWrite);
+                storage.write_timeout = Duration::from_millis(100);
+                assert_eq!(storage.memcached_writes.is_some(), scheme == "memcached");
+                if storage.memcached_writes.is_some() {
+                    // The first write never finishes, so the second gets no slot.
+                    storage.memcached_writes =
+                        Some(std::sync::Arc::new(tokio::sync::Semaphore::new(1)));
+                }
+
+                for _ in 0..2 {
+                    let error = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        storage.put_raw("key", Bytes::from_static(b"value")),
+                    )
+                    .await
+                    .unwrap_or_else(|_| panic!("{scheme} write did not time out"))
+                    .unwrap_err();
+                    assert!(
+                        error.to_string().contains("write timed out"),
+                        "{scheme}: {error}"
+                    );
+                }
+            }
+
+            server.abort();
+        }
+
+        /// The startup check must give up on a server which never answers its read.
+        #[cfg(feature = "webdav")]
+        #[tokio::test]
+        async fn check_fails_when_read_stalls() {
+            use crate::cache::webdav::WebdavCache;
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let mut connections = Vec::new();
+                loop {
+                    connections.push(listener.accept().await.unwrap());
+                }
+            });
+
+            let operator = WebdavCache::build(&endpoint, "", None, None, None, true).unwrap();
+            let mut storage = RemoteStorage::new(operator, vec![], CacheMode::ReadWrite);
+            storage.read_timeout = Duration::from_millis(100);
+
+            let error = tokio::time::timeout(Duration::from_secs(5), storage.check())
+                .await
+                .expect("check did not time out")
+                .unwrap_err();
+            assert!(error.to_string().contains("timed out"), "{error}");
+
+            server.abort();
+        }
+
+        /// A server which answers reads but not writes leaves the cache read-only.
+        #[cfg(feature = "webdav")]
+        #[tokio::test]
+        async fn check_is_read_only_when_write_stalls() {
+            use crate::cache::webdav::WebdavCache;
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    tokio::spawn(async move {
+                        let mut request = [0; 4096];
+                        while let Ok(length @ 1..) = stream.read(&mut request).await {
+                            if request[..length].starts_with(b"GET ") {
+                                let response =
+                                    b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
+                                stream.write_all(response).await.unwrap();
+                            }
+                        }
+                    });
+                }
+            });
+
+            let operator = WebdavCache::build(&endpoint, "", None, None, None, true).unwrap();
+            let mut storage = RemoteStorage::new(operator, vec![], CacheMode::ReadWrite);
+            storage.write_timeout = Duration::from_millis(100);
+
+            let mode = tokio::time::timeout(Duration::from_secs(5), storage.check())
+                .await
+                .expect("check did not time out")
+                .unwrap();
+            assert_eq!(mode, CacheMode::ReadOnly);
+
+            server.abort();
+        }
 
         #[test]
         fn get_returns_miss_for_not_found() {
