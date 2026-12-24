@@ -750,6 +750,66 @@ impl CacheConfigs {
             self.multilevel = multilevel;
         }
     }
+
+    fn apply_env_access_overrides(&mut self) -> Result<()> {
+        let CacheConfigs {
+            azure,
+            disk: _,
+            gcs,
+            gha,
+            memcached,
+            redis,
+            s3,
+            webdav,
+            oss,
+            cos,
+            multilevel: _,
+        } = self;
+
+        if let Some(s3) = s3
+            && let Some(no_credentials) = bool_from_env_var("SCCACHE_S3_NO_CREDENTIALS")?
+        {
+            s3.no_credentials = no_credentials;
+        }
+        if let Some(oss) = oss
+            && let Some(no_credentials) = bool_from_env_var("SCCACHE_OSS_NO_CREDENTIALS")?
+        {
+            oss.no_credentials = no_credentials;
+        }
+
+        let rw_modes = [
+            (
+                "SCCACHE_AZURE_RW_MODE",
+                azure.as_mut().map(|c| &mut c.rw_mode),
+            ),
+            ("SCCACHE_GCS_RW_MODE", gcs.as_mut().map(|c| &mut c.rw_mode)),
+            ("SCCACHE_GHA_RW_MODE", gha.as_mut().map(|c| &mut c.rw_mode)),
+            (
+                "SCCACHE_MEMCACHED_RW_MODE",
+                memcached.as_mut().map(|c| &mut c.rw_mode),
+            ),
+            (
+                "SCCACHE_REDIS_RW_MODE",
+                redis.as_mut().map(|c| &mut c.rw_mode),
+            ),
+            ("SCCACHE_S3_RW_MODE", s3.as_mut().map(|c| &mut c.rw_mode)),
+            (
+                "SCCACHE_WEBDAV_RW_MODE",
+                webdav.as_mut().map(|c| &mut c.rw_mode),
+            ),
+            ("SCCACHE_OSS_RW_MODE", oss.as_mut().map(|c| &mut c.rw_mode)),
+            ("SCCACHE_COS_RW_MODE", cos.as_mut().map(|c| &mut c.rw_mode)),
+        ];
+        for (env_var_name, rw_mode) in rw_modes {
+            if let Some(rw_mode) = rw_mode
+                && let Some(env_rw_mode) = cache_mode_from_env_var(env_var_name)
+            {
+                *rw_mode = env_rw_mode;
+            }
+        }
+
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1476,9 +1536,10 @@ impl Config {
         let skip_cache_check = skip_cache_check_from_env()?;
 
         let file_conf_path = config_file("SCCACHE_CONF", "config");
-        let file_conf = try_read_config_file(&file_conf_path)
+        let mut file_conf: FileConfig = try_read_config_file(&file_conf_path)
             .context("Failed to load config file")?
             .unwrap_or_default();
+        file_conf.cache.apply_env_access_overrides()?;
 
         let mut config = Self::from_env_and_file_configs(env_conf, file_conf)?;
         config.skip_cache_check = skip_cache_check;
@@ -3825,4 +3886,111 @@ fn test_cache_type_by_name_matches_features() {
             }
         }
     }
+}
+
+#[test]
+#[serial(config_from_env)]
+fn test_env_overrides_file_remote_cache_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config");
+    std::fs::write(
+        &path,
+        r#"
+[cache.azure]
+container = "file"
+key_prefix = ""
+
+[cache.gcs]
+bucket = "file"
+key_prefix = ""
+rw_mode = "READ_WRITE"
+
+[cache.gha]
+enabled = true
+version = "file"
+
+[cache.memcached]
+url = "file"
+
+[cache.redis]
+endpoint = "file"
+
+[cache.s3]
+bucket = "file"
+no_credentials = false
+
+[cache.webdav]
+endpoint = "file"
+
+[cache.oss]
+bucket = "file"
+no_credentials = false
+
+[cache.cos]
+bucket = "file"
+"#,
+    )
+    .unwrap();
+
+    let load = |rw_mode: Option<&str>, no_credentials: Option<&str>| {
+        let caches = temp_env::with_vars(
+            [
+                ("SCCACHE_CONF", path.to_str()),
+                ("SCCACHE_AZURE_RW_MODE", rw_mode),
+                ("SCCACHE_GCS_RW_MODE", rw_mode),
+                ("SCCACHE_GHA_RW_MODE", rw_mode),
+                ("SCCACHE_MEMCACHED_RW_MODE", rw_mode),
+                ("SCCACHE_REDIS_RW_MODE", rw_mode),
+                ("SCCACHE_S3_RW_MODE", rw_mode),
+                ("SCCACHE_WEBDAV_RW_MODE", rw_mode),
+                ("SCCACHE_OSS_RW_MODE", rw_mode),
+                ("SCCACHE_COS_RW_MODE", rw_mode),
+                ("SCCACHE_S3_NO_CREDENTIALS", no_credentials),
+                ("SCCACHE_OSS_NO_CREDENTIALS", no_credentials),
+            ],
+            || Config::load().unwrap().cache_configs,
+        );
+        let s3 = caches.s3.unwrap();
+        let oss = caches.oss.unwrap();
+        (
+            [
+                ("azure", caches.azure.unwrap().rw_mode),
+                ("gcs", caches.gcs.unwrap().rw_mode),
+                ("gha", caches.gha.unwrap().rw_mode),
+                ("memcached", caches.memcached.unwrap().rw_mode),
+                ("redis", caches.redis.unwrap().rw_mode),
+                ("s3", s3.rw_mode),
+                ("webdav", caches.webdav.unwrap().rw_mode),
+                ("oss", oss.rw_mode),
+                ("cos", caches.cos.unwrap().rw_mode),
+            ],
+            [("s3", s3.no_credentials), ("oss", oss.no_credentials)],
+        )
+    };
+    let expected = |rw_mode: CacheModeConfig, no_credentials: bool| {
+        (
+            [
+                "azure",
+                "gcs",
+                "gha",
+                "memcached",
+                "redis",
+                "s3",
+                "webdav",
+                "oss",
+                "cos",
+            ]
+            .map(|name| (name, rw_mode)),
+            ["s3", "oss"].map(|name| (name, no_credentials)),
+        )
+    };
+
+    assert_eq!(
+        load(None, None),
+        expected(CacheModeConfig::ReadWrite, false)
+    );
+    assert_eq!(
+        load(Some("READ_ONLY"), Some("true")),
+        expected(CacheModeConfig::ReadOnly, true)
+    );
 }
