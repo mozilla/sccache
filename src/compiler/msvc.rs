@@ -883,7 +883,7 @@ pub fn parse_arguments(
             false,
         ),
     ] {
-        let it = gcc::ExpandIncludeFile::new(cwd, args);
+        let it = gcc::ExpandIncludeFile::new(cwd, args, gcc::RspQuoting::Posix);
         let mut follows_plugin_arg = false;
         for arg in ArgsIter::new(it, (&gcc::ARGS[..], &clang::ARGS[..])) {
             let arg = try_or_cannot_cache!(arg, "argument parse");
@@ -1513,16 +1513,23 @@ struct ExpandIncludeFile<'a> {
     stack: Vec<OsString>,
     /// clang-cl reads response files as UTF-8, where cl.exe uses the code page.
     is_clang: bool,
+    rsp_quoting: gcc::RspQuoting,
 }
 
 impl<'a> ExpandIncludeFile<'a> {
     pub fn new(cwd: &'a Path, args: &[OsString], is_clang: bool) -> Self {
+        let rsp_quoting = if is_clang {
+            gcc::RspQuoting::from_clang_args(args, gcc::RspQuoting::Windows)
+        } else {
+            gcc::RspQuoting::Windows
+        };
         ExpandIncludeFile {
             // Reverse the provided iterator so we can pop from end to visit in the original order.
             args: args.iter().rev().map(|a| a.to_owned()).collect(),
             stack: Vec::new(),
             cwd,
             is_clang,
+            rsp_quoting,
         }
     }
 }
@@ -1561,11 +1568,9 @@ impl Iterator for ExpandIncludeFile<'_> {
             trace!("Expanded response file {:?} to {:?}", file_path, content);
 
             // Parse the response file contents, taking into account quote-wrapped strings and new-line separators.
-            // Special implementation to account for MSVC response file format.
-            let resp_file_args = SplitMsvcResponseFileArgs::from(&content).collect::<Vec<_>>();
+            let resp_file_args = self.rsp_quoting.split(&content);
             // Pump arguments back to the stack, in reverse order so we can `Vec::pop` and visit in original front-to-back order.
-            let rev_args = resp_file_args.iter().rev().map(|s| s.into());
-            self.stack.extend(rev_args);
+            self.stack.extend(resp_file_args.into_iter().rev());
         }
     }
 }
@@ -1732,6 +1737,14 @@ impl Iterator for SplitMsvcResponseFileArgs<'_> {
 
         Some(arg)
     }
+}
+
+pub fn split_msvc_response_file_args(contents: &str) -> Vec<OsString> {
+    SplitMsvcResponseFileArgs {
+        file_content: contents,
+    }
+    .map(OsString::from)
+    .collect()
 }
 
 #[cfg(test)]
@@ -2201,6 +2214,31 @@ mod test {
             CompilerArguments::CannotCache("@", None),
             parse_arguments_clang(args)
         );
+    }
+
+    #[test]
+    fn parse_clang_response_file_rsp_quoting() {
+        let dir = tempfile::tempdir().unwrap();
+        let rsp = dir.path().join("args.rsp");
+        std::fs::write(&rsp, r"-DP=a\b").unwrap();
+        for (flags, expected) in [
+            (ovec![], r"-DP=a\b"),
+            (ovec!["--rsp-quoting=posix"], "-DP=ab"),
+            (
+                ovec!["--rsp-quoting=posix", "--rsp-quoting=windows"],
+                r"-DP=a\b",
+            ),
+        ] {
+            let mut args = ovec!["-c", "foo.c", "-Fofoo.obj"];
+            args.push(OsString::from(format!("@{}", rsp.display())));
+            args.extend(flags.clone());
+            let parsed = match parse_arguments_clang(args) {
+                CompilerArguments::Ok(args) => args,
+                o => panic!("Got unexpected parse result: {:?}", o),
+            };
+            assert_eq!(ovec![expected], parsed.preprocessor_args, "{flags:?}");
+            assert_eq!(flags, parsed.common_args);
+        }
     }
 
     #[test]
