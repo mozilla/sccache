@@ -1380,6 +1380,9 @@ fn config_from_env() -> Result<EnvConfig> {
     let error_log_max_size = size_from_env_var("SCCACHE_ERROR_LOG_MAX_SIZE")?;
     let server_startup_timeout_ms =
         number_from_env_var("SCCACHE_SERVER_STARTUP_TIMEOUT_MS").transpose()?;
+    if server_startup_timeout_ms == Some(0) {
+        bail!("SCCACHE_SERVER_STARTUP_TIMEOUT_MS must be greater than 0");
+    }
 
     Ok(EnvConfig {
         cache,
@@ -2080,7 +2083,7 @@ fn test_server_startup_timeout_from_env() {
         assert_eq!(env_conf.server_startup_timeout_ms, expected);
     }
 
-    for value in ["invalid", "-1", "18446744073709551616"] {
+    for value in ["0", "invalid", "-1", "18446744073709551616"] {
         let err = parse_with_timeout(Some(value)).unwrap_err().to_string();
         assert!(err.contains(VAR), "{value:?}: {err}");
     }
@@ -2092,6 +2095,8 @@ fn config_server_startup_timeout_overrides() {
         (Some(30_000), None, Some(30_000)),
         (Some(30_000), Some(5_000), Some(30_000)),
         (None, Some(5_000), Some(5_000)),
+        // Only the environment variable rejects 0.
+        (None, Some(0), Some(0)),
         (None, None, None),
     ] {
         let config = Config::from_env_and_file_configs(
