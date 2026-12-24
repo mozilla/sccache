@@ -557,6 +557,9 @@ where
                 && let Some(preprocessor_cache_entry) =
                     read_preprocessor_cache_entry(&mut seekable, preprocessor_key, out_pretty)
             {
+                storage
+                    .recall_file_digests(&preprocessor_cache_entry, entry_root.as_deref())
+                    .await;
                 let hit = preprocessor_cache_entry
                     .lookup_result_digest(preprocessor_cache_mode_config, entry_root.as_deref());
 

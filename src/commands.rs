@@ -897,7 +897,11 @@ where
     let delta: ServerStats = runtime.block_on(service.take_stats());
     let file_digests = crate::compiler::preprocessor_cache::take_computed_file_digests();
     if let Ok(mut conn) = conn_arc.lock() {
-        let _ = conn.request(Request::RecordStats(Box::new(delta), file_digests));
+        let _ = conn.request(Request::RecordStats(Box::new(delta)));
+        // Last, since an older daemon hangs up on a request it does not know.
+        if !file_digests.is_empty() {
+            let _ = conn.request(Request::StoreFileDigests(file_digests));
+        }
     }
     Ok(exit_code)
 }

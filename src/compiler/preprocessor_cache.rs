@@ -30,10 +30,6 @@ use std::{
     time::SystemTime,
 };
 
-// Only the Unix digest cache records which digests a process computed.
-#[cfg(unix)]
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use anyhow::Context;
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
@@ -116,15 +112,16 @@ impl ValidFor {
 }
 
 impl PreprocessorCacheEntry {
-    /// The files included by any of the results, without duplicates.
-    pub fn include_paths(&self) -> Vec<PathBuf> {
-        let paths: HashSet<PathBuf> = self
+    /// The files included by any of the results, without duplicates, where they
+    /// live for a compilation in `tree_root`.
+    pub fn include_paths(&self, tree_root: Option<&Path>) -> Vec<PathBuf> {
+        let paths: HashSet<Cow<'_, Path>> = self
             .results
             .values()
-            .flatten()
-            .map(|include| PathBuf::from(&include.path))
+            .flat_map(|result| &result.includes)
+            .filter_map(|include| include.path_in(tree_root))
             .collect();
-        paths.into_iter().collect()
+        paths.into_iter().map(Cow::into_owned).collect()
     }
 
     pub fn new() -> Self {
@@ -592,32 +589,20 @@ pub struct CachedFileDigest {
 /// otherwise start with nothing remembered and re-read every header of a
 /// preprocessor cache entry to check it.
 pub fn remembered_file_digests(paths: &[PathBuf]) -> Vec<(PathBuf, CachedFileDigest)> {
-    #[cfg(unix)]
-    {
-        digest_cache::export(paths)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = paths;
-        Vec::new()
-    }
+    digest_cache::export(paths)
 }
 
 /// Remember digests computed by another process. Each is still checked
 /// against the file's stat before it is used.
 pub fn remember_file_digests(entries: Vec<(PathBuf, CachedFileDigest)>) {
-    #[cfg(unix)]
     digest_cache::import(entries);
-    #[cfg(not(unix))]
-    let _ = entries;
 }
 
 /// Start recording the digests this process computes, for
 /// [`take_computed_file_digests`]. Only a client-side CLI process does: the
 /// daemon would record them forever.
 pub fn record_computed_file_digests() {
-    #[cfg(unix)]
-    digest_cache::RECORD_COMPUTED.store(true, Ordering::Relaxed);
+    digest_cache::record_computed();
 }
 
 /// A digest of `path` computed as if the file had settled, for tests that hand
@@ -635,12 +620,23 @@ pub(crate) fn file_digest_for_test(path: &Path) -> (PathBuf, CachedFileDigest) {
 /// The digests this process computed itself since the last call, for a CLI
 /// process in client-side mode to hand back to the daemon.
 pub fn take_computed_file_digests() -> Vec<(PathBuf, CachedFileDigest)> {
-    #[cfg(unix)]
-    {
-        digest_cache::take_computed()
+    digest_cache::take_computed()
+}
+
+/// Remembers nothing, see [`file_digest`].
+#[cfg(not(unix))]
+mod digest_cache {
+    use super::*;
+
+    pub(super) fn export(_paths: &[PathBuf]) -> Vec<(PathBuf, CachedFileDigest)> {
+        Vec::new()
     }
-    #[cfg(not(unix))]
-    {
+
+    pub(super) fn import(_entries: Vec<(PathBuf, CachedFileDigest)>) {}
+
+    pub(super) fn record_computed() {}
+
+    pub(super) fn take_computed() -> Vec<(PathBuf, CachedFileDigest)> {
         Vec::new()
     }
 }
@@ -651,6 +647,7 @@ mod digest_cache {
     use std::collections::HashMap;
     use std::os::unix::fs::MetadataExt;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     /// Digests of the files hashed for the preprocessor cache, so that a
@@ -686,6 +683,10 @@ mod digest_cache {
         for (path, cached) in entries {
             insert(path, cached);
         }
+    }
+
+    pub(super) fn record_computed() {
+        RECORD_COMPUTED.store(true, Ordering::Relaxed);
     }
 
     pub(super) fn take_computed() -> Vec<(PathBuf, CachedFileDigest)> {
@@ -1028,7 +1029,7 @@ mod test {
     use crate::util::{HASH_BUFFER_SIZE, MAX_TIME_MACRO_HAYSTACK_LEN};
 
     #[cfg(unix)]
-    use super::digest_cache::{FILE_DIGESTS, file_digest_at};
+    use super::digest_cache::{FILE_DIGESTS, RECORD_COMPUTED, file_digest_at};
     use super::*;
     #[cfg(unix)]
     use std::time::Duration;
@@ -1332,6 +1333,12 @@ mod test {
         let basedirs = vec![basedir_bytes(&tree_a), basedir_bytes(&tree_b)];
 
         let entry = entry_with_header(&tree_a.join("inc").join("cfg.h"), &basedirs, Some(&tree_a));
+
+        assert_eq!(
+            entry.include_paths(Some(&tree_b)),
+            [tree_b.join("inc").join("cfg.h")]
+        );
+        assert!(entry.include_paths(None).is_empty());
 
         assert!(hits(&entry, Some(&tree_a)));
         assert!(!hits(&entry, Some(&tree_b)), "treeb has a different cfg.h");
@@ -1845,6 +1852,27 @@ mod test {
         assert!(new_finder.found_time() && !new_finder.found_date());
     }
 
+    /// Records computed digests until dropped: only client-side invocations do,
+    /// so a failed assert must not leave it on for the other tests.
+    #[cfg(unix)]
+    struct RecordComputedGuard;
+
+    #[cfg(unix)]
+    impl RecordComputedGuard {
+        fn new() -> Self {
+            record_computed_file_digests();
+            Self
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for RecordComputedGuard {
+        fn drop(&mut self) {
+            RECORD_COMPUTED.store(false, std::sync::atomic::Ordering::Relaxed);
+            take_computed_file_digests();
+        }
+    }
+
     #[test]
     #[cfg(unix)]
     fn test_file_digests_handed_to_another_process() {
@@ -1853,7 +1881,7 @@ mod test {
         std::fs::write(&path, b"int handed;\n").unwrap();
         let later = SystemTime::now() + Duration::from_secs(60);
 
-        record_computed_file_digests();
+        let _recording = RecordComputedGuard::new();
         let (digest, _) = file_digest_at(&path, None, later).unwrap();
         let computed = take_computed_file_digests();
         let entry = computed
@@ -1882,10 +1910,6 @@ mod test {
         // A digest handed over is still checked against the file.
         rewrite_with_new_ctime(&path, b"int change;\n");
         assert_ne!(file_digest_at(&path, None, later).unwrap().0, digest);
-
-        // Only client-side invocations record; leave the other tests unaffected.
-        super::digest_cache::RECORD_COMPUTED.store(false, Ordering::Relaxed);
-        take_computed_file_digests();
     }
 
     #[test]

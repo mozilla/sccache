@@ -35,9 +35,15 @@ pub enum Request {
     StorageGetPreprocessorEntry { key: String },
     /// Store or overwrite the preprocessor cache entry for `key`.
     StoragePutPreprocessorEntry { key: String, entry_bytes: Vec<u8> },
-    /// Merge per-invocation stats into the daemon's running totals, and
-    /// remember the file digests the client computed.
-    RecordStats(Box<ServerStats>, Vec<(PathBuf, CachedFileDigest)>),
+    /// Merge per-invocation stats into the daemon's running totals.
+    RecordStats(Box<ServerStats>),
+
+    // Append new variants to preserve bincode's existing request discriminants.
+    /// Get the digests the daemon remembers for these files. The client still
+    /// checks those against the files.
+    FileDigests(Vec<PathBuf>),
+    /// Remember the file digests the client computed.
+    StoreFileDigests(Vec<(PathBuf, CachedFileDigest)>),
 }
 
 /// A server response.
@@ -66,7 +72,7 @@ pub enum Response {
     /// Response for `Request::StoragePutRaw`.
     StoragePutRaw(Result<(), String>),
     /// Response for `Request::StorageGetPreprocessorEntry`.
-    StorageGetPreprocessorEntry(Result<Option<PreprocessorEntryReply>, String>),
+    StorageGetPreprocessorEntry(Result<Option<Vec<u8>>, String>),
     /// Response for `Request::StoragePutPreprocessorEntry`.
     StoragePutPreprocessorEntry(Result<(), String>),
     /// Response for `Request::RecordStats`.
@@ -83,14 +89,10 @@ pub enum Response {
     // Append new variants to preserve bincode's existing response discriminants.
     /// A failed `StorageGetPath` or `StorageGetRaw` lookup.
     StorageReadError(String),
-}
-
-/// A preprocessor cache entry, with the digests the daemon remembers for the
-/// files it includes. The client still checks those against the files.
-#[derive(Serialize, Deserialize, Debug)]
-pub struct PreprocessorEntryReply {
-    pub entry_bytes: Vec<u8>,
-    pub file_digests: Vec<(PathBuf, CachedFileDigest)>,
+    /// Response for `Request::FileDigests`, without the files that have none.
+    FileDigests(Vec<(PathBuf, CachedFileDigest)>),
+    /// Response for `Request::StoreFileDigests`.
+    StoreFileDigests,
 }
 
 /// Possible responses from the server for a `Compile` request.
@@ -219,6 +221,18 @@ mod tests {
         assert_eq!(error, "backend read failed");
     }
 
+    #[test]
+    fn storage_preprocessor_replies_preserve_legacy_outcomes() {
+        for expected in [Ok(None), Ok(Some(vec![1, 2, 3])), Err("e".to_owned())] {
+            let old = bincode::serialize(&LegacyResponse::StorageGetPreprocessorEntry(
+                expected.clone(),
+            ))
+            .unwrap();
+            let new = bincode::serialize(&Response::StorageGetPreprocessorEntry(expected)).unwrap();
+            assert_eq!(old, new);
+        }
+    }
+
     fn variant_index<T: Serialize>(value: &T) -> u32 {
         let bytes = bincode::serialize(value).unwrap();
         u32::from_le_bytes(bytes[..4].try_into().unwrap())
@@ -231,13 +245,14 @@ mod tests {
         assert_eq!(variant_index(&Request::ZeroStats), 0);
         assert_eq!(variant_index(&Request::Shutdown), 3);
         assert_eq!(variant_index(&Request::StorageHandshake), 5);
-        assert_eq!(
-            variant_index(&Request::RecordStats(Box::default(), vec![])),
-            11
-        );
+        assert_eq!(variant_index(&Request::RecordStats(Box::default())), 11);
+        assert_eq!(variant_index(&Request::FileDigests(vec![])), 12);
+        assert_eq!(variant_index(&Request::StoreFileDigests(vec![])), 13);
         assert_eq!(variant_index(&Response::ZeroStats), 1);
         assert_eq!(variant_index(&Response::StoragePutRaw(Ok(()))), 9);
         assert_eq!(variant_index(&Response::RecordStats), 12);
         assert_eq!(variant_index(&Response::ArtifactNotification(vec![])), 13);
+        assert_eq!(variant_index(&Response::FileDigests(vec![])), 15);
+        assert_eq!(variant_index(&Response::StoreFileDigests), 16);
     }
 }
