@@ -931,8 +931,8 @@ fn record_stats(conn: &Mutex<ServerConnection>, delta: ServerStats) {
 
     // Don't start a daemon just to record stats: if none is running, there are
     // no totals left to merge into.
-    let retried = connect_to_server(&get_addr())
-        .map_err(anyhow::Error::from)
+    let retried = get_addr()
+        .and_then(|addr| Ok(connect_to_server(&addr)?))
         .and_then(|mut conn| attempt(&mut conn, delta));
     if let Err(e) = retried {
         warn!("stats for this compile were not recorded: {e:#}");
