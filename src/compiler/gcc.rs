@@ -16,7 +16,7 @@ use crate::compiler::args::*;
 use crate::compiler::c::{ArtifactDescriptor, CCompilerImpl, CCompilerKind, ParsedArguments};
 use crate::compiler::{
     CCompileCommand, Cacheable, ColorMode, CompileCommand, CompilerArguments, Language,
-    SingleCompileCommand, clang,
+    SingleCompileCommand, clang, msvc,
 };
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::{OsStrExt, run_input_output};
@@ -386,9 +386,15 @@ where
     let mut thinlto_index = false;
     let dont_cache_multiarch = env::var("SCCACHE_CACHE_MULTIARCH").is_err();
 
+    let rsp_quoting = if kind == CCompilerKind::Clang {
+        RspQuoting::from_clang_args(arguments, RspQuoting::Posix)
+    } else {
+        RspQuoting::Posix
+    };
+
     // Custom iterator to expand `@` arguments which stand for reading a file
     // and interpreting it as a list of more arguments.
-    let it = ExpandIncludeFile::new(cwd, arguments);
+    let it = ExpandIncludeFile::new(cwd, arguments, rsp_quoting);
 
     let mut too_hard_for_preprocessor_cache_mode = None;
 
@@ -638,7 +644,7 @@ where
         }
     }
 
-    let xclang_it = ExpandIncludeFile::new(cwd, &xclangs);
+    let xclang_it = ExpandIncludeFile::new(cwd, &xclangs, RspQuoting::Posix);
     let mut follows_plugin_arg = false;
     for arg in ArgsIter::new(xclang_it, (&ARGS[..], &clang::ARGS[..])) {
         let arg = try_or_cannot_cache!(arg, "argument parse");
@@ -1305,16 +1311,44 @@ where
     Ok((command, dist_command, Cacheable::Yes))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RspQuoting {
+    Posix,
+    Windows,
+}
+
+impl RspQuoting {
+    pub fn from_clang_args(args: &[OsString], default: Self) -> Self {
+        args.iter()
+            .rev()
+            .find_map(|arg| match arg.to_str() {
+                Some("--rsp-quoting=posix") => Some(RspQuoting::Posix),
+                Some("--rsp-quoting=windows") => Some(RspQuoting::Windows),
+                _ => None,
+            })
+            .unwrap_or(default)
+    }
+
+    pub fn split(self, contents: &str) -> Vec<OsString> {
+        match self {
+            RspQuoting::Posix => split_gnu_response_file_args(contents),
+            RspQuoting::Windows => msvc::split_msvc_response_file_args(contents),
+        }
+    }
+}
+
 pub struct ExpandIncludeFile<'a> {
     cwd: &'a Path,
     stack: Vec<OsString>,
+    rsp_quoting: RspQuoting,
 }
 
 impl<'a> ExpandIncludeFile<'a> {
-    pub fn new(cwd: &'a Path, args: &[OsString]) -> Self {
+    pub fn new(cwd: &'a Path, args: &[OsString], rsp_quoting: RspQuoting) -> Self {
         ExpandIncludeFile {
             stack: args.iter().rev().map(|a| a.to_owned()).collect(),
             cwd,
+            rsp_quoting,
         }
     }
 }
@@ -1367,7 +1401,7 @@ impl Iterator for ExpandIncludeFile<'_> {
                 debug!("failed to read @-file `{}`: {}", file.display(), e);
                 return Some(arg);
             }
-            let new_args = split_gnu_response_file_args(&contents);
+            let new_args = self.rsp_quoting.split(&contents);
             self.stack.extend(new_args.into_iter().rev());
         }
     }
@@ -3281,6 +3315,80 @@ mod test {
             )
         );
         assert_eq!(ovec!["-DGREETING=hello world"], common_args);
+    }
+
+    #[test]
+    fn test_parse_arguments_clang_response_file_rsp_quoting() {
+        let td = tempfile::Builder::new()
+            .prefix("sccache")
+            .tempdir()
+            .unwrap();
+        let rsp = td.path().join("args");
+        fs::write(&rsp, r"-DP=a\b").unwrap();
+        for (flags, expected) in [
+            (stringvec![], "-DP=ab"),
+            (stringvec!["--rsp-quoting=windows"], r"-DP=a\b"),
+            (
+                stringvec!["--rsp-quoting=windows", "--rsp-quoting=posix"],
+                "-DP=ab",
+            ),
+        ] {
+            let mut args = stringvec!["-c", "foo.c", "-o", "foo.o"];
+            args.push(format!("@{}", rsp.display()));
+            args.extend(flags.clone());
+            let parsed = match parse_arguments_clang(args, false) {
+                CompilerArguments::Ok(args) => args,
+                o => panic!("Got unexpected parse result: {:?}", o),
+            };
+            let mut expected_args = ovec![expected];
+            expected_args.extend(flags.iter().map(OsString::from));
+            assert_eq!(expected_args, parsed.common_args, "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn test_parse_arguments_clang_rsp_quoting_unknown_value() {
+        let td = tempfile::Builder::new()
+            .prefix("sccache")
+            .tempdir()
+            .unwrap();
+        let rsp = td.path().join("args");
+        fs::write(&rsp, r"-DP=a\b").unwrap();
+        for (flags, expected) in [
+            (stringvec!["--rsp-quoting=bogus"], "-DP=ab"),
+            (
+                stringvec!["--rsp-quoting=windows", "--rsp-quoting=bogus"],
+                r"-DP=a\b",
+            ),
+        ] {
+            let mut args = stringvec!["-c", "foo.c", "-o", "foo.o"];
+            args.push(format!("@{}", rsp.display()));
+            args.extend(flags.clone());
+            let parsed = match parse_arguments_clang(args, false) {
+                CompilerArguments::Ok(args) => args,
+                o => panic!("Got unexpected parse result: {:?}", o),
+            };
+            let mut expected_args = ovec![expected];
+            expected_args.extend(flags.iter().map(OsString::from));
+            assert_eq!(expected_args, parsed.common_args, "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn test_parse_arguments_clang_rsp_quoting_inside_response_file() {
+        let td = tempfile::Builder::new()
+            .prefix("sccache")
+            .tempdir()
+            .unwrap();
+        let rsp = td.path().join("args");
+        fs::write(&rsp, r"--rsp-quoting=windows -DP=a\b").unwrap();
+        let mut args = stringvec!["-c", "foo.c", "-o", "foo.o"];
+        args.push(format!("@{}", rsp.display()));
+        let parsed = match parse_arguments_clang(args, false) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_eq!(ovec!["--rsp-quoting=windows", "-DP=ab"], parsed.common_args);
     }
 
     #[test]
