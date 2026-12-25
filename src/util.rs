@@ -189,6 +189,15 @@ impl Default for Digest {
 /// The longest pattern we're looking for is `__TIMESTAMP__`
 const MAX_HAYSTACK_LEN: usize = b"__TIMESTAMP__".len();
 
+/// Reads at most `limit` bytes from `reader`, returning `None` if there is more.
+/// A sparse or padded cache file then costs `limit` bytes, not its apparent size.
+pub fn read_up_to(reader: impl std::io::Read, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    let mut buf = vec![];
+    reader.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
+    Ok(((buf.len() as u64) <= limit).then_some(buf))
+}
+
 #[cfg(test)]
 pub const MAX_TIME_MACRO_HAYSTACK_LEN: usize = MAX_HAYSTACK_LEN;
 
@@ -2850,5 +2859,23 @@ mod tests {
         let body = bincode::serialize(&data).unwrap();
         assert_eq!(BigEndian::read_u32(&frame[..4]) as usize, body.len());
         assert_eq!(&frame[4..], &body[..]);
+    }
+}
+
+#[cfg(test)]
+mod read_up_to_tests {
+    use super::read_up_to;
+    use std::io::Read as _;
+
+    #[test]
+    fn read_up_to_stops_at_the_limit() {
+        assert_eq!(read_up_to(&b"abcd"[..], 4).unwrap(), Some(b"abcd".to_vec()));
+        assert_eq!(read_up_to(&b""[..], 0).unwrap(), Some(vec![]));
+        assert_eq!(read_up_to(&b"abcde"[..], 4).unwrap(), None);
+        // A zero-padded file far past the limit is refused after reading one byte over it.
+        assert_eq!(
+            read_up_to(std::io::repeat(0).take(1 << 40), 1 << 20).unwrap(),
+            None
+        );
     }
 }
