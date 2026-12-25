@@ -314,78 +314,62 @@ pub fn generate_compile_commands(
     env_vars: &[(OsString, OsString)],
     host_compiler: &NvccHostCompiler,
 ) -> Result<(NvccCompileCommand, Option<dist::CompileCommand>, Cacheable)> {
-    let mut unhashed_args = parsed_args.unhashed_args.clone();
-
-    let keep_dir = {
+    // One pass over the arguments: -keep and -keep-dir, and the thread counts, are removed,
+    // and everything else is kept in order. Repeated removal from the front cost O(n^2).
+    let (unhashed_args, keep_dir, num_parallel) = {
         let mut keep = false;
-        let mut keep_dir = None;
-        // Remove all occurrences of `-keep` and `-keep-dir`, but save the keep dir for copying to later
-        loop {
-            if let Some(idx) = unhashed_args
-                .iter()
-                .position(|x| x == "-keep-dir" || x == "--keep-dir")
-            {
-                let dir = PathBuf::from(unhashed_args[idx + 1].as_os_str());
-                let dir = if dir.is_absolute() {
+        let mut keep_dir: Option<PathBuf> = None;
+        // The last -keep-dir wins, and the last valid count of each kind; --threads beats -t.
+        let mut t_threads = None;
+        let mut long_threads = None;
+        let mut rest = Vec::with_capacity(parsed_args.unhashed_args.len());
+        let mut args = parsed_args.unhashed_args.iter();
+        while let Some(arg) = args.next() {
+            if arg == "-keep-dir" || arg == "--keep-dir" {
+                let Some(dir) = args.next() else {
+                    bail!("nvcc {arg:?} has no directory");
+                };
+                let dir = PathBuf::from(dir.as_os_str());
+                keep_dir = Some(if dir.is_absolute() {
                     dir
                 } else {
                     cwd.join(dir)
-                };
-                unhashed_args.splice(idx..(idx + 2), []);
-                keep_dir = Some(dir);
-                continue;
-            } else if let Some(idx) = unhashed_args.iter().position(|x| {
-                x == "-keep" || x == "--keep" || x == "-save-temps" || x == "--save-temps"
-            }) {
+                });
+            } else if arg == "-keep"
+                || arg == "--keep"
+                || arg == "-save-temps"
+                || arg == "--save-temps"
+            {
                 keep = true;
-                unhashed_args.splice(idx..(idx + 1), []);
-                if keep_dir.is_none() {
-                    keep_dir = Some(cwd.to_path_buf());
+            } else if let Some(arg) = arg.to_str().filter(|arg| arg.starts_with("-t")) {
+                // Remove all occurrences of `-t=` because it's incompatible with --dryrun
+                let range = if arg.contains('=') {
+                    3..arg.len()
+                } else {
+                    2..arg.len()
+                };
+                if let Ok(n) = arg[range].parse::<usize>() {
+                    t_threads = Some(n);
                 }
-                continue;
+            } else if arg == "--threads" {
+                // Remove `--threads` and its value, which is incompatible with --dryrun too.
+                if let Some(n) = args
+                    .next()
+                    .and_then(|value| value.to_str())
+                    .and_then(|value| value.parse::<usize>().ok())
+                {
+                    long_threads = Some(n);
+                }
+            } else {
+                rest.push(arg.clone());
             }
-            break;
         }
         // Match nvcc behavior where intermediate files are kept if:
         // * Only `-keep` is specified (files copied to cwd)
         // * Both `-keep -keep-dir=<dir>` are specified (files copied to <dir>)
         // nvcc does _not_ keep intermediate files if `-keep-dir=` is specified without `-keep`
-        keep.then_some(()).and(keep_dir)
-    };
-
-    let num_parallel = {
-        let mut num_parallel = 1;
-        // Remove all occurrences of `-t=` or `--threads` because it's incompatible with --dryrun
-        // Prefer the last occurrence of `-t=` or `--threads` to match nvcc behavior
-        loop {
-            if let Some(idx) = unhashed_args.iter().position(|x| x.starts_with("-t")) {
-                let arg = unhashed_args.get(idx);
-                if let Some(arg) = arg.and_then(|arg| arg.to_str()) {
-                    let range = if arg.contains('=') {
-                        3..arg.len()
-                    } else {
-                        2..arg.len()
-                    };
-                    if let Ok(arg) = arg[range].parse::<usize>() {
-                        num_parallel = arg;
-                    }
-                }
-                unhashed_args.splice(idx..(idx + 1), []);
-                continue;
-            }
-            if let Some(idx) = unhashed_args.iter().position(|x| x == "--threads") {
-                let arg = unhashed_args.get(idx + 1);
-                if let Some(arg) = arg.and_then(|arg| arg.to_str())
-                    && let Ok(arg) = arg.parse::<usize>()
-                {
-                    num_parallel = arg;
-                }
-                unhashed_args.splice(idx..(idx + 2), []);
-                continue;
-            }
-            break;
-        }
-        num_parallel
+        let keep_dir = keep.then(|| keep_dir.unwrap_or_else(|| cwd.to_path_buf()));
+        (rest, keep_dir, long_threads.or(t_threads).unwrap_or(1))
     };
 
     let env_vars = env_vars
@@ -2003,6 +1987,114 @@ mod test {
         let a = parses!("--dependency-output", "foo.o.d", "-c", "foo.cu");
         assert_eq!(Some("foo.cu"), a.input.to_str());
         assert_eq!(ovec!["--dependency-output", "foo.o.d"], a.dependency_args);
+    }
+
+    #[test]
+    fn test_generate_compile_commands_strips_keep_and_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::write(cwd.join("foo.cu"), "").unwrap();
+        let generate = |args: ParsedArguments| {
+            let (command, _, _) = generate_compile_commands(
+                &args,
+                Path::new("nvcc"),
+                cwd,
+                &[],
+                &NvccHostCompiler::Gcc,
+            )
+            .unwrap();
+            // Generating the commands leaves a persistent temp directory behind.
+            std::fs::remove_dir_all(&command.temp_dir).unwrap();
+            command
+        };
+
+        let a = parses!(
+            "-keep",
+            "-keep-dir",
+            "kept",
+            "-t2",
+            "--threads",
+            "5",
+            "-save-temps",
+            "-c",
+            "foo.cu",
+            "-o",
+            "foo.o"
+        );
+        let command = generate(a);
+        assert_eq!(command.keep_dir, Some(cwd.join("kept")));
+        // --threads wins over -t, whichever comes first.
+        assert_eq!(command.num_parallel, 5);
+        let args: Vec<String> = command
+            .arguments
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        for removed in [
+            "-keep",
+            "-keep-dir",
+            "kept",
+            "-save-temps",
+            "-t2",
+            "--threads",
+            "5",
+        ] {
+            assert!(
+                !args.iter().any(|arg| arg == removed),
+                "{removed} in {args:?}"
+            );
+        }
+
+        let a = parses!(
+            "-t2",
+            "--threads",
+            "5",
+            "-keep",
+            "-c",
+            "foo.cu",
+            "-o",
+            "foo.o"
+        );
+        assert_eq!(generate(a).num_parallel, 5);
+
+        // The last of each repeated option wins, and other arguments are kept in order.
+        let mut a = parses!(
+            "-keep",
+            "-keep-dir",
+            "first",
+            "-t2",
+            "--threads",
+            "3",
+            "-keep-dir",
+            "second",
+            "-t4",
+            "--threads",
+            "6",
+            "-c",
+            "foo.cu",
+            "-o",
+            "foo.o"
+        );
+        a.unhashed_args.insert(0, "--stays-first".into());
+        a.unhashed_args.push("--stays-last".into());
+        let command = generate(a);
+        assert_eq!(command.keep_dir, Some(cwd.join("second")));
+        assert_eq!(command.num_parallel, 6);
+        let stayed: Vec<&OsString> = command
+            .arguments
+            .iter()
+            .filter(|arg| arg.to_string_lossy().starts_with("--stays"))
+            .collect();
+        assert_eq!(stayed, ["--stays-first", "--stays-last"]);
+        let a = parses!("-t2", "-t4", "-c", "foo.cu", "-o", "foo.o");
+        assert_eq!(generate(a).num_parallel, 4);
+
+        // -keep alone keeps the files in the working directory; -keep-dir alone keeps none.
+        let command = generate(parses!("-keep", "-c", "foo.cu", "-o", "foo.o"));
+        assert_eq!(command.keep_dir, Some(cwd.to_path_buf()));
+        assert_eq!(command.num_parallel, 1);
+        let command = generate(parses!("-keep-dir", "kept", "-c", "foo.cu", "-o", "foo.o"));
+        assert_eq!(command.keep_dir, None);
     }
 
     #[test]
