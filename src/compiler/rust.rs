@@ -2359,10 +2359,10 @@ where
         // 6. The digest of all static libraries listed on the commandline (self.staticlibs).
         // 7. The digest of the content of the target json file specified via `--target` (if any).
         for h in source_hashes
-            .into_iter()
-            .chain(extern_hashes)
-            .chain(staticlib_hashes)
-            .chain(target_json_hash)
+            .iter()
+            .chain(&extern_hashes)
+            .chain(&staticlib_hashes)
+            .chain(&target_json_hash)
         {
             m.update(h.as_bytes());
         }
@@ -2384,7 +2384,20 @@ where
             },
         };
         let verbatim = basedirs_verbatim_env_deps(&env_vars, &env_dep_basedirs);
-        for (var, val) in env_deps.iter() {
+        let hashed_env_deps = env_deps
+            .iter()
+            .map(|(var, val)| {
+                let val = val.as_ref().map(|val| {
+                    if verbatim(var) {
+                        Cow::Borrowed(val.as_os_str())
+                    } else {
+                        strip_basedirs_os(val, &env_dep_basedirs)
+                    }
+                });
+                (var, val)
+            })
+            .collect::<Vec<_>>();
+        for (var, val) in hashed_env_deps.iter() {
             var.hash(&mut HashToDigest { digest: &mut m });
             let Some(val) = val else {
                 // `option_env!` yields `None` for an unset variable and `Some("")` for an
@@ -2393,12 +2406,7 @@ where
                 continue;
             };
             m.update(b"=");
-            if verbatim(var) {
-                val.hash(&mut HashToDigest { digest: &mut m });
-            } else {
-                strip_basedirs_os(val, &env_dep_basedirs)
-                    .hash(&mut HashToDigest { digest: &mut m });
-            }
+            val.hash(&mut HashToDigest { digest: &mut m });
         }
         let mut env_vars: Vec<_> = env_vars
             .iter()
@@ -2408,6 +2416,7 @@ where
             .cloned()
             .collect();
         env_vars.sort();
+        let mut hashed_env_vars = vec![];
         for (var, val) in env_vars.iter() {
             if !var.starts_with("CARGO_") {
                 continue;
@@ -2433,20 +2442,58 @@ where
                 continue;
             }
 
+            let hashed_val = strip_basedirs_os(val, &basedirs);
             var.hash(&mut HashToDigest { digest: &mut m });
             m.update(b"=");
-            strip_basedirs_os(val, &basedirs).hash(&mut HashToDigest { digest: &mut m });
+            hashed_val.hash(&mut HashToDigest { digest: &mut m });
+            hashed_env_vars.push((var, hashed_val));
         }
         // 9. The cwd of the compile. This will wind up in the rlib.
-        Path::new(&strip_basedirs_os(cwd.as_os_str(), &basedirs))
-            .hash(&mut HashToDigest { digest: &mut m });
+        let hashed_cwd = strip_basedirs_os(cwd.as_os_str(), &basedirs);
+        Path::new(&hashed_cwd).hash(&mut HashToDigest { digest: &mut m });
         // 10. The version of the compiler.
         self.version.hash(&mut HashToDigest { digest: &mut m });
         // 11. The linker of a proc-macro.
-        if let Some(h) = linker_hash {
+        if let Some(h) = &linker_hash {
             m.delimiter(b"linker");
             m.update(h.as_bytes());
         }
+        let key = m.finish();
+        // A single record, so that it cannot interleave with other compiles'.
+        trace!(
+            target: "hash_key",
+            "[{}]
+  cache_version = {:?}
+  compiler_shlibs_digests = {:?}
+  args = {:?}
+  incremental = {}
+  source files = {:?}
+  externs = {:?}
+  staticlibs = {:?}
+  target json files = {:?}
+  env_deps = {:?}
+  env = {:?}
+  cwd = {:?}
+  rustc version = {:?}
+  linker = {:?}, digest = {:?}
+  final key = {}",
+            self.parsed_args.crate_name,
+            CACHE_VERSION,
+            self.compiler_shlibs_digests,
+            args,
+            incremental,
+            source_files.iter().zip(&source_hashes).collect::<Vec<_>>(),
+            abs_externs.iter().zip(&extern_hashes).collect::<Vec<_>>(),
+            abs_staticlibs.iter().zip(&staticlib_hashes).collect::<Vec<_>>(),
+            target_json_files.iter().zip(&target_json_hash).collect::<Vec<_>>(),
+            hashed_env_deps,
+            hashed_env_vars,
+            hashed_cwd,
+            self.version,
+            self.parsed_args.linker,
+            linker_hash,
+            key
+        );
 
         // metadata / dep-info don't ever generate binaries, but
         // rustc still makes them appear in the --print
@@ -2591,7 +2638,7 @@ where
             .collect();
 
         Ok(HashResult {
-            key: m.finish(),
+            key,
             compilation: Box::new(RustCompilation {
                 executable: self.executable.clone(),
                 host: self.host.clone(),
