@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::errors::*;
-use crate::net::Connection;
+use crate::net::{Connection, SocketAddr};
 use crate::protocol::{Request, Response};
 use crate::util;
 use backon::BlockingRetryable;
@@ -26,6 +26,8 @@ pub struct ServerConnection {
     reader: BufReader<Box<dyn Connection>>,
     /// A writer for the socket connected to the server.
     writer: BufWriter<Box<dyn Connection>>,
+    /// Where to reconnect to, if known.
+    addr: Option<SocketAddr>,
 }
 
 impl ServerConnection {
@@ -35,7 +37,15 @@ impl ServerConnection {
         Ok(ServerConnection {
             reader: BufReader::new(conn),
             writer: BufWriter::new(write_conn),
+            addr: None,
         })
+    }
+
+    /// Replace a connection the server closed with a new one.
+    pub fn reconnect(&mut self) -> io::Result<()> {
+        let addr = self.addr.as_ref().ok_or(io::ErrorKind::NotConnected)?;
+        *self = connect_to_server(addr)?;
+        Ok(())
     }
 
     /// Send `request` to the server, read and return a `Response`.
@@ -71,8 +81,9 @@ impl ServerConnection {
 /// Establish a TCP connection to an sccache server listening on `addr`.
 pub fn connect_to_server(addr: &crate::net::SocketAddr) -> io::Result<ServerConnection> {
     trace!("connect_to_server({addr})");
-    let conn = crate::net::connect(addr)?;
-    ServerConnection::new(conn)
+    let mut conn = ServerConnection::new(crate::net::connect(addr)?)?;
+    conn.addr = Some(addr.clone());
+    Ok(conn)
 }
 
 /// Attempt to establish a TCP connection to an sccache server listening on `addr`.

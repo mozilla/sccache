@@ -112,6 +112,18 @@ impl ValidFor {
 }
 
 impl PreprocessorCacheEntry {
+    /// The files included by any of the results, without duplicates, where they
+    /// live for a compilation in `tree_root`.
+    pub fn include_paths(&self, tree_root: Option<&Path>) -> Vec<PathBuf> {
+        let paths: HashSet<Cow<'_, Path>> = self
+            .results
+            .values()
+            .flat_map(|result| &result.includes)
+            .filter_map(|include| include.path_in(tree_root))
+            .collect();
+        paths.into_iter().map(Cow::into_owned).collect()
+    }
+
     pub fn new() -> Self {
         Default::default()
     }
@@ -551,12 +563,91 @@ fn file_digest(
     Digest::reader_sync_time_macros(std::fs::File::open(path)?)
 }
 
+/// What has to be unchanged for a remembered digest to be reused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct FileStat {
+    len: u64,
+    mtime: Option<Timestamp>,
+    ctime: Option<Timestamp>,
+    dev: u64,
+    ino: u64,
+}
+
+/// A digest remembered for a file, with the stat it has to still match.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedFileDigest {
+    stat: FileStat,
+    digest: String,
+    found_date: bool,
+    found_time: bool,
+    found_timestamp: bool,
+}
+
+/// The digests this process remembers for `paths`.
+///
+/// In client-side mode the daemon hands these to each CLI process, which would
+/// otherwise start with nothing remembered and re-read every header of a
+/// preprocessor cache entry to check it.
+pub fn remembered_file_digests(paths: &[PathBuf]) -> Vec<(PathBuf, CachedFileDigest)> {
+    digest_cache::export(paths)
+}
+
+/// Remember digests computed by another process. Each is still checked
+/// against the file's stat before it is used.
+pub fn remember_file_digests(entries: Vec<(PathBuf, CachedFileDigest)>) {
+    digest_cache::import(entries);
+}
+
+/// Start recording the digests this process computes, for
+/// [`take_computed_file_digests`]. Only a client-side CLI process does: the
+/// daemon would record them forever.
+pub fn record_computed_file_digests() {
+    digest_cache::record_computed();
+}
+
+/// A digest of `path` computed as if the file had settled, for tests that hand
+/// one over IPC. The file is forgotten again, so that it only comes back
+/// through [`remember_file_digests`].
+#[cfg(all(test, unix))]
+pub(crate) fn file_digest_for_test(path: &Path) -> (PathBuf, CachedFileDigest) {
+    let later = SystemTime::now() + std::time::Duration::from_secs(60);
+    digest_cache::file_digest_at(path, None, later).unwrap();
+    let entry = digest_cache::export(&[path.to_owned()]).pop().unwrap();
+    digest_cache::FILE_DIGESTS.lock().unwrap().remove(path);
+    entry
+}
+
+/// The digests this process computed itself since the last call, for a CLI
+/// process in client-side mode to hand back to the daemon.
+pub fn take_computed_file_digests() -> Vec<(PathBuf, CachedFileDigest)> {
+    digest_cache::take_computed()
+}
+
+/// Remembers nothing, see [`file_digest`].
+#[cfg(not(unix))]
+mod digest_cache {
+    use super::*;
+
+    pub(super) fn export(_paths: &[PathBuf]) -> Vec<(PathBuf, CachedFileDigest)> {
+        Vec::new()
+    }
+
+    pub(super) fn import(_entries: Vec<(PathBuf, CachedFileDigest)>) {}
+
+    pub(super) fn record_computed() {}
+
+    pub(super) fn take_computed() -> Vec<(PathBuf, CachedFileDigest)> {
+        Vec::new()
+    }
+}
+
 #[cfg(unix)]
 mod digest_cache {
     use super::*;
     use std::collections::HashMap;
     use std::os::unix::fs::MetadataExt;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     /// Digests of the files hashed for the preprocessor cache, so that a
@@ -567,20 +658,46 @@ mod digest_cache {
     /// Bound on the files remembered in [`FILE_DIGESTS`]; it is cleared when reached.
     const MAX_CACHED_FILE_DIGESTS: usize = 100_000;
 
+    /// Files whose digest this process computed and has not handed out yet,
+    /// once [`super::record_computed_file_digests`] was called.
+    static COMPUTED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    pub(super) static RECORD_COMPUTED: AtomicBool = AtomicBool::new(false);
+
+    fn insert(path: PathBuf, cached: CachedFileDigest) {
+        let mut digests = FILE_DIGESTS.lock().unwrap_or_else(|e| e.into_inner());
+        if digests.len() >= MAX_CACHED_FILE_DIGESTS {
+            digests.clear();
+        }
+        digests.insert(path, cached);
+    }
+
+    pub(super) fn export(paths: &[PathBuf]) -> Vec<(PathBuf, CachedFileDigest)> {
+        let digests = FILE_DIGESTS.lock().unwrap_or_else(|e| e.into_inner());
+        paths
+            .iter()
+            .filter_map(|path| Some((path.clone(), digests.get(path)?.clone())))
+            .collect()
+    }
+
+    pub(super) fn import(entries: Vec<(PathBuf, CachedFileDigest)>) {
+        for (path, cached) in entries {
+            insert(path, cached);
+        }
+    }
+
+    pub(super) fn record_computed() {
+        RECORD_COMPUTED.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn take_computed() -> Vec<(PathBuf, CachedFileDigest)> {
+        let paths = std::mem::take(&mut *COMPUTED.lock().unwrap_or_else(|e| e.into_inner()));
+        export(&paths)
+    }
+
     /// How old a file's mtime and ctime must be for its digest to be remembered.
     /// File timestamps come from a coarse clock, so a file rewritten right after
     /// being hashed can keep the timestamps it was hashed with.
     const MIN_CACHED_FILE_AGE: Duration = Duration::from_secs(2);
-
-    /// What has to be unchanged for a remembered digest to be reused.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    struct FileStat {
-        len: u64,
-        mtime: Option<Timestamp>,
-        ctime: Option<Timestamp>,
-        dev: u64,
-        ino: u64,
-    }
 
     impl FileStat {
         fn new(meta: &Metadata) -> Self {
@@ -601,15 +718,6 @@ mod digest_cache {
             };
             matches!((self.mtime, self.ctime), (Some(mtime), Some(ctime)) if mtime.max(ctime) < limit.into())
         }
-    }
-
-    #[derive(Debug)]
-    pub(super) struct CachedFileDigest {
-        stat: FileStat,
-        digest: String,
-        found_date: bool,
-        found_time: bool,
-        found_timestamp: bool,
     }
 
     /// The digest remembered for `path`, if the file has not changed since.
@@ -655,11 +763,7 @@ mod digest_cache {
         let (digest, finder) = Digest::reader_sync_time_macros(&file)?;
         // Not remembered if it changed while being read.
         if stat.is_settled(now) && FileStat::new(&file.metadata()?) == stat {
-            let mut digests = FILE_DIGESTS.lock().unwrap_or_else(|e| e.into_inner());
-            if digests.len() >= MAX_CACHED_FILE_DIGESTS {
-                digests.clear();
-            }
-            digests.insert(
+            insert(
                 path.to_owned(),
                 CachedFileDigest {
                     stat,
@@ -669,6 +773,12 @@ mod digest_cache {
                     found_timestamp: finder.found_timestamp(),
                 },
             );
+            if RECORD_COMPUTED.load(Ordering::Relaxed) {
+                COMPUTED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(path.to_owned());
+            }
         }
         Ok((digest, finder))
     }
@@ -919,7 +1029,7 @@ mod test {
     use crate::util::{HASH_BUFFER_SIZE, MAX_TIME_MACRO_HAYSTACK_LEN};
 
     #[cfg(unix)]
-    use super::digest_cache::{FILE_DIGESTS, file_digest_at};
+    use super::digest_cache::{FILE_DIGESTS, RECORD_COMPUTED, file_digest_at};
     use super::*;
     #[cfg(unix)]
     use std::time::Duration;
@@ -1223,6 +1333,12 @@ mod test {
         let basedirs = vec![basedir_bytes(&tree_a), basedir_bytes(&tree_b)];
 
         let entry = entry_with_header(&tree_a.join("inc").join("cfg.h"), &basedirs, Some(&tree_a));
+
+        assert_eq!(
+            entry.include_paths(Some(&tree_b)),
+            [tree_b.join("inc").join("cfg.h")]
+        );
+        assert!(entry.include_paths(None).is_empty());
 
         assert!(hits(&entry, Some(&tree_a)));
         assert!(!hits(&entry, Some(&tree_b)), "treeb has a different cfg.h");
@@ -1734,6 +1850,66 @@ mod test {
             Digest::reader_sync(&b"#define B __TIME__\n"[..]).unwrap()
         );
         assert!(new_finder.found_time() && !new_finder.found_date());
+    }
+
+    /// Records computed digests until dropped: only client-side invocations do,
+    /// so a failed assert must not leave it on for the other tests.
+    #[cfg(unix)]
+    struct RecordComputedGuard;
+
+    #[cfg(unix)]
+    impl RecordComputedGuard {
+        fn new() -> Self {
+            record_computed_file_digests();
+            Self
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for RecordComputedGuard {
+        fn drop(&mut self) {
+            RECORD_COMPUTED.store(false, std::sync::atomic::Ordering::Relaxed);
+            take_computed_file_digests();
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_file_digests_handed_to_another_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("handed.h");
+        std::fs::write(&path, b"int handed;\n").unwrap();
+        let later = SystemTime::now() + Duration::from_secs(60);
+
+        let _recording = RecordComputedGuard::new();
+        let (digest, _) = file_digest_at(&path, None, later).unwrap();
+        let computed = take_computed_file_digests();
+        let entry = computed
+            .iter()
+            .find(|(p, _)| p == &path)
+            .expect("the digest was not recorded as computed")
+            .clone();
+        assert!(
+            !take_computed_file_digests().iter().any(|(p, _)| p == &path),
+            "a computed digest was handed out twice"
+        );
+
+        // What another process gets over IPC, into a cache that has never seen
+        // the file.
+        let wire: Vec<(PathBuf, CachedFileDigest)> =
+            bincode::deserialize(&bincode::serialize(&vec![entry]).unwrap()).unwrap();
+        FILE_DIGESTS.lock().unwrap().remove(&path);
+        assert!(remembered_file_digests(std::slice::from_ref(&path)).is_empty());
+        remember_file_digests(wire);
+        assert_eq!(
+            remembered_file_digests(std::slice::from_ref(&path)).len(),
+            1
+        );
+        assert_eq!(file_digest_at(&path, None, later).unwrap().0, digest);
+
+        // A digest handed over is still checked against the file.
+        rewrite_with_new_ctime(&path, b"int change;\n");
+        assert_ne!(file_digest_at(&path, None, later).unwrap().0, digest);
     }
 
     #[test]

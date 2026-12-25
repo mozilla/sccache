@@ -1089,6 +1089,17 @@ where
                     me.merge_stats(*delta).await;
                     Ok(Message::WithoutBody(Response::RecordStats))
                 }
+                Request::FileDigests(paths) => {
+                    debug!("handle_client: file_digests");
+                    let digests =
+                        crate::compiler::preprocessor_cache::remembered_file_digests(&paths);
+                    Ok(Message::WithoutBody(Response::FileDigests(digests)))
+                }
+                Request::StoreFileDigests(digests) => {
+                    debug!("handle_client: store_file_digests");
+                    crate::compiler::preprocessor_cache::remember_file_digests(digests);
+                    Ok(Message::WithoutBody(Response::StoreFileDigests))
+                }
             }
         })
     }

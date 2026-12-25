@@ -500,3 +500,109 @@ fn test_cli_rmeta_notification_delivery_after_daemon_disconnect() {
         "stderr written in total"
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn test_server_file_digests_round_trip() {
+    use crate::protocol::{Request, Response};
+
+    let f = TestFixture::new();
+    let header = f.tempdir.path().join("shared.h");
+    std::fs::write(&header, b"int shared;\n").unwrap();
+    let digest = crate::compiler::preprocessor_cache::file_digest_for_test(&header);
+    let unknown = f.tempdir.path().join("unknown.h");
+    std::fs::write(&unknown, b"int unknown;\n").unwrap();
+
+    let (addr, sender, _storage, child) = run_server_thread(f.tempdir.path(), None);
+    let mut conn = connect_to_server(&addr).unwrap();
+    assert!(matches!(
+        conn.request(Request::StoreFileDigests(vec![digest]))
+            .unwrap(),
+        Response::StoreFileDigests
+    ));
+
+    match conn
+        .request(Request::FileDigests(vec![header.clone(), unknown]))
+        .unwrap()
+    {
+        Response::FileDigests(digests) => {
+            let paths: Vec<_> = digests.into_iter().map(|(path, _)| path).collect();
+            assert_eq!(paths, vec![header]);
+        }
+        other => panic!("unexpected response to FileDigests: {other:?}"),
+    }
+    drop(conn);
+    sender.send(ServerMessage::Shutdown).ok().unwrap();
+    child.join().unwrap();
+}
+
+/// A daemon that predates `FileDigests` hangs up on it: the client has to go on
+/// using the cache.
+#[test]
+#[cfg(unix)]
+fn test_file_digests_with_older_daemon() {
+    use crate::cache::{CacheStorage, GetPathResult, IpcStorage, PreprocessorCacheStorage};
+    use crate::compiler::PreprocessorCacheEntry;
+    use crate::protocol::{Request, Response, StorageHandshakeInfo};
+    use crate::util::write_length_prefixed_bincode;
+    use byteorder::{BigEndian, ByteOrder};
+    use std::io::Read;
+
+    fn read_request(sock: &mut std::net::TcpStream) -> Request {
+        let mut len = [0; 4];
+        sock.read_exact(&mut len).unwrap();
+        let mut req = vec![0; BigEndian::read_u32(&len) as usize];
+        sock.read_exact(&mut req).unwrap();
+        bincode::deserialize(&req).unwrap()
+    }
+
+    let f = TestFixture::new();
+    let header = f.tempdir.path().join("header.h");
+    std::fs::write(&header, b"int header;\n").unwrap();
+    let mut entry = PreprocessorCacheEntry::new();
+    entry.add_result(
+        std::time::SystemTime::now(),
+        "result",
+        [("digest".to_owned(), header)],
+        &[],
+        None,
+    );
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = crate::net::SocketAddr::Net(listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        assert!(matches!(read_request(&mut sock), Request::StorageHandshake));
+        write_length_prefixed_bincode(
+            &mut sock,
+            Response::StorageHandshake(StorageHandshakeInfo {
+                location: String::new(),
+                cache_type_name: String::new(),
+                basedirs: vec![],
+                preprocessor_cache_mode_config: PreprocessorCacheModeConfig::default(),
+                cache_mode: CacheMode::ReadWrite,
+                max_size: None,
+            }),
+        )
+        .unwrap();
+        assert!(matches!(read_request(&mut sock), Request::FileDigests(_)));
+        drop(sock);
+
+        let (mut sock, _) = listener.accept().unwrap();
+        assert!(matches!(
+            read_request(&mut sock),
+            Request::StorageGetPath { .. }
+        ));
+        write_length_prefixed_bincode(&mut sock, Response::StorageGetPath(GetPathResult::Miss))
+            .unwrap();
+    });
+
+    let storage = IpcStorage::connect(connect_to_server(&addr).unwrap()).unwrap();
+    let runtime = Runtime::new().unwrap();
+    runtime.block_on(storage.recall_file_digests(&entry, None));
+    assert_eq!(
+        runtime.block_on(storage.get_path("key")).unwrap(),
+        GetPathResult::Miss
+    );
+    server.join().unwrap();
+}
