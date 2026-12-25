@@ -2368,7 +2368,8 @@ where
         }
         // 8. Environment variables: Hash all environment variables listed in the rustc dep-info
         //    output. Additionally also has all environment variables starting with `CARGO_`,
-        //    since those are not listed in dep-info but affect cacheability.
+        //    and the `RUSTC_` ones rustc reads itself, since neither is listed in dep-info but
+        //    both affect the output.
         //    A crate that bakes a listed env-dep such as `env!("CARGO_MANIFEST_DIR")` into its
         //    outputs must not hit across checkouts. Stripped values start with a NUL, unlike these.
         //    With basedirs configured, the compile's Cargo build root counts as one more for
@@ -2409,7 +2410,8 @@ where
             .collect();
         env_vars.sort();
         for (var, val) in env_vars.iter() {
-            if !var.starts_with("CARGO_") {
+            let rustc_reads = var == "RUSTC_BOOTSTRAP" || var == "RUSTC_FORCE_RUSTC_VERSION";
+            if !var.starts_with("CARGO_") && !rustc_reads {
                 continue;
             }
 
@@ -5733,6 +5735,40 @@ foo.rs:
         // The same state keeps its key.
         assert_eq!(unset, key(None));
         assert_eq!(empty, key(Some("".into())));
+    }
+
+    /// rustc reads `RUSTC_BOOTSTRAP` and `RUSTC_FORCE_RUSTC_VERSION` itself, so compiles that
+    /// differ in them must not share a key, while unrelated variables leave it alone.
+    #[test]
+    fn test_hash_key_rustc_env_vars() {
+        let f = TestFixture::new();
+        let args = [
+            "--emit",
+            "link",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+        ];
+        let key = |env: &[(&str, &str)]| {
+            let env_vars: Vec<(OsString, OsString)> = env
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect();
+            hash_key(&f, &args, &env_vars, nothing, false)
+        };
+        let plain = key(&[]);
+        assert_eq!(key(&[("FOO", "1")]), plain);
+        let bootstrap = key(&[("RUSTC_BOOTSTRAP", "1")]);
+        assert_ne!(bootstrap, plain);
+        assert_ne!(bootstrap, key(&[("RUSTC_BOOTSTRAP", "0")]));
+        let forced = key(&[("RUSTC_FORCE_RUSTC_VERSION", "1")]);
+        assert_ne!(forced, plain);
+        assert_ne!(forced, bootstrap);
+        assert_eq!(key(&[("RUSTC_BOOTSTRAP", "1")]), bootstrap);
     }
 
     /// SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS keeps a crate that read a listed env-dep keyed
