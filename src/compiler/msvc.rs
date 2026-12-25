@@ -67,13 +67,18 @@ impl CCompilerImpl for Msvc {
         let Ok(suffix) = cl_env_args(env_vars, "_CL_") else {
             return CompilerArguments::CannotCache("_CL_ environment variable value broken", None);
         };
+        let rsp_quoting = if self.is_clang {
+            gcc::RspQuoting::from_clang_args(arguments, gcc::RspQuoting::Windows)
+        } else {
+            gcc::RspQuoting::Windows
+        };
         if prefix.is_empty() && suffix.is_empty() {
-            return parse_arguments(arguments, cwd, self.is_clang);
+            return parse_arguments(arguments, cwd, self.is_clang, rsp_quoting);
         }
         let mut combined = prefix;
         combined.extend_from_slice(arguments);
         combined.extend(suffix);
-        parse_arguments(&combined, cwd, self.is_clang)
+        parse_arguments(&combined, cwd, self.is_clang, rsp_quoting)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -678,6 +683,7 @@ pub fn parse_arguments(
     arguments: &[OsString],
     cwd: &Path,
     is_clang: bool,
+    rsp_quoting: gcc::RspQuoting,
 ) -> CompilerArguments<ParsedArguments> {
     let mut output_arg = None;
     let mut input_arg = None;
@@ -705,7 +711,7 @@ pub fn parse_arguments(
 
     // Custom iterator to expand `@` arguments which stand for reading a file
     // and interpreting it as a list of more arguments.
-    let it = ExpandIncludeFile::new(cwd, arguments, is_clang);
+    let it = ExpandIncludeFile::new(cwd, arguments, is_clang, rsp_quoting);
     let mut it = ArgsIter::new(it, (&ARGS[..], &SLASH_ARGS[..]));
     if is_clang {
         it = it.with_double_dashes();
@@ -1517,12 +1523,12 @@ struct ExpandIncludeFile<'a> {
 }
 
 impl<'a> ExpandIncludeFile<'a> {
-    pub fn new(cwd: &'a Path, args: &[OsString], is_clang: bool) -> Self {
-        let rsp_quoting = if is_clang {
-            gcc::RspQuoting::from_clang_args(args, gcc::RspQuoting::Windows)
-        } else {
-            gcc::RspQuoting::Windows
-        };
+    pub fn new(
+        cwd: &'a Path,
+        args: &[OsString],
+        is_clang: bool,
+        rsp_quoting: gcc::RspQuoting,
+    ) -> Self {
         ExpandIncludeFile {
             // Reverse the provided iterator so we can pop from end to visit in the original order.
             args: args.iter().rev().map(|a| a.to_owned()).collect(),
@@ -1759,11 +1765,21 @@ mod test {
     use crate::test::utils::*;
 
     fn parse_arguments(arguments: Vec<OsString>) -> CompilerArguments<ParsedArguments> {
-        super::parse_arguments(&arguments, &std::env::current_dir().unwrap(), false)
+        super::parse_arguments(
+            &arguments,
+            &std::env::current_dir().unwrap(),
+            false,
+            gcc::RspQuoting::Windows,
+        )
     }
 
     fn parse_arguments_clang(arguments: Vec<OsString>) -> CompilerArguments<ParsedArguments> {
-        super::parse_arguments(&arguments, &std::env::current_dir().unwrap(), true)
+        let msvc = Msvc {
+            includes_prefix: String::new(),
+            is_clang: true,
+            version: None,
+        };
+        msvc.parse_arguments(&arguments, &std::env::current_dir().unwrap(), &[])
     }
 
     #[test]
@@ -2238,6 +2254,40 @@ mod test {
             };
             assert_eq!(ovec![expected], parsed.preprocessor_args, "{flags:?}");
             assert_eq!(flags, parsed.common_args);
+        }
+    }
+
+    #[test]
+    fn parse_clang_response_file_rsp_quoting_ignores_cl_env() {
+        let msvc = Msvc {
+            includes_prefix: String::new(),
+            is_clang: true,
+            version: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("args.rsp"), r"-DP=a\b").unwrap();
+        for (name, value, flags, expected) in [
+            ("CL", "--rsp-quoting=posix", ovec![], r"-DP=a\b"),
+            ("_CL_", "--rsp-quoting=posix", ovec![], r"-DP=a\b"),
+            (
+                "_CL_",
+                "--rsp-quoting=windows",
+                ovec!["--rsp-quoting=posix"],
+                "-DP=ab",
+            ),
+        ] {
+            let mut args = ovec!["-c", "foo.c", "-Fofoo.obj", "@args.rsp"];
+            args.extend(flags);
+            let env = [(name.into(), value.into())];
+            let parsed = match msvc.parse_arguments(&args, dir.path(), &env) {
+                CompilerArguments::Ok(args) => args,
+                o => panic!("Got unexpected parse result: {:?}", o),
+            };
+            assert_eq!(
+                ovec![expected],
+                parsed.preprocessor_args,
+                "{name}={value} {args:?}"
+            );
         }
     }
 
