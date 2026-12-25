@@ -2061,6 +2061,8 @@ where
     // difference between clang and clang-cl.
     // NVHPC needs a custom version line since `__VERSION__` evaluates
     // to the EDG version.
+    // Emscripten's em++ is the same script in every release, so its version line
+    // needs Emscripten's version as well.
     //
     // We prefix the information we need with `compiler_id` and `compiler_version`
     // so that we can support compilers that insert pre-amble code even in `-E` mode
@@ -2099,6 +2101,10 @@ compiler_id=diab
 compiler_id=tasking_vx
 #else
 compiler_id=unknown
+#endif
+#ifdef __EMSCRIPTEN__
+#include <emscripten/version.h>
+compiler_version=__VERSION__ __EMSCRIPTEN_major__.__EMSCRIPTEN_minor__.__EMSCRIPTEN_tiny__
 #endif
 compiler_version=__VERSION__
 "

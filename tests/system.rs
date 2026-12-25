@@ -1814,6 +1814,77 @@ fn test_assembler_affects_cache(preprocessor_cache_mode: bool) {
     stop_local_daemon();
 }
 
+/// emcc is the same script in every Emscripten release, so only the version in
+/// its headers tells two releases apart.
+#[test_case(true ; "with preprocessor cache")]
+#[test_case(false ; "without preprocessor cache")]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn test_emscripten_version_affects_cache(preprocessor_cache_mode: bool) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _ = env_logger::try_init();
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache_system_test")
+        .tempdir()
+        .unwrap();
+
+    let clang = match find_compilers().into_iter().find(|c| c.name == "clang") {
+        Some(compiler) => compiler,
+        None => {
+            warn!("No clang found, skipping test");
+            return;
+        }
+    };
+
+    copy_to_tempdir(&[INPUT], tempdir.path());
+    let sccache_cfg = sccache_client_cfg(tempdir.path(), preprocessor_cache_mode);
+    write_json_cfg(tempdir.path(), "sccache-cfg.json", &sccache_cfg);
+    stop_local_daemon();
+    start_local_daemon(
+        &tempdir.path().join("sccache-cfg.json"),
+        &tempdir.path().join("sccache-cached-cfg"),
+    );
+
+    for tiny in [22, 23] {
+        let sdk = tempdir.path().join(tiny.to_string());
+        fs::create_dir_all(sdk.join("emscripten")).unwrap();
+        fs::write(
+            sdk.join("emscripten/version.h"),
+            format!(
+                "#define __EMSCRIPTEN_major__ 4\n\
+                 #define __EMSCRIPTEN_minor__ 0\n\
+                 #define __EMSCRIPTEN_tiny__ {tiny}\n"
+            ),
+        )
+        .unwrap();
+        let emcc = sdk.join("emcc");
+        fs::write(
+            &emcc,
+            format!(
+                "#!/bin/sh\nexec {} -D__EMSCRIPTEN__ -isystem \"${{0%/*}}\" \"$@\"\n",
+                clang.exe.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&emcc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        zero_stats();
+        Compiler {
+            name: "clang",
+            exe: emcc.into(),
+            env_vars: vec![],
+        }
+        .compile(tempdir.path(), INPUT, OUTPUT)
+        .assert()
+        .success();
+        get_stats(|info| {
+            assert_eq!(0, info.stats.cache_hits.all());
+            assert_eq!(1, info.stats.cache_misses.all());
+        });
+    }
+    stop_local_daemon();
+}
+
 #[test_case(true ; "with preprocessor cache")]
 #[test_case(false ; "without preprocessor cache")]
 #[cfg(all(unix, not(target_os = "macos")))]
