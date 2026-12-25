@@ -192,21 +192,13 @@ const ERROR_LOG_SIZE_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 /// it cannot be created.
 pub(crate) fn create_error_log() -> Result<(File, PathBuf)> {
     trace!("Create the log file");
-    let name = match env::var("SCCACHE_ERROR_LOG") {
-        Ok(filename) if !filename.is_empty() => filename,
-        _ => {
-            bail!("Cannot read variable 'SCCACHE_ERROR_LOG'");
-        }
+    let path = match crate::logging::error_log_path() {
+        Some(path) => path,
+        None => bail!("Cannot read variable '{}'", crate::logging::ERROR_LOG_ENV),
     };
-
-    let f = match OpenOptions::new().create(true).append(true).open(&name) {
-        Ok(f) => f,
-        Err(_) => {
-            bail!("Cannot open/write log file '{}'", name);
-        }
-    };
-    let path = std::path::absolute(&name)
-        .with_context(|| format!("Cannot resolve log file path '{}'", name))?;
+    let f = crate::logging::open_error_log(&path)?;
+    let path = std::path::absolute(&path)
+        .with_context(|| format!("Cannot resolve log file path '{}'", path.display()))?;
     Ok((f, path))
 }
 
@@ -257,7 +249,12 @@ fn start_error_log_size_limiter(
     }
 }
 
-/// If `SCCACHE_ERROR_LOG` is set, redirect stderr to it.
+/// Redirect the daemon's stderr into the error log.
+///
+/// The daemon's log records go through its stderr, so that they follow the
+/// log when it is rotated; this also catches what writes to stderr without
+/// going through `log`, such as panics and backtraces.  Only the daemon does
+/// this: a CLI process needs its stderr for the compiler's diagnostics.
 fn redirect_error_log(f: File) -> Result<()> {
     debug!("redirecting stderr into {:?}", f);
     redirect_stderr(f);
@@ -994,14 +991,23 @@ pub fn run_command(cmd: Command) -> Result<i32> {
         }
         Command::InternalStartServer => {
             trace!("Command::InternalStartServer");
-            if env::var("SCCACHE_ERROR_LOG").is_ok() {
-                let (f, log_path) = create_error_log()?;
+            if let Ok(value) = env::var("SCCACHE_ERROR_LOG") {
+                let (mut f, mut log_path) = create_error_log()?;
+                // Daemonizing can change the current directory.
+                let value = std::path::absolute(value)?;
                 #[cfg(not(windows))]
                 let preserve = [f.as_raw_fd()];
                 #[cfg(windows)]
                 let preserve = [f.as_raw_handle()];
                 // Can't report failure here, we're already daemonized.
                 daemonize(&preserve)?;
+                // A per-process log path named the file after the pid this
+                // process had before daemonizing.
+                let own_path = crate::logging::resolve_error_log_path(&value, process::id());
+                if own_path != log_path {
+                    f = crate::logging::open_error_log(&own_path)?;
+                    log_path = own_path;
+                }
                 redirect_error_log(f)?;
                 if let Some(max_size) = config.error_log_max_size {
                     start_error_log_size_limiter(
