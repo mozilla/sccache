@@ -767,12 +767,12 @@ impl CacheConfigs {
         } = self;
 
         if let Some(s3) = s3
-            && let Some(no_credentials) = bool_from_env_var("SCCACHE_S3_NO_CREDENTIALS")?
+            && let Some(no_credentials) = s3_no_credentials_from_env()?
         {
             s3.no_credentials = no_credentials;
         }
         if let Some(oss) = oss
-            && let Some(no_credentials) = bool_from_env_var("SCCACHE_OSS_NO_CREDENTIALS")?
+            && let Some(no_credentials) = oss_no_credentials_from_env()?
         {
             oss.no_credentials = no_credentials;
         }
@@ -1039,6 +1039,28 @@ fn bool_from_env_var(env_var_name: &str) -> Result<Option<bool>> {
         .transpose()
 }
 
+fn s3_no_credentials_from_env() -> Result<Option<bool>> {
+    let no_credentials = bool_from_env_var("SCCACHE_S3_NO_CREDENTIALS")?;
+    if no_credentials == Some(true)
+        && (env::var_os("AWS_ACCESS_KEY_ID").is_some()
+            || env::var_os("AWS_SECRET_ACCESS_KEY").is_some())
+    {
+        bail!("If setting S3 credentials, SCCACHE_S3_NO_CREDENTIALS must not be set.");
+    }
+    Ok(no_credentials)
+}
+
+fn oss_no_credentials_from_env() -> Result<Option<bool>> {
+    let no_credentials = bool_from_env_var("SCCACHE_OSS_NO_CREDENTIALS")?;
+    if no_credentials == Some(true)
+        && (env::var_os("ALIBABA_CLOUD_ACCESS_KEY_ID").is_some()
+            || env::var_os("ALIBABA_CLOUD_ACCESS_KEY_SECRET").is_some())
+    {
+        bail!("If setting OSS credentials, SCCACHE_OSS_NO_CREDENTIALS must not be set.");
+    }
+    Ok(no_credentials)
+}
+
 fn size_from_env_var(env_var_name: &str) -> Result<Option<u64>> {
     string_from_env_var(env_var_name)
         .map(|value| {
@@ -1081,7 +1103,7 @@ fn config_from_env() -> Result<EnvConfig> {
     // ======= AWS =======
     let s3 = if let Some(bucket) = string_from_env_var("SCCACHE_BUCKET") {
         let region = string_from_env_var("SCCACHE_REGION");
-        let no_credentials = bool_from_env_var("SCCACHE_S3_NO_CREDENTIALS")?.unwrap_or(false);
+        let no_credentials = s3_no_credentials_from_env()?.unwrap_or(false);
         let use_ssl = bool_from_env_var("SCCACHE_S3_USE_SSL")?;
         let server_side_encryption = bool_from_env_var("SCCACHE_S3_SERVER_SIDE_ENCRYPTION")?;
         let server_side_encryption_aws_kms =
@@ -1110,13 +1132,6 @@ fn config_from_env() -> Result<EnvConfig> {
     } else {
         None
     };
-
-    if s3.as_ref().map(|s3| s3.no_credentials).unwrap_or_default()
-        && (env::var_os("AWS_ACCESS_KEY_ID").is_some()
-            || env::var_os("AWS_SECRET_ACCESS_KEY").is_some())
-    {
-        bail!("If setting S3 credentials, SCCACHE_S3_NO_CREDENTIALS must not be set.");
-    }
 
     // ======= redis =======
     let redis = match (
@@ -1321,7 +1336,7 @@ fn config_from_env() -> Result<EnvConfig> {
         let endpoint = string_from_env_var("SCCACHE_OSS_ENDPOINT");
         let key_prefix = key_prefix_from_env_var("SCCACHE_OSS_KEY_PREFIX");
 
-        let no_credentials = bool_from_env_var("SCCACHE_OSS_NO_CREDENTIALS")?.unwrap_or(false);
+        let no_credentials = oss_no_credentials_from_env()?.unwrap_or(false);
 
         let rw_mode =
             cache_mode_from_env_var("SCCACHE_OSS_RW_MODE").unwrap_or(CacheModeConfig::ReadWrite);
@@ -1336,16 +1351,6 @@ fn config_from_env() -> Result<EnvConfig> {
     } else {
         None
     };
-
-    if oss
-        .as_ref()
-        .map(|oss| oss.no_credentials)
-        .unwrap_or_default()
-        && (env::var_os("ALIBABA_CLOUD_ACCESS_KEY_ID").is_some()
-            || env::var_os("ALIBABA_CLOUD_ACCESS_KEY_SECRET").is_some())
-    {
-        bail!("If setting OSS credentials, SCCACHE_OSS_NO_CREDENTIALS must not be set.");
-    }
 
     // ======= COS =======
     let cos = if let Some(bucket) = string_from_env_var("SCCACHE_COS_BUCKET") {
@@ -3947,6 +3952,10 @@ bucket = "file"
                 ("SCCACHE_COS_RW_MODE", rw_mode),
                 ("SCCACHE_S3_NO_CREDENTIALS", no_credentials),
                 ("SCCACHE_OSS_NO_CREDENTIALS", no_credentials),
+                ("AWS_ACCESS_KEY_ID", None),
+                ("AWS_SECRET_ACCESS_KEY", None),
+                ("ALIBABA_CLOUD_ACCESS_KEY_ID", None),
+                ("ALIBABA_CLOUD_ACCESS_KEY_SECRET", None),
             ],
             || Config::load().unwrap().cache_configs,
         );
@@ -3993,4 +4002,43 @@ bucket = "file"
         load(Some("READ_ONLY"), Some("true")),
         expected(CacheModeConfig::ReadOnly, true)
     );
+}
+
+#[test]
+#[serial(config_from_env)]
+fn test_env_no_credentials_conflict_with_file_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config");
+
+    for (section, service, access_key, secret_key) in [
+        ("s3", "S3", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"),
+        (
+            "oss",
+            "OSS",
+            "ALIBABA_CLOUD_ACCESS_KEY_ID",
+            "ALIBABA_CLOUD_ACCESS_KEY_SECRET",
+        ),
+    ] {
+        std::fs::write(
+            &path,
+            format!("[cache.{section}]\nbucket = \"file\"\nno_credentials = false\n"),
+        )
+        .unwrap();
+        let no_credentials = format!("SCCACHE_{service}_NO_CREDENTIALS");
+
+        let error = temp_env::with_vars(
+            [
+                ("SCCACHE_CONF", path.to_str()),
+                (no_credentials.as_str(), Some("true")),
+                (access_key, Some("access-key")),
+                (secret_key, Some("secret-key")),
+            ],
+            || Config::load().unwrap_err(),
+        );
+
+        assert_eq!(
+            format!("If setting {service} credentials, {no_credentials} must not be set."),
+            error.to_string()
+        );
+    }
 }
