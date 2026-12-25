@@ -110,7 +110,7 @@ impl CCompilerImpl for Clang {
         _env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<ParsedArguments> {
         gcc::parse_arguments(
-            arguments,
+            &join_emcc_settings(arguments),
             cwd,
             (&gcc::ARGS[..], &ARGS[..]),
             self.clangplusplus,
@@ -190,6 +190,27 @@ impl CCompilerImpl for Clang {
             (CCompileCommand::new(command), dist_command, cacheable)
         })
     }
+}
+
+/// emcc also takes `-sNAME=VALUE` as two arguments, where the setting would be
+/// parsed as a second input. Like emcc, tell it from a file by its upper case.
+fn join_emcc_settings(arguments: &[OsString]) -> Vec<OsString> {
+    let is_setting = |arg: &OsString| {
+        arg.to_str()
+            .and_then(|arg| arg.split_once('='))
+            .is_some_and(|(name, _)| {
+                name.chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            })
+    };
+    let mut joined: Vec<OsString> = Vec::with_capacity(arguments.len());
+    for arg in arguments {
+        match joined.last_mut() {
+            Some(last) if last == "-s" && is_setting(arg) => last.push(arg),
+            _ => joined.push(arg.clone()),
+        }
+    }
+    joined
 }
 
 pub fn language_to_clang_arg(lang: Language) -> Option<&'static str> {
@@ -803,6 +824,19 @@ mod test {
             ovec!["-Xclang", "-ivfsoverlay", "-Xclang", "/some/overlay.yaml"],
             a.preprocessor_args
         );
+    }
+
+    #[test]
+    fn test_emcc_separate_setting() {
+        let joined = parses!("-c", "foo.c", "-o", "foo.o", "-sWASM_BIGINT=0");
+        let separate = parses!("-c", "foo.c", "-o", "foo.o", "-s", "WASM_BIGINT=0");
+        assert_eq!(ovec!["-sWASM_BIGINT=0"], separate.common_args);
+        assert_eq!(joined.common_args, separate.common_args);
+
+        // clang's own -s takes no value.
+        let a = parses!("-s", "-c", "foo.c", "-o", "foo.o");
+        assert_eq!(Some("foo.c"), a.input.to_str());
+        assert_eq!(ovec!["-s"], a.common_args);
     }
 
     #[test]
