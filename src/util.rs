@@ -149,17 +149,19 @@ impl Digest {
         read_chunks(&mut file, |chunk| self.update(chunk))
     }
 
-    /// Recursively collect all file paths within a directory.
     fn collect_dir_entries(dir: &Path, entries: &mut Vec<PathBuf>) -> Result<()> {
-        for entry in std::fs::read_dir(dir)
-            .with_context(|| format!("Failed to read directory for hashing: {dir:?}"))?
-        {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                Self::collect_dir_entries(&path, entries)?;
-            } else {
-                entries.push(path);
+        // Queue paths so the current directory closes before opening a child.
+        let mut pending_dirs = vec![dir.to_path_buf()];
+        while let Some(dir) = pending_dirs.pop() {
+            for entry in std::fs::read_dir(&dir)
+                .with_context(|| format!("Failed to read directory for hashing: {dir:?}"))?
+            {
+                let path = entry?.path();
+                if path.is_dir() {
+                    pending_dirs.push(path);
+                } else {
+                    entries.push(path);
+                }
             }
         }
         Ok(())
@@ -2748,7 +2750,7 @@ mod tests {
 
     // Regression for https://github.com/mozilla/sccache/issues/2653: rustc's
     // dep-info may list a directory path (e.g. from a proc macro that calls
-    // `proc_macro::tracked_path::path()` on a directory). The four tests below
+    // `proc_macro::tracked_path::path()` on a directory). The tests below
     // exercise Digest::reader against directories.
 
     #[tokio::test]
@@ -2763,6 +2765,30 @@ mod tests {
         let pool = tokio::runtime::Handle::current();
         let hash = Digest::reader(dir.to_path_buf(), &pool).await.unwrap();
         assert_eq!(hash.len(), 64);
+    }
+
+    #[tokio::test]
+    async fn test_digest_reader_hashes_deep_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut deepest = std::path::PathBuf::new();
+        for _ in 0..128 {
+            deepest.push("a");
+        }
+        std::fs::create_dir_all(dir.join(&deepest)).unwrap();
+        let leaf = deepest.join("leaf");
+        std::fs::write(dir.join("root"), b"root contents").unwrap();
+        std::fs::write(dir.join(&leaf), b"leaf contents").unwrap();
+
+        let mut expected = Digest::new();
+        expected.delimiter(leaf.to_str().unwrap().as_bytes());
+        expected.update(b"leaf contents");
+        expected.delimiter(b"root");
+        expected.update(b"root contents");
+
+        let pool = tokio::runtime::Handle::current();
+        let hash = Digest::reader(dir.to_path_buf(), &pool).await.unwrap();
+        assert_eq!(hash, expected.finish());
     }
 
     #[tokio::test]
