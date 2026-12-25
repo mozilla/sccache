@@ -114,6 +114,27 @@ if cmp -s /build/out1.o /build/out2.o; then
 fi
 echo "✓ PASS: a basedir outside a pathname position is left alone"
 
+echo ""
+echo "=========================================="
+echo "Test 4: the new path of a prefix map still counts"
+echo "=========================================="
+setup_dirs
+restart_server
+
+# Mapping a file onto itself keeps its __FILE__ absolute in a tree that is
+# otherwise relocatable, so the objects differ and must not be shared.
+compile /build/dir1 /build/out1.o "-ffile-prefix-map=/build/dir1/main.cpp=/build/dir1/main.cpp"
+check_stats 0 1 "expected a miss on the first checkout"
+
+compile /build/dir2 /build/out2.o "-ffile-prefix-map=/build/dir2/main.cpp=/build/dir2/main.cpp"
+check_stats 0 2 "expected a miss: the new path is written to the object"
+
+if ! grep -q /build/dir2/main.cpp /build/out2.o || grep -q /build/dir1 /build/out2.o; then
+    echo "✗ FAIL: the second checkout's object does not name its own source"
+    exit 1
+fi
+echo "✓ PASS: the new path of a prefix map is kept in the hash"
+
 "$SCCACHE" --stop-server &>/dev/null || true
 
 echo ""
