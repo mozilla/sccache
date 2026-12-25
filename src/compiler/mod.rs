@@ -21,6 +21,8 @@ mod clang;
 #[macro_use]
 #[allow(clippy::module_inception)]
 mod compiler;
+#[cfg(any_cache_remote)]
+pub(crate) use compiler::cache_read_timeout;
 mod cudafe;
 mod diab;
 mod gcc;
