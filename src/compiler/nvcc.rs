@@ -1905,6 +1905,21 @@ mod test {
     }
 
     #[test]
+    fn test_parse_arguments_long_dependency_flags_record_depfile() {
+        for flag in [
+            "--generate-dependencies-with-compile",
+            "--generate-nonsystem-dependencies-with-compile",
+        ] {
+            let args = stringvec!["-c", "foo.c", "-o", "foo.o", flag, "-MF", "foo.d"];
+            let parsed = match parse_arguments_nvc(args) {
+                CompilerArguments::Ok(parsed) => parsed,
+                o => panic!("Got unexpected parse result: {:?}", o),
+            };
+            assert!(parsed.outputs.contains_key("d"), "{flag}");
+        }
+    }
+
+    #[test]
     fn test_parse_arguments_simple_cu_gcc() {
         let a = parses!("-c", "foo.cu", "-o", "foo.o");
         assert_eq!(Some("foo.cu"), a.input.to_str());

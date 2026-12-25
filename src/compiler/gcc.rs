@@ -326,6 +326,32 @@ fn same_file(cwd: &Path, a: &Path, b: &Path) -> bool {
     a == b || resolve_path(&cwd.join(a), 0) == resolve_path(&cwd.join(b), 0)
 }
 
+/// Whether the (expanded) arguments make the compiler write a dependency file: `-MD`, `-MMD` or
+/// their long spellings (the `--generate-*` ones are nvcc's), alone or as an item of `-Wp,`.
+/// Matched exactly, so `-DFOO=-MD` and `foo-MD.c` do not count.
+fn writes_depfile(args: impl IntoIterator<Item = OsString>) -> bool {
+    let is_flag = |arg: &str| {
+        matches!(
+            arg,
+            "-MD"
+                | "-MMD"
+                | "--write-dependencies"
+                | "--write-user-dependencies"
+                | "--generate-dependencies-with-compile"
+                | "--generate-nonsystem-dependencies-with-compile"
+        )
+    };
+    args.into_iter().any(|arg| {
+        let Some(arg) = arg.to_str() else {
+            return false;
+        };
+        is_flag(arg)
+            || arg
+                .strip_prefix("-Wp,")
+                .is_some_and(|wp| wp.split(',').any(is_flag))
+    })
+}
+
 /// Parse `arguments`, determining whether it is supported.
 ///
 /// If any of the entries in `arguments` result in a compilation that
@@ -815,6 +841,8 @@ where
 
     // If the language doesn't need preprocessing, it doesn't generate a dependency file. See issue #2664
     if language.needs_c_preprocessing() {
+        // -MF alone names a file the compiler does not write. Only -MD and -MMD make it one to store.
+        let generates_depfile = writes_depfile(ExpandIncludeFile::new(cwd, arguments));
         if need_explicit_dep_target {
             dependency_args.push(dep_flag);
             dependency_args.push(dep_target.unwrap_or_else(|| output.clone().into_os_string()));
@@ -824,7 +852,7 @@ where
             dependency_args.push(Path::new(&output).with_extension("d").into_os_string());
         }
 
-        if let Some(path) = dep_path {
+        if let Some(path) = dep_path.filter(|_| generates_depfile) {
             outputs.insert(
                 "d",
                 ArtifactDescriptor {
@@ -1822,6 +1850,62 @@ mod test {
     }
 
     #[test]
+    fn test_parse_arguments_mf_without_dependency_generation_is_not_an_output() {
+        let outputs = |args: Vec<String>| match parse_arguments_(args, false) {
+            CompilerArguments::Ok(args) => args.outputs,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert!(
+            !outputs(stringvec!["-c", "foo.c", "-o", "foo.o", "-MF", "foo.d"]).contains_key("d")
+        );
+        assert!(
+            outputs(stringvec![
+                "-c", "foo.c", "-o", "foo.o", "-MD", "-MF", "foo.d"
+            ])
+            .contains_key("d")
+        );
+        assert!(
+            outputs(stringvec![
+                "-c",
+                "foo.c",
+                "-o",
+                "foo.o",
+                "-Wp,-MMD,foo.d",
+                "-MF",
+                "foo.d"
+            ])
+            .contains_key("d")
+        );
+    }
+
+    #[test]
+    fn test_writes_depfile_matches_exact_flags() {
+        let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(writes_depfile(args(&["-c", "foo.c", "-MD"])));
+        assert!(writes_depfile(args(&["-MMD"])));
+        assert!(writes_depfile(args(&["--write-dependencies"])));
+        assert!(writes_depfile(args(&["--write-user-dependencies"])));
+        assert!(writes_depfile(args(&["-Wp,-MD,foo.d"])));
+        assert!(!writes_depfile(args(&["-c", "foo.c", "-MF", "foo.d"])));
+        assert!(!writes_depfile(args(&["-DFOO=-MD"])));
+        assert!(!writes_depfile(args(&["foo-MD.c"])));
+        assert!(!writes_depfile(args(&["-Wp,-DFOO=-MD"])));
+    }
+
+    #[test]
+    fn test_parse_arguments_depfile_flag_in_response_file_is_recorded() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("args.rsp"), "-MD -MF foo.d\n").unwrap();
+        let args = ovec!["-c", "foo.c", "-o", "foo.o", "@args.rsp"];
+        let parsed = match parse_arguments(&args, dir.path(), &ARGS[..], false, CCompilerKind::Gcc)
+        {
+            CompilerArguments::Ok(parsed) => parsed,
+            other => panic!("Unexpected parse result: {other:?}"),
+        };
+        assert!(parsed.outputs.contains_key("d"), "{:?}", parsed.outputs);
+    }
+
+    #[test]
     fn test_parse_arguments_depfile_for_raw_assembly_gcc() {
         let args = stringvec!["-c", "foo.s", "-o", "foo.o", "-MD", "-MF", "foo.d"];
         let ParsedArguments {
@@ -2055,15 +2139,10 @@ mod test {
                     path: "foo.o".into(),
                     optional: false
                 }
-            ),
-            (
-                "d",
-                ArtifactDescriptor {
-                    path: "foo.o.d".into(),
-                    optional: false
-                }
             )
         );
+        // Without -MD the compiler writes no dependency file, so there is nothing to store.
+        assert!(!outputs.contains_key("d"));
         assert_eq!(ovec!["-MF", "foo.o.d"], dependency_args);
         assert_eq!(ovec!["-nostdinc"], preprocessor_args);
         assert_eq!(ovec!["-fabc"], common_args);
@@ -2202,15 +2281,10 @@ mod test {
                     path: "foo.o".into(),
                     optional: false
                 }
-            ),
-            (
-                "d",
-                ArtifactDescriptor {
-                    path: "foo.o.d".into(),
-                    optional: false
-                }
             )
         );
+        // Without -MD the compiler writes no dependency file, so there is nothing to store.
+        assert!(!outputs.contains_key("d"));
         assert_eq!(ovec!["-MF", "foo.o.d"], dependency_args);
         assert_eq!(ovec!["-fabc"], common_args);
         assert!(!msvc_show_includes);
