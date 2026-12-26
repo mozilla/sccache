@@ -2300,6 +2300,7 @@ mod test {
     use super::*;
     use crate::cache::disk::DiskCache;
     use crate::cache::{CacheMode, CacheRead};
+    use crate::compiler::c::{HashKeyParams, MSVC_OUTPUT_COLON};
     use crate::config::PreprocessorCacheModeConfig;
     use crate::mock_command::*;
     use crate::test::mock_storage::MockStorage;
@@ -3218,7 +3219,7 @@ LLVM version: 6.0",
 
     #[test_case(true ; "with preprocessor cache")]
     #[test_case(false ; "without preprocessor cache")]
-    fn test_msvc_output_colon_affects_hash(preprocessor_cache_mode: bool) {
+    fn test_msvc_hash_leaves_out_misread_output_entries(preprocessor_cache_mode: bool) {
         let f = TestFixture::new();
         let creator = new_creator();
         let runtime = single_threaded_runtime();
@@ -3229,61 +3230,71 @@ LLVM version: 6.0",
         // Write a dummy input file so the preprocessor cache mode can work
         std::fs::write(cwd.join("foo.c"), "whatever").unwrap();
 
-        let results: Vec<_> = ["/Fofoo.obj", "/Fobar.obj", "/Fo:foo.obj"]
-            .into_iter()
-            .map(|output| {
-                next_command(
+        let results: Vec<_> = [
+            ovec!["-c", "foo.c"],
+            ovec!["-c", "foo.c", "/Fobar.obj"],
+            ovec!["-c", "foo.c", "/Fo:bar.obj"],
+        ]
+        .into_iter()
+        .map(|arguments| {
+            next_command(
+                &creator,
+                Ok(MockChild::new(
+                    exit_status(1),
+                    "",
+                    "msvc-error: unknown argument: '-vV'",
+                )),
+            );
+            next_command(
+                &creator,
+                Ok(MockChild::new(exit_status(0), "\ncompiler_id=msvc\n", "")),
+            );
+            // showincludes prefix detection output
+            next_command(
+                &creator,
+                Ok(MockChild::new(
+                    exit_status(0),
+                    "",
+                    format!("blah: {header}\r\n"),
+                )),
+            );
+            let c = detect_compiler(creator.clone(), &f.bins[0], cwd, &[], &[], pool, None)
+                .wait()
+                .unwrap()
+                .0;
+            next_command(
+                &creator,
+                Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
+            );
+            let mut hasher = match c.parse_arguments(&arguments, ".".as_ref(), &[]) {
+                CompilerArguments::Ok(h) => h,
+                o => panic!("Bad result from parse_arguments: {:?}", o),
+            };
+            hasher
+                .generate_hash_key(
                     &creator,
-                    Ok(MockChild::new(
-                        exit_status(1),
-                        "",
-                        "msvc-error: unknown argument: '-vV'",
-                    )),
-                );
-                next_command(
-                    &creator,
-                    Ok(MockChild::new(exit_status(0), "\ncompiler_id=msvc\n", "")),
-                );
-                // showincludes prefix detection output
-                next_command(
-                    &creator,
-                    Ok(MockChild::new(
-                        exit_status(0),
-                        "",
-                        format!("blah: {header}\r\n"),
-                    )),
-                );
-                let c = detect_compiler(creator.clone(), &f.bins[0], cwd, &[], &[], pool, None)
-                    .wait()
-                    .unwrap()
-                    .0;
-                next_command(
-                    &creator,
-                    Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
-                );
-                let arguments = ovec!["-c", "foo.c", output];
-                let mut hasher = match c.parse_arguments(&arguments, ".".as_ref(), &[]) {
-                    CompilerArguments::Ok(h) => h,
-                    o => panic!("Bad result from parse_arguments: {:?}", o),
-                };
-                hasher
-                    .generate_hash_key(
-                        &creator,
-                        cwd.to_path_buf(),
-                        vec![],
-                        false,
-                        pool,
-                        false,
-                        Arc::new(MockStorage::new(None, preprocessor_cache_mode)),
-                        CacheControl::Default,
-                    )
-                    .wait()
-                    .unwrap()
-            })
-            .collect();
+                    cwd.to_path_buf(),
+                    vec![],
+                    false,
+                    pool,
+                    false,
+                    Arc::new(MockStorage::new(None, preprocessor_cache_mode)),
+                    CacheControl::Default,
+                )
+                .wait()
+                .unwrap()
+        })
+        .collect();
 
-        assert_eq!(results[0].key, results[1].key);
-        assert_ne!(results[0].key, results[2].key);
+        let digest = Digest::file(&f.bins[0], pool).wait().unwrap();
+        let params = HashKeyParams::new(&digest, Language::C, &[], b"preprocessor output")
+            .with_input_file_name(Some("foo.c".as_ref()));
+        let salt = [MSVC_OUTPUT_COLON.to_owned()];
+        let expected = params.clone().with_extra_hashes(&salt).compute();
+        assert_ne!(expected, params.compute());
+        for result in &results {
+            assert_eq!(expected, result.key);
+        }
     }
 
     #[test_case(true ; "with preprocessor cache")]
