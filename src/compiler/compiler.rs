@@ -3218,6 +3218,76 @@ LLVM version: 6.0",
 
     #[test_case(true ; "with preprocessor cache")]
     #[test_case(false ; "without preprocessor cache")]
+    fn test_msvc_output_colon_affects_hash(preprocessor_cache_mode: bool) {
+        let f = TestFixture::new();
+        let creator = new_creator();
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle();
+        let cwd = f.tempdir.path();
+        let header = f.touch("test.h").unwrap();
+        let header = header.to_str().unwrap().trim_start_matches(r"\\?\");
+        // Write a dummy input file so the preprocessor cache mode can work
+        std::fs::write(cwd.join("foo.c"), "whatever").unwrap();
+
+        let results: Vec<_> = ["/Fofoo.obj", "/Fobar.obj", "/Fo:foo.obj"]
+            .into_iter()
+            .map(|output| {
+                next_command(
+                    &creator,
+                    Ok(MockChild::new(
+                        exit_status(1),
+                        "",
+                        "msvc-error: unknown argument: '-vV'",
+                    )),
+                );
+                next_command(
+                    &creator,
+                    Ok(MockChild::new(exit_status(0), "\ncompiler_id=msvc\n", "")),
+                );
+                // showincludes prefix detection output
+                next_command(
+                    &creator,
+                    Ok(MockChild::new(
+                        exit_status(0),
+                        "",
+                        format!("blah: {header}\r\n"),
+                    )),
+                );
+                let c = detect_compiler(creator.clone(), &f.bins[0], cwd, &[], &[], pool, None)
+                    .wait()
+                    .unwrap()
+                    .0;
+                next_command(
+                    &creator,
+                    Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
+                );
+                let arguments = ovec!["-c", "foo.c", output];
+                let mut hasher = match c.parse_arguments(&arguments, ".".as_ref(), &[]) {
+                    CompilerArguments::Ok(h) => h,
+                    o => panic!("Bad result from parse_arguments: {:?}", o),
+                };
+                hasher
+                    .generate_hash_key(
+                        &creator,
+                        cwd.to_path_buf(),
+                        vec![],
+                        false,
+                        pool,
+                        false,
+                        Arc::new(MockStorage::new(None, preprocessor_cache_mode)),
+                        CacheControl::Default,
+                    )
+                    .wait()
+                    .unwrap()
+            })
+            .collect();
+
+        assert_eq!(results[0].key, results[1].key);
+        assert_ne!(results[0].key, results[2].key);
+    }
+
+    #[test_case(true ; "with preprocessor cache")]
+    #[test_case(false ; "without preprocessor cache")]
     fn test_common_args_affects_hash(preprocessor_cache_mode: bool) {
         let f = TestFixture::new();
         let creator = new_creator();

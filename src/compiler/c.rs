@@ -117,6 +117,8 @@ pub struct ParsedArguments {
     pub msvc_show_includes: bool,
     /// Whether the MSVC input was given with `/Tc` or `/Tp`
     pub msvc_explicit_language: bool,
+    /// Whether the MSVC output was given with a colon, like `/Fo:foo.obj`
+    pub msvc_output_colon: bool,
     /// Whether the compilation is generating profiling or coverage data.
     pub profile_generate: bool,
     /// The color mode.
@@ -427,7 +429,12 @@ where
         let start_of_compilation = std::time::SystemTime::now();
         let out_pretty: &str = &self.parsed_args.output_pretty();
 
-        let extra_hashes = hash_all(&self.parsed_args.extra_hash_files, &pool.clone()).await?;
+        let mut extra_hashes = hash_all(&self.parsed_args.extra_hash_files, &pool.clone()).await?;
+        // The colon of `/Fo:foo.obj` used to be read as part of the path, so an entry could be
+        // stored with the contents of an unrelated `:foo.obj`: don't reuse those entries.
+        if self.parsed_args.msvc_output_colon {
+            extra_hashes.push("msvc-output-colon".to_owned());
+        }
         // The assembler that turns the compiler's output into the object file is
         // as much a part of the result as the compiler itself.
         let assembler_digest = if self.parsed_args.uses_external_assembler {

@@ -690,6 +690,7 @@ pub fn parse_arguments(
     let mut preprocessor_args = vec![];
     let mut dependency_args = vec![];
     let mut extra_hash_files = vec![];
+    let mut output_colon = false;
     let mut compilation = false;
     let mut compilation_flag = OsString::new();
     let mut debug_info = false;
@@ -730,10 +731,12 @@ pub fn parse_arguments(
                 common_args.push(arg.to_os_string());
             }
             Some(Output(out)) => {
+                let given = out;
                 let out = match arg.flag_str() {
-                    Some("-Fo" | "/Fo") => strip_colon(out),
-                    _ => out.clone(),
+                    Some("-Fo" | "/Fo") => strip_colon(given),
+                    _ => given.clone(),
                 };
+                output_colon = out != *given;
                 if out.as_os_str().is_empty() || out.as_os_str().starts_with(":") {
                     cannot_cache!("unusable output path")
                 }
@@ -1156,6 +1159,7 @@ pub fn parse_arguments(
         uses_external_assembler: false,
         msvc_show_includes: show_includes,
         msvc_explicit_language: explicit_language.is_some(),
+        msvc_output_colon: output_colon,
         profile_generate,
         // FIXME: implement color_mode for msvc.
         color_mode: ColorMode::Auto,
@@ -2633,6 +2637,7 @@ mod test {
     fn test_parse_arguments_output_colon() {
         for parse in [parse_arguments, parse_arguments_clang] {
             for (flag, obj) in [
+                ("/Fobar.obj", "bar.obj"),
                 ("/Fo:bar.obj", "bar.obj"),
                 ("-Fo:bar.obj", "bar.obj"),
                 ("/Fo:bar", "bar.obj"),
@@ -2643,6 +2648,7 @@ mod test {
                 let ParsedArguments {
                     outputs,
                     common_args,
+                    msvc_output_colon,
                     ..
                 } = match parse(ovec!["-c", "foo.c", flag]) {
                     CompilerArguments::Ok(args) => args,
@@ -2659,6 +2665,7 @@ mod test {
                     )
                 );
                 assert!(common_args.is_empty());
+                assert_eq!(flag[3..].starts_with(':'), msvc_output_colon, "{flag}");
             }
 
             assert_eq!(
@@ -3934,6 +3941,7 @@ mod test {
             uses_external_assembler: false,
             msvc_show_includes: false,
             msvc_explicit_language: false,
+            msvc_output_colon: false,
             profile_generate: false,
             color_mode: ColorMode::Auto,
             suppress_rewrite_includes_only: false,
@@ -4144,6 +4152,7 @@ mod test {
             uses_external_assembler: false,
             msvc_show_includes: false,
             msvc_explicit_language: false,
+            msvc_output_colon: false,
             profile_generate: false,
             color_mode: ColorMode::Auto,
             suppress_rewrite_includes_only: false,
