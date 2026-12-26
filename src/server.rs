@@ -82,6 +82,9 @@ const DEFAULT_IDLE_TIMEOUT: u64 = 600;
 #[cfg(feature = "dist-client")]
 const DIST_CLIENT_RECREATE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long to wait after a failed `accept` before trying again.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
 /// Result of background server startup.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ServerStartup {
@@ -774,7 +777,16 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         // connections in separate tasks.
         let server = async move {
             loop {
-                let socket = listener.accept().await?;
+                let socket = match listener.accept().await {
+                    Ok(socket) => socket,
+                    Err(e) => {
+                        // Usually temporary, such as running out of file descriptors.
+                        // Ending the server here would abort the compiles in progress.
+                        warn!("Failed to accept a connection: {}", e);
+                        sleep(ACCEPT_RETRY_DELAY).await;
+                        continue;
+                    }
+                };
                 trace!("incoming connection");
                 let conn = service.clone().bind(socket).map_err(|res| {
                     error!("Failed to bind socket: {}", res);
@@ -819,11 +831,11 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
 
         runtime.block_on(async {
             futures::select! {
-                server = server.fuse() => server,
-                _res = shutdown.fuse() => Ok(()),
-                _res = shutdown_idle.fuse() => Ok::<_, io::Error>(()),
+                () = server.fuse() => (),
+                _res = shutdown.fuse() => (),
+                _res = shutdown_idle.fuse() => (),
             }
-        })?;
+        });
 
         const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
         info!(

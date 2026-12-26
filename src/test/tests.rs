@@ -19,13 +19,16 @@ use crate::commands::{do_compile, request_shutdown, request_stats_with_cache_mod
 use crate::config::PreprocessorCacheModeConfig;
 use crate::jobserver::Client;
 use crate::mock_command::*;
+use crate::net::Acceptor;
 use crate::server::{DistClientContainer, SccacheServer, ServerMessage};
 use crate::test::utils::*;
 use fs::File;
 use fs_err as fs;
 use futures::channel::oneshot::{self, Sender};
-use std::io::{Cursor, Write};
+use std::future;
+use std::io::{self, Cursor, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -137,6 +140,61 @@ fn test_server_shutdown_no_idle() {
     let conn = connect_to_server(&addr).unwrap();
     request_shutdown(conn).unwrap();
     child.join().unwrap();
+}
+
+/// A listener whose first `accept` fails, as it does when the process is out of file descriptors.
+struct FirstAcceptFails {
+    listener: tokio::net::TcpListener,
+    failed: AtomicBool,
+}
+
+impl Acceptor for FirstAcceptFails {
+    type Socket = tokio::net::TcpStream;
+
+    async fn accept(&self) -> io::Result<Self::Socket> {
+        if !self.failed.swap(true, Ordering::Relaxed) {
+            return Err(io::Error::other("Too many open files"));
+        }
+        Acceptor::accept(&self.listener).await
+    }
+
+    fn local_addr(&self) -> io::Result<Option<crate::net::SocketAddr>> {
+        Acceptor::local_addr(&self.listener)
+    }
+}
+
+#[test]
+fn test_server_survives_accept_error() {
+    let f = TestFixture::new();
+    let runtime = Runtime::new().unwrap();
+    let listener = FirstAcceptFails {
+        listener: runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap(),
+        failed: AtomicBool::new(false),
+    };
+    let storage = Arc::new(DiskCache::new(
+        f.tempdir.path(),
+        u64::MAX,
+        runtime.handle(),
+        PreprocessorCacheModeConfig::default(),
+        CacheMode::ReadWrite,
+        vec![],
+    ));
+    let srv: SccacheServer<_, Arc<Mutex<MockCommandCreator>>> = SccacheServer::with_listener(
+        listener,
+        runtime,
+        Client::new(),
+        DistClientContainer::new_disabled(),
+        storage,
+        CacheMode::ReadWrite,
+    );
+    let addr = srv.local_addr().unwrap().unwrap();
+    let child = thread::spawn(move || srv.run(future::pending::<()>()));
+
+    let conn = connect_to_server(&addr).unwrap();
+    request_shutdown(conn).unwrap();
+    child.join().unwrap().unwrap();
 }
 
 #[test]
