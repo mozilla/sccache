@@ -82,8 +82,10 @@ const DEFAULT_IDLE_TIMEOUT: u64 = 600;
 #[cfg(feature = "dist-client")]
 const DIST_CLIENT_RECREATE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long to wait after a failed `accept` before trying again.
+/// How long to wait after a failed `accept` before trying again. Doubles with every further
+/// failure, up to `MAX_ACCEPT_RETRY_DELAY`.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+const MAX_ACCEPT_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Result of background server startup.
 #[derive(Debug, Serialize, Deserialize)]
@@ -776,14 +778,19 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         // Create our "server future" which will simply handle all incoming
         // connections in separate tasks.
         let server = async move {
+            let mut retry_delay = ACCEPT_RETRY_DELAY;
             loop {
                 let socket = match listener.accept().await {
-                    Ok(socket) => socket,
+                    Ok(socket) => {
+                        retry_delay = ACCEPT_RETRY_DELAY;
+                        socket
+                    }
                     Err(e) => {
                         // Usually temporary, such as running out of file descriptors.
                         // Ending the server here would abort the compiles in progress.
                         warn!("Failed to accept a connection: {}", e);
-                        sleep(ACCEPT_RETRY_DELAY).await;
+                        sleep(retry_delay).await;
+                        retry_delay = (retry_delay * 2).min(MAX_ACCEPT_RETRY_DELAY);
                         continue;
                     }
                 };

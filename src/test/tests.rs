@@ -142,7 +142,13 @@ fn test_server_shutdown_no_idle() {
     child.join().unwrap();
 }
 
-/// A listener whose first `accept` fails, as it does when the process is out of file descriptors.
+#[cfg(unix)]
+const EMFILE: i32 = libc::EMFILE;
+/// `WSAEMFILE`
+#[cfg(windows)]
+const EMFILE: i32 = 10024;
+
+/// A listener whose first `accept` fails because the process is out of file descriptors.
 struct FirstAcceptFails {
     listener: tokio::net::TcpListener,
     failed: AtomicBool,
@@ -153,7 +159,7 @@ impl Acceptor for FirstAcceptFails {
 
     async fn accept(&self) -> io::Result<Self::Socket> {
         if !self.failed.swap(true, Ordering::Relaxed) {
-            return Err(io::Error::other("Too many open files"));
+            return Err(io::Error::from_raw_os_error(EMFILE));
         }
         Acceptor::accept(&self.listener).await
     }
@@ -161,6 +167,29 @@ impl Acceptor for FirstAcceptFails {
     fn local_addr(&self) -> io::Result<Option<crate::net::SocketAddr>> {
         Acceptor::local_addr(&self.listener)
     }
+}
+
+fn server_with_listener<A: Acceptor>(
+    cache_dir: &Path,
+    runtime: Runtime,
+    listener: A,
+) -> SccacheServer<A, Arc<Mutex<MockCommandCreator>>> {
+    let storage = Arc::new(DiskCache::new(
+        cache_dir,
+        u64::MAX,
+        runtime.handle(),
+        PreprocessorCacheModeConfig::default(),
+        CacheMode::ReadWrite,
+        vec![],
+    ));
+    SccacheServer::with_listener(
+        listener,
+        runtime,
+        Client::new(),
+        DistClientContainer::new_disabled(),
+        storage,
+        CacheMode::ReadWrite,
+    )
 }
 
 #[test]
@@ -173,28 +202,60 @@ fn test_server_survives_accept_error() {
             .unwrap(),
         failed: AtomicBool::new(false),
     };
-    let storage = Arc::new(DiskCache::new(
-        f.tempdir.path(),
-        u64::MAX,
-        runtime.handle(),
-        PreprocessorCacheModeConfig::default(),
-        CacheMode::ReadWrite,
-        vec![],
-    ));
-    let srv: SccacheServer<_, Arc<Mutex<MockCommandCreator>>> = SccacheServer::with_listener(
-        listener,
-        runtime,
-        Client::new(),
-        DistClientContainer::new_disabled(),
-        storage,
-        CacheMode::ReadWrite,
-    );
+    let srv = server_with_listener(f.tempdir.path(), runtime, listener);
     let addr = srv.local_addr().unwrap().unwrap();
     let child = thread::spawn(move || srv.run(future::pending::<()>()));
 
     let conn = connect_to_server(&addr).unwrap();
     request_shutdown(conn).unwrap();
     child.join().unwrap().unwrap();
+}
+
+/// A listener that records when `accept` is called. Only the seventh call succeeds.
+struct SeventhAcceptSucceeds {
+    calls: Arc<Mutex<Vec<tokio::time::Instant>>>,
+}
+
+impl Acceptor for SeventhAcceptSucceeds {
+    type Socket = tokio::io::DuplexStream;
+
+    async fn accept(&self) -> io::Result<Self::Socket> {
+        let mut calls = self.calls.lock().unwrap();
+        calls.push(tokio::time::Instant::now());
+        if calls.len() == 7 {
+            Ok(tokio::io::duplex(1).0)
+        } else {
+            Err(io::Error::from_raw_os_error(EMFILE))
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Option<crate::net::SocketAddr>> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn test_server_backs_off_after_accept_errors() {
+    let f = TestFixture::new();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let calls = Arc::new(Mutex::new(vec![]));
+    let listener = SeventhAcceptSucceeds {
+        calls: calls.clone(),
+    };
+    let srv = server_with_listener(f.tempdir.path(), runtime, listener);
+    srv.run(async { tokio::time::sleep(Duration::from_secs(4)).await })
+        .unwrap();
+
+    let calls = calls.lock().unwrap();
+    let delays: Vec<_> = calls
+        .windows(2)
+        .map(|w| (w[1] - w[0]).as_millis())
+        .collect();
+    assert_eq!(delays[..8], [100, 200, 400, 800, 1000, 1000, 0, 100]);
 }
 
 #[test]
