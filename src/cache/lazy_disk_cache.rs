@@ -10,21 +10,33 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::cache::CacheMode;
 use crate::errors::*;
 use crate::lru_disk_cache::LruDiskCache;
 use std::ffi::OsString;
 use std::path::Path;
 
 pub enum LazyDiskCache {
-    Uninit { root: OsString, max_size: u64 },
+    Uninit {
+        root: OsString,
+        max_size: u64,
+        rw_mode: CacheMode,
+    },
     Init(LruDiskCache),
 }
 
 impl LazyDiskCache {
     pub fn get_or_init(&mut self) -> Result<&mut LruDiskCache> {
         match self {
-            LazyDiskCache::Uninit { root, max_size } => {
-                *self = LazyDiskCache::Init(LruDiskCache::new(&root, *max_size)?);
+            LazyDiskCache::Uninit {
+                root,
+                max_size,
+                rw_mode,
+            } => {
+                *self = LazyDiskCache::Init(match rw_mode {
+                    CacheMode::ReadOnly => LruDiskCache::open_read_only(&root),
+                    CacheMode::ReadWrite => LruDiskCache::new(&root, *max_size)?,
+                });
                 self.get_or_init()
             }
             LazyDiskCache::Init(d) => Ok(d),
@@ -35,13 +47,6 @@ impl LazyDiskCache {
         match self {
             LazyDiskCache::Uninit { .. } => None,
             LazyDiskCache::Init(d) => Some(d),
-        }
-    }
-
-    pub fn capacity(&self) -> u64 {
-        match self {
-            LazyDiskCache::Uninit { max_size, .. } => *max_size,
-            LazyDiskCache::Init(d) => d.capacity(),
         }
     }
 

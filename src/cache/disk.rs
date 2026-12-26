@@ -39,6 +39,7 @@ pub struct DiskCache {
     pool: tokio::runtime::Handle,
     preprocessor_cache_mode_config: PreprocessorCacheModeConfig,
     preprocessor_cache: Arc<Mutex<LazyDiskCache>>,
+    max_size: u64,
     rw_mode: CacheMode,
     basedirs: Vec<Vec<u8>>,
 }
@@ -57,6 +58,7 @@ impl DiskCache {
             lru: Arc::new(Mutex::new(LazyDiskCache::Uninit {
                 root: root.as_ref().to_os_string(),
                 max_size,
+                rw_mode,
             })),
             pool: pool.clone(),
             preprocessor_cache_mode_config,
@@ -65,7 +67,9 @@ impl DiskCache {
                     .join("preprocessor")
                     .into_os_string(),
                 max_size,
+                rw_mode,
             })),
+            max_size,
             rw_mode,
             basedirs,
         }
@@ -272,12 +276,7 @@ impl CacheStorage for DiskCache {
             .map(|l| l.size()))
     }
     async fn max_size(&self) -> Result<Option<u64>> {
-        Ok(Some(
-            self.lru
-                .lock()
-                .expect("disk cache lock poisoned")
-                .capacity(),
-        ))
+        Ok(Some(self.max_size))
     }
 
     fn basedirs(&self) -> &[Vec<u8>] {
@@ -332,6 +331,7 @@ impl PreprocessorCacheStorage for DiskCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lru_disk_cache::{CACHEDIR_TAG_FILE_NAME, TEMPFILE_PREFIX};
 
     #[test]
     fn test_disk_cache_type_name() {
@@ -355,9 +355,18 @@ mod tests {
     const KEY: &str = "0123456789abcdef";
 
     fn disk_cache(root: &Path, runtime: &tokio::runtime::Runtime, rw_mode: CacheMode) -> DiskCache {
+        sized_disk_cache(root, runtime, rw_mode, 1024 * 1024)
+    }
+
+    fn sized_disk_cache(
+        root: &Path,
+        runtime: &tokio::runtime::Runtime,
+        rw_mode: CacheMode,
+        max_size: u64,
+    ) -> DiskCache {
         DiskCache::new(
             root,
-            1024 * 1024,
+            max_size,
             runtime.handle(),
             PreprocessorCacheModeConfig::default(),
             rw_mode,
@@ -456,6 +465,60 @@ mod tests {
             .unwrap();
         assert!(found.is_some());
         f.assert_untouched();
+    }
+
+    #[test]
+    fn test_read_only_lookup_leaves_directory_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let writer = disk_cache(root, &runtime, CacheMode::ReadWrite);
+        runtime
+            .block_on(writer.put(KEY, CacheWrite::new()))
+            .unwrap();
+        runtime
+            .block_on(writer.put_preprocessor_cache_entry(KEY, PreprocessorCacheEntry::new()))
+            .unwrap();
+        for dir in [root.to_owned(), root.join("preprocessor")] {
+            std::fs::remove_file(dir.join(CACHEDIR_TAG_FILE_NAME)).unwrap();
+            std::fs::write(dir.join(format!("{TEMPFILE_PREFIX}123")), "being written").unwrap();
+        }
+        let files = || {
+            let mut paths: Vec<_> = walkdir::WalkDir::new(root)
+                .into_iter()
+                .map(|e| e.unwrap().into_path())
+                .collect();
+            paths.sort();
+            paths
+        };
+        let before = files();
+
+        // Both entries are larger than the size limit.
+        let reader = sized_disk_cache(root, &runtime, CacheMode::ReadOnly, 1);
+        let hit = runtime.block_on(reader.get(KEY)).unwrap();
+        assert!(matches!(hit, Cache::Hit(_)));
+        let found = runtime
+            .block_on(reader.get_preprocessor_cache_entry(KEY))
+            .unwrap();
+        assert!(found.is_some());
+        assert_eq!(files(), before);
+        assert_eq!(runtime.block_on(reader.max_size()).unwrap(), Some(1));
+    }
+
+    #[test]
+    fn test_read_only_lookup_does_not_create_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("cache");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let reader = disk_cache(&root, &runtime, CacheMode::ReadOnly);
+
+        let miss = runtime.block_on(reader.get(KEY)).unwrap();
+        assert!(matches!(miss, Cache::Miss));
+        assert!(!root.exists());
     }
 
     #[test]
