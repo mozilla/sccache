@@ -225,12 +225,21 @@ impl LruDiskCache {
     /// must not change the directory.
     ///
     /// Unlike `new`, this never creates, tags or removes anything. Making room would mean
-    /// removing files, so the index has no size limit.
-    pub fn open_read_only<T>(path: T) -> Self
+    /// removing files, so the index has no size limit. A missing or unreadable directory is an
+    /// empty cache.
+    pub(crate) fn open_index_only<T>(path: T) -> Result<Self>
     where
         PathBuf: From<T>,
     {
         let root = PathBuf::from(path);
+        if let Err(e) = fs::read_dir(&root) {
+            match e.kind() {
+                io::ErrorKind::NotFound => {}
+                // `new` doesn't fail on this either, and an error can fail the compile.
+                io::ErrorKind::PermissionDenied => warn!("Using an empty cache: {}", e),
+                _ => return Err(e.into()),
+            }
+        }
         let mut lru = LruCache::with_meter(u64::MAX, FileSize);
         for (file, size) in get_all_files(&root) {
             let name = file.file_name().expect("Bad path?");
@@ -240,12 +249,12 @@ impl LruDiskCache {
             let rel_path = file.strip_prefix(&root).expect("Bad path?");
             lru.insert(rel_path.as_os_str().to_owned(), size);
         }
-        LruDiskCache {
+        Ok(LruDiskCache {
             lru,
             root,
             pending: vec![],
             pending_size: 0,
-        }
+        })
     }
 
     /// Return the current size of all the files in the cache.

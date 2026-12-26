@@ -34,7 +34,7 @@ impl LazyDiskCache {
                 rw_mode,
             } => {
                 *self = LazyDiskCache::Init(match rw_mode {
-                    CacheMode::ReadOnly => LruDiskCache::open_read_only(&root),
+                    CacheMode::ReadOnly => LruDiskCache::open_index_only(&root)?,
                     CacheMode::ReadWrite => LruDiskCache::new(&root, *max_size)?,
                 });
                 self.get_or_init()

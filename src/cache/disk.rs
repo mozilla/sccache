@@ -522,6 +522,22 @@ mod tests {
     }
 
     #[test]
+    fn test_read_only_lookup_reports_unusable_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("cache");
+        std::fs::write(&root, "not a directory").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let reader = disk_cache(&root, &runtime, CacheMode::ReadOnly);
+
+        assert!(runtime.block_on(reader.get(KEY)).is_err());
+        std::fs::remove_file(&root).unwrap();
+        let miss = runtime.block_on(reader.get(KEY)).unwrap();
+        assert!(matches!(miss, Cache::Miss));
+    }
+
+    #[test]
     fn test_preprocessor_entry_written_by_another_cache_is_found() {
         // A second cache on the same directory loads its index from disk, as an sccache
         // server started later does.
