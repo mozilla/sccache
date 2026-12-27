@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use base64::Engine;
+use rsa::pkcs1;
 use sccache::dist::http::{ClientAuthCheck, ClientVisibleMsg};
 use sccache::util::{
     BASE64_URL_SAFE_ENGINE, new_reqwest_blocking_builder, new_reqwest_blocking_client,
@@ -31,21 +32,23 @@ impl Jwk {
             bail!("Cannot handle non-RSA JWK")
         }
 
-        // JWK is big-endian, openssl bignum from_slice is big-endian
+        // JWK and PKCS#1 integers are both big-endian.
         let n = BASE64_URL_SAFE_ENGINE
             .decode(&self.n)
             .context("Failed to base64 decode n")?;
         let e = BASE64_URL_SAFE_ENGINE
             .decode(&self.e)
             .context("Failed to base64 decode e")?;
-        let n_bn = openssl::bn::BigNum::from_slice(&n)
-            .context("Failed to create openssl bignum from n")?;
-        let e_bn = openssl::bn::BigNum::from_slice(&e)
-            .context("Failed to create openssl bignum from e")?;
-        let pubkey = openssl::rsa::Rsa::from_public_components(n_bn, e_bn)
-            .context("Failed to create pubkey from n and e")?;
-        let der: Vec<u8> = pubkey
-            .public_key_to_der_pkcs1()
+
+        let n_bn = pkcs1::UintRef::new(&n).context("Failed to create pkcs1 bignum from n")?;
+        let e_bn = pkcs1::UintRef::new(&e).context("Failed to create pkcs1 bignum from e")?;
+
+        let pubkey = pkcs1::RsaPublicKey {
+            modulus: n_bn,
+            public_exponent: e_bn,
+        };
+
+        let der: Vec<u8> = pkcs1::der::Encode::to_der(&pubkey)
             .context("Failed to convert public key to der pkcs1")?;
         Ok(der)
     }
@@ -332,12 +335,14 @@ mod tests {
 
     #[test]
     fn valid_jwt_check_verifies_rs256_token_against_jwk() {
-        let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
+        use rsa::{RsaPrivateKey, pkcs1::EncodeRsaPrivateKey, traits::PublicKeyParts};
+
+        let rsa = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
         let jwk = Jwk {
             kid: "key".to_owned(),
             kty: "RSA".to_owned(),
-            n: BASE64_URL_SAFE_ENGINE.encode(rsa.n().to_vec()),
-            e: BASE64_URL_SAFE_ENGINE.encode(rsa.e().to_vec()),
+            n: BASE64_URL_SAFE_ENGINE.encode(rsa.n().to_bytes_be()),
+            e: BASE64_URL_SAFE_ENGINE.encode(rsa.e().to_bytes_be()),
         };
         let check = ValidJWTCheck {
             audience: "aud".to_owned(),
@@ -346,7 +351,7 @@ mod tests {
         };
         let mut header = jwt::Header::new(jwt::Algorithm::RS256);
         header.kid = Some(jwk.kid);
-        let key = jwt::EncodingKey::from_rsa_der(&rsa.private_key_to_der().unwrap());
+        let key = jwt::EncodingKey::from_rsa_der(rsa.to_pkcs1_der().unwrap().as_bytes());
         let exp = jwt::get_current_timestamp() + 3600;
         let sign = |aud: &str| {
             let claims = serde_json::json!({ "aud": aud, "iss": "iss", "exp": exp });
@@ -388,6 +393,55 @@ mod tests {
         assert_eq!(
             jwt_err_kind(&tampered),
             jwt::errors::ErrorKind::InvalidSignature
+        );
+    }
+
+    #[test]
+    fn jwk_to_der_pkcs1_encodes_unsigned_big_endian_integers() {
+        let jwk = Jwk {
+            kid: "test".into(),
+            kty: "RSA".into(),
+            n: BASE64_URL_SAFE_ENGINE.encode([0x80, 0x01]),
+            e: BASE64_URL_SAFE_ENGINE.encode([0x01, 0x00, 0x01]),
+        };
+        // The high bit of the modulus requires a leading zero in DER INTEGER.
+        assert_eq!(
+            jwk.to_der_pkcs1().unwrap(),
+            [
+                0x30, 0x0a, 0x02, 0x03, 0x00, 0x80, 0x01, 0x02, 0x03, 0x01, 0x00, 0x01
+            ]
+        );
+    }
+
+    #[test]
+    fn jwk_to_der_pkcs1_rejects_non_rsa_and_invalid_base64() {
+        let mut jwk = Jwk {
+            kid: "test".into(),
+            kty: "EC".into(),
+            n: BASE64_URL_SAFE_ENGINE.encode([0x80, 0x01]),
+            e: BASE64_URL_SAFE_ENGINE.encode([0x01, 0x00, 0x01]),
+        };
+        assert!(
+            jwk.to_der_pkcs1()
+                .unwrap_err()
+                .to_string()
+                .contains("non-RSA")
+        );
+        jwk.kty = "RSA".into();
+        jwk.n = "!".into();
+        assert!(
+            jwk.to_der_pkcs1()
+                .unwrap_err()
+                .to_string()
+                .contains("decode n")
+        );
+        jwk.n = BASE64_URL_SAFE_ENGINE.encode([0x80, 0x01]);
+        jwk.e = "!".into();
+        assert!(
+            jwk.to_der_pkcs1()
+                .unwrap_err()
+                .to_string()
+                .contains("decode e")
         );
     }
 }
