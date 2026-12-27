@@ -3332,29 +3332,6 @@ mod test {
                 stringvec!["--rsp-quoting=windows", "--rsp-quoting=posix"],
                 "-DP=ab",
             ),
-        ] {
-            let mut args = stringvec!["-c", "foo.c", "-o", "foo.o"];
-            args.push(format!("@{}", rsp.display()));
-            args.extend(flags.clone());
-            let parsed = match parse_arguments_clang(args, false) {
-                CompilerArguments::Ok(args) => args,
-                o => panic!("Got unexpected parse result: {:?}", o),
-            };
-            let mut expected_args = ovec![expected];
-            expected_args.extend(flags.iter().map(OsString::from));
-            assert_eq!(expected_args, parsed.common_args, "{flags:?}");
-        }
-    }
-
-    #[test]
-    fn test_parse_arguments_clang_rsp_quoting_unknown_value() {
-        let td = tempfile::Builder::new()
-            .prefix("sccache")
-            .tempdir()
-            .unwrap();
-        let rsp = td.path().join("args");
-        fs::write(&rsp, r"-DP=a\b").unwrap();
-        for (flags, expected) in [
             (stringvec!["--rsp-quoting=bogus"], "-DP=ab"),
             (
                 stringvec!["--rsp-quoting=windows", "--rsp-quoting=bogus"],

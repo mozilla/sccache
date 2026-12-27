@@ -654,10 +654,7 @@ fn cl_env_args(
         };
         return Err(error_message);
     };
-    let value = value.to_owned();
-    Ok(SplitMsvcResponseFileArgs::from(&value)
-        .map(OsString::from)
-        .collect())
+    Ok(split_msvc_response_file_args(value))
 }
 
 fn is_cl_env_var(key: &OsStr) -> bool {
@@ -1651,17 +1648,6 @@ struct SplitMsvcResponseFileArgs<'a> {
     /// String slice of the file content that is being parsed.
     /// Slice is mutated as this iterator is executed.
     file_content: &'a str,
-}
-
-impl<'a, T> From<&'a T> for SplitMsvcResponseFileArgs<'a>
-where
-    T: AsRef<str> + 'static,
-{
-    fn from(file_content: &'a T) -> Self {
-        Self {
-            file_content: file_content.as_ref(),
-        }
-    }
 }
 
 impl SplitMsvcResponseFileArgs<'_> {
