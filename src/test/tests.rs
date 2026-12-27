@@ -39,8 +39,6 @@ use tokio::runtime::Runtime;
 struct ServerOptions {
     /// The server's idle shutdown timeout.
     idle_timeout: Option<u64>,
-    /// The maximum size of the disk cache.
-    cache_size: Option<u64>,
 }
 
 /// Run a server on a background thread, and return a tuple of useful things.
@@ -66,37 +64,15 @@ where
     let options = options.into();
     let cache_dir = cache_dir.to_path_buf();
 
-    let cache_size = options
-        .as_ref()
-        .and_then(|o| o.cache_size.as_ref())
-        .copied()
-        .unwrap_or(u64::MAX);
     // Create a server on a background thread, get some useful bits from it.
     let (tx, rx) = mpsc::channel();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let handle = thread::spawn(move || {
         let runtime = Runtime::new().unwrap();
-        let dist_client = DistClientContainer::new_disabled();
-        let storage = Arc::new(DiskCache::new(
-            &cache_dir,
-            cache_size,
-            runtime.handle(),
-            PreprocessorCacheModeConfig::default(),
-            CacheMode::ReadWrite,
-            vec![],
-        ));
-
-        let client = Client::new();
-        let srv = SccacheServer::new(
-            0,
-            runtime,
-            client,
-            dist_client,
-            storage,
-            CacheMode::ReadWrite,
-        )
-        .unwrap();
-        let mut srv: SccacheServer<_, Arc<Mutex<MockCommandCreator>>> = srv;
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let mut srv = server_with_listener(&cache_dir, runtime, listener);
         let addr = srv.local_addr().unwrap().unwrap();
         assert!(matches!(addr, crate::net::SocketAddr::Net(a) if a.port() > 0));
         if let Some(options) = options
@@ -133,7 +109,6 @@ fn test_server_shutdown_no_idle() {
         f.tempdir.path(),
         ServerOptions {
             idle_timeout: Some(0),
-            ..Default::default()
         },
     );
 
@@ -141,12 +116,6 @@ fn test_server_shutdown_no_idle() {
     request_shutdown(conn).unwrap();
     child.join().unwrap();
 }
-
-#[cfg(unix)]
-const EMFILE: i32 = libc::EMFILE;
-/// `WSAEMFILE`
-#[cfg(windows)]
-const EMFILE: i32 = 10024;
 
 /// A listener whose first `accept` fails because the process is out of file descriptors.
 struct FirstAcceptFails {
@@ -159,7 +128,7 @@ impl Acceptor for FirstAcceptFails {
 
     async fn accept(&self) -> io::Result<Self::Socket> {
         if !self.failed.swap(true, Ordering::Relaxed) {
-            return Err(io::Error::from_raw_os_error(EMFILE));
+            return Err(io::Error::other("Too many open files"));
         }
         Acceptor::accept(&self.listener).await
     }
@@ -225,7 +194,7 @@ impl Acceptor for SeventhAcceptSucceeds {
         if calls.len() == 7 {
             Ok(tokio::io::duplex(1).0)
         } else {
-            Err(io::Error::from_raw_os_error(EMFILE))
+            Err(io::Error::other("Too many open files"))
         }
     }
 
@@ -266,7 +235,6 @@ fn test_server_idle_timeout() {
         f.tempdir.path(),
         ServerOptions {
             idle_timeout: Some(1),
-            ..Default::default()
         },
     );
     // Don't connect to it.
