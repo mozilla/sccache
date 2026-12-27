@@ -537,6 +537,22 @@ mod tests {
         assert!(matches!(miss, Cache::Miss));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_read_only_lookup_treats_unreadable_directory_as_empty() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let f = read_only_fixture(Stored::CompileEntry);
+        let root = f.dir.path();
+        std::fs::set_permissions(root, PermissionsExt::from_mode(0o000)).unwrap();
+        // Permissions don't apply to root, so there is nothing to test.
+        if std::fs::read_dir(root).is_err() {
+            let miss = f.runtime.block_on(f.reader().get(KEY)).unwrap();
+            assert!(matches!(miss, Cache::Miss));
+        }
+        std::fs::set_permissions(root, PermissionsExt::from_mode(0o700)).unwrap();
+    }
+
     #[test]
     fn test_preprocessor_entry_written_by_another_cache_is_found() {
         // A second cache on the same directory loads its index from disk, as an sccache
