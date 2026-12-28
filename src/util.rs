@@ -110,11 +110,18 @@ impl Digest {
     /// See [`TimeMacroFinder`] for more details.
     pub fn reader_sync_time_macros<R: Read>(reader: R) -> Result<(String, TimeMacroFinder)> {
         let mut finder = TimeMacroFinder::new();
-
-        Ok((
-            Self::reader_sync_with(reader, |visit| finder.find_time_macros(visit))?.finish(),
-            finder,
-        ))
+        let mut is_utf16 = None;
+        let digest = Self::reader_sync_with(reader, |visit| {
+            // Only cl.exe reads UTF-16, and needs the byte order mark for that.
+            let has_mark = || visit.starts_with(b"\xff\xfe") || visit.starts_with(b"\xfe\xff");
+            if *is_utf16.get_or_insert_with(has_mark) {
+                let ascii: Vec<u8> = visit.iter().copied().filter(|b| *b != 0).collect();
+                finder.find_time_macros(&ascii);
+            } else {
+                finder.find_time_macros(visit);
+            }
+        })?;
+        Ok((digest.finish(), finder))
     }
 
     /// Calculate the BLAKE3 digest of the contents of `path`, running
@@ -1966,6 +1973,19 @@ mod tests {
             data[start..][..b"__TIME__".len()].copy_from_slice(b"__TIME__");
             let finder = Digest::reader_sync_time_macros(data.as_slice()).unwrap().1;
             assert!(finder.found_time());
+        }
+    }
+
+    #[test]
+    fn test_time_macro_in_utf16() {
+        for to_bytes in [u16::to_le_bytes, u16::to_be_bytes] {
+            // The second one is split by the chunk boundary.
+            for padding in [0, 4090] {
+                let source = format!("\u{feff}{}__TIME__", " ".repeat(padding));
+                let source: Vec<u8> = source.encode_utf16().flat_map(to_bytes).collect();
+                let finder = Digest::reader_sync_time_macros(&*source).unwrap().1;
+                assert!(finder.found_time() && !finder.found_date());
+            }
         }
     }
 
