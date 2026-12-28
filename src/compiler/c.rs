@@ -136,6 +136,19 @@ impl ParsedArguments {
             .unwrap_or(Cow::Borrowed("Unknown filename"))
     }
 
+    /// `common_args` as they go into the hash: with the path of the `.dwo`
+    /// file, because the object contains it. The compiler must not see this
+    /// define, as it rejects a precompiled header built with another value.
+    pub fn hashed_common_args(&self) -> Vec<OsString> {
+        let mut args = self.common_args.clone();
+        if let Some(dwo) = self.outputs.get("dwo") {
+            let mut define = OsString::from("-D_gsplit_dwarf_path=");
+            define.push(&dwo.path);
+            args.push(define);
+        }
+        args
+    }
+
     /// The distinct architectures given with `-arch`, in command line order.
     pub fn archs(&self) -> Vec<&OsString> {
         use itertools::Itertools as _;
@@ -440,7 +453,7 @@ where
         let mut preprocessor_and_arch_args = self.parsed_args.preprocessor_args.clone();
         preprocessor_and_arch_args.extend(self.parsed_args.arch_args.clone());
         // common_args is used in preprocessing too
-        preprocessor_and_arch_args.extend(self.parsed_args.common_args.clone());
+        preprocessor_and_arch_args.extend(self.parsed_args.hashed_common_args());
 
         let absolute_input_path: Cow<'_, _> = if self.parsed_args.input.is_absolute() {
             Cow::Borrowed(&self.parsed_args.input)
@@ -701,7 +714,7 @@ where
 
         // Create an argument vector containing both common and arch args, to
         // use in creating a hash key
-        let mut common_and_arch_args = self.parsed_args.common_args.clone();
+        let mut common_and_arch_args = self.parsed_args.hashed_common_args();
         common_and_arch_args.extend(self.parsed_args.arch_args.clone());
 
         let key = HashKeyParams::new(
