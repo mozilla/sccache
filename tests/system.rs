@@ -3172,6 +3172,29 @@ fn test_msvc_include_directories_next_to_the_basedirs() {
     stop_local_daemon();
 }
 
+#[test]
+#[cfg(target_env = "msvc")]
+fn test_msvc_analysis_report_is_restored() {
+    let _ = env_logger::try_init();
+    let tempdir = msvc_tempdir();
+    let dir = tempdir.path();
+    let compiler = start_msvc_daemon(dir, &[]);
+    write_backdated(&dir.join("a.c"), "int f(void) { return 1; }\n");
+    let report = dir.join("a.nativecodeanalysis.xml");
+    let compile = || {
+        let mut cmd = compiler.compile(dir, "a.c", "a.obj");
+        cmd.arg("/analyze").assert().success();
+        fs::read(&report).unwrap()
+    };
+
+    let first = compile();
+    fs::remove_file(&report).unwrap();
+    assert_eq!(first, compile());
+    assert_hits_and_misses(1, 1);
+
+    stop_local_daemon();
+}
+
 /// A build system tracks the headers named there.
 #[test]
 #[cfg(target_env = "msvc")]

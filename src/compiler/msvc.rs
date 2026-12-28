@@ -1176,6 +1176,37 @@ pub fn parse_arguments(
             },
         );
     }
+    let analyze: Vec<_> = common_args
+        .iter()
+        .filter_map(|arg| {
+            arg.to_str()?
+                .trim_start_matches(['-', '/'])
+                .strip_prefix("analyze")
+        })
+        .collect();
+    let is_analyzed = !is_clang && analyze.last().is_some_and(|option| *option != "-");
+    if is_analyzed {
+        // The report goes to another file, or there is no object.
+        if analyze.iter().any(|option| {
+            option.starts_with(":log")
+                || option.starts_with(":only")
+                || (option.starts_with(":autolog") && *option != ":autolog-")
+        }) {
+            cannot_cache!("-analyze");
+        }
+        if !analyze.contains(&":autolog-")
+            && let Some(obj) = outputs.get("obj")
+        {
+            let path = obj.path.with_extension("nativecodeanalysis.xml");
+            outputs.insert(
+                "analysis",
+                ArtifactDescriptor {
+                    path,
+                    optional: true,
+                },
+            );
+        }
+    }
     // -Fd is not taken into account unless -Zi or -ZI are given
     // Clang is currently unable to generate PDB files
     if debug_info && !is_clang {
@@ -4050,6 +4081,34 @@ mod test {
             };
             assert_eq!(parsed.outputs.contains_key("pdb"), has_pdb, "{args:?}");
             assert_eq!(parsed.common_args[1..], args.map(OsString::from));
+        }
+    }
+
+    #[test]
+    fn test_analysis_report() {
+        let report = |extra: &[&str]| {
+            let mut args = ovec!["-c", "foo.c", "-Foout/foo.obj"];
+            args.extend(extra.iter().map(OsString::from));
+            match parse_arguments(args) {
+                CompilerArguments::Ok(parsed) => {
+                    Some(parsed.outputs.get("analysis").map(|a| a.path.clone()))
+                }
+                _ => None,
+            }
+        };
+        let path = PathBuf::from("out/foo.nativecodeanalysis.xml");
+        for (extra, expected) in [
+            (&["/analyze"][..], Some(Some(path.clone()))),
+            (&["-analyze:WX-"], Some(Some(path.clone()))),
+            (&["/analyze-", "/analyze"], Some(Some(path))),
+            (&[], Some(None)),
+            (&["/analyze", "/analyze-"], Some(None)),
+            (&["/analyze", "/analyze:autolog-"], Some(None)),
+            (&["/analyze", "/analyze:logfoo.xml"], None),
+            (&["/analyze:autolog"], None),
+            (&["/analyze:only"], None),
+        ] {
+            assert_eq!(report(extra), expected, "{extra:?}");
         }
     }
 
