@@ -3316,6 +3316,90 @@ fn test_msvc_depend_mode_does_not_show() {
     stop_local_daemon();
 }
 
+/// Makes a precompiled header out of `pch.h`, and compiles `use.cpp` with it.
+#[cfg(target_env = "msvc")]
+fn compile_with_pch(compiler: &Compiler, dir: &Path) -> [Vec<u8>; 2] {
+    for (flag, name) in [("/Ycpch.h", "pch"), ("/Yupch.h", "use")] {
+        let output = compiler
+            .compile(dir, &format!("{name}.cpp"), &format!("{name}.obj"))
+            .args([flag, "/Fppch.pch", "/Z7", "/W4", "/WX"])
+            .env("SCCACHE_DEPEND", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    ["pch.pch", "use.obj"].map(|name| {
+        let contents = fs::read(dir.join(name)).unwrap();
+        fs::remove_file(dir.join(name)).unwrap();
+        contents
+    })
+}
+
+#[test]
+#[cfg(target_env = "msvc")]
+fn test_msvc_pch() {
+    let _ = env_logger::try_init();
+    let tempdir = msvc_tempdir();
+    let dir = tempdir.path().join("src");
+    let compiler = start_msvc_daemon(tempdir.path(), &[]);
+    write_backdated(&dir.join("pch.cpp"), "#include \"pch.h\"\n");
+    write_backdated(&dir.join("own.h"), "int f();\n");
+    write_backdated(
+        &dir.join("use.cpp"),
+        "#include \"pch.h\"\n#include \"own.h\"\nint f() { return V; }\n",
+    );
+    let compile = |value: u32| {
+        // The preprocessor does not print the macro.
+        let header = format!("#include <stdio.h>\n#define V {value}\n");
+        write_backdated(&dir.join("pch.h"), &header);
+        compile_with_pch(&compiler, &dir)
+    };
+
+    let one = compile(1);
+    let two = compile(2);
+    assert!(one[0] != two[0] && one[1] != two[1]);
+    assert_hits_and_misses(0, 4);
+    assert!(one == compile(1));
+    assert!(two == compile(2));
+    assert_hits_and_misses(4, 4);
+    get_stats(|info| {
+        assert_eq!(Some(&2), info.stats.cache_hits.get_adv("c++Header [msvc]"));
+        assert_eq!(Some(&2), info.stats.cache_hits.get_adv("c++ [msvc]"));
+    });
+
+    write_backdated(&dir.join("own.h"), "int f(); // edited\n");
+    compile(2);
+    assert_hits_and_misses(5, 5);
+
+    stop_local_daemon();
+}
+
+/// What uses the time of the compile is not cached, wherever the macro is.
+#[test_case("\"\"", "NOW", 2 ; "no time macro")]
+#[test_case("__TIME__", "NOW", 0 ; "in the precompiled header")]
+#[test_case("\"\"", "__TIME__", 1 ; "in the source file")]
+#[cfg(target_env = "msvc")]
+fn test_msvc_pch_with_a_time_macro(in_header: &str, in_source: &str, hits: u64) {
+    let _ = env_logger::try_init();
+    let tempdir = msvc_tempdir();
+    let dir = tempdir.path().join("src");
+    let compiler = start_msvc_daemon(tempdir.path(), &[]);
+    let header = format!("#include <stdio.h>\n#define NOW {in_header}\n");
+    write_backdated(&dir.join("pch.h"), &header);
+    write_backdated(&dir.join("pch.cpp"), "#include \"pch.h\"\n");
+    let source = format!("#include \"pch.h\"\nextern const char *const now = {in_source};\n");
+    write_backdated(&dir.join("use.cpp"), &source);
+
+    compile_with_pch(&compiler, &dir);
+    compile_with_pch(&compiler, &dir);
+    get_stats(move |info| {
+        assert_eq!(hits, info.stats.cache_hits.all());
+        assert_eq!(2 * (2 - hits), info.stats.non_cacheable_compilations);
+    });
+
+    stop_local_daemon();
+}
+
 #[test]
 fn test_stats_no_server() {
     // Ensure there's no existing sccache server running.

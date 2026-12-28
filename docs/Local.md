@@ -94,6 +94,15 @@ time macro in `/D`. Everything else is compiled as without it.
 - An object is not cached if a file uses `__TIME__`, if it needs a C++ module or a type
   library, or if an input changes during the compile.
 
+### Precompiled headers
+
+Depend mode also caches `cl.exe` compilations that create (`/Yc`) or use (`/Yu`) a precompiled header, which are not cached
+otherwise. They need the name of the `.pch` in `/Fp`, and `/Z7` instead of `/Zi` or `/ZI`. With `/analyze`, or if a macro in the
+precompiled header uses `__DATE__`, `__TIME__` or `__TIMESTAMP__`, they are not cached. They are always compiled locally.
+
+Without `/Brepro`, `cl.exe` writes a different `.pch` each time, so everything that uses one is compiled again after a miss for the
+`.pch` itself.
+
 ## Read-only cache mode
 
 By default, the local cache operates in read/write mode. The `SCCACHE_LOCAL_RW_MODE` environment variable can be set to `READ_ONLY` (or `READ_WRITE`) to modify this behavior.

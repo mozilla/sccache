@@ -43,7 +43,7 @@ pub(super) struct DependMode {
     pub inputs: Vec<PathBuf>,
     /// Where the compiler writes what it includes.
     pub report: TempPath,
-    /// Covers everything but the included files.
+    /// Covers everything but the included files. Empty if it cannot.
     pub key: String,
     /// The included files that led to `key`, and the key they were stored under.
     pub known: Option<(String, Vec<PathBuf>)>,
@@ -79,6 +79,9 @@ impl DependMode {
         included_files: impl FnOnce(&Path) -> Result<Vec<PathBuf>> + Send + 'static,
         pool: tokio::runtime::Handle,
     ) -> Result<ResolvedKey> {
+        if self.key.is_empty() {
+            bail!("the input file uses a time macro");
+        }
         pool.spawn_blocking(move || {
             let files = included_files(&self.report)?;
             let mut files: Vec<_> = files.iter().map(|file| self.cwd.join(file)).collect();

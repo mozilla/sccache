@@ -19,7 +19,7 @@ use crate::compiler::{
     CCompileCommand, Cacheable, ColorMode, CompileCommand, CompilerArguments, Language,
     SingleCompileCommand, clang, gcc, write_temp_file,
 };
-use crate::config::parse_bool;
+use crate::config::{PreprocessorCacheModeConfig, parse_bool};
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::{OsStrExt, TimeMacroFinder, encode_path, env_var_name_matches, run_input_output};
 use crate::{counted_array, dist};
@@ -73,13 +73,22 @@ impl CCompilerImpl for Msvc {
         let Ok(suffix) = cl_env_args(env_vars, "_CL_") else {
             return CompilerArguments::CannotCache("_CL_ environment variable value broken", None);
         };
-        if prefix.is_empty() && suffix.is_empty() {
-            return parse_arguments(arguments, cwd, self.is_clang);
-        }
         let mut combined = prefix;
         combined.extend_from_slice(arguments);
         combined.extend(suffix);
-        parse_arguments(&combined, cwd, self.is_clang)
+        let parsed = parse_arguments(&combined, cwd, self.is_clang);
+        if let CompilerArguments::Ok(parsed_args) = &parsed
+            && let Some(pch) = &parsed_args.msvc_pch
+        {
+            if self.depend_mode_arg(parsed_args, env_vars, cwd).is_none() {
+                cannot_cache!("precompiled header without depend mode");
+            }
+            // For cl.exe to report.
+            if !parsed_args.outputs.contains_key("pch") && !pch.exists() {
+                cannot_cache!("missing precompiled header");
+            }
+        }
+        parsed
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -161,8 +170,23 @@ impl CCompilerImpl for Msvc {
         Some((arg, report.into()))
     }
 
-    fn included_files(&self, report: &Path) -> Result<Vec<PathBuf>> {
-        included_files(&fs::read(report)?)
+    fn included_files(
+        &self,
+        report: &Path,
+        parsed_args: &ParsedArguments,
+        config: PreprocessorCacheModeConfig,
+    ) -> Result<Vec<PathBuf>> {
+        let used_pch = parsed_args
+            .msvc_pch
+            .as_deref()
+            .filter(|_| !parsed_args.outputs.contains_key("pch"));
+        if !config.ignore_time_macros
+            && let Some(pch) = used_pch
+            && has_time_macro_in_pch(pch)?
+        {
+            bail!("a macro in {} uses a time macro", pch.display());
+        }
+        included_files(&fs::read(report)?, used_pch)
     }
 
     fn cached_stdout(
@@ -420,8 +444,23 @@ fn has_time_macro(args: &[OsString]) -> bool {
     })
 }
 
-/// The headers named in what `/sourceDependencies` wrote.
-fn included_files(report: &[u8]) -> Result<Vec<PathBuf>> {
+/// Whether a macro in a precompiled header expands to the time of the compile that
+/// uses it, which the source file does not show.
+fn has_time_macro_in_pch(path: &Path) -> Result<bool> {
+    let file = fs::File::open(path)?;
+    // SAFETY: the mapping is read-only, and Windows does not let anyone truncate a
+    // mapped file.
+    let pch = unsafe { memmap2::Mmap::map(&file)? };
+    // cl.exe 14.42 to 14.51 writes the names once, among those of the predefined
+    // macros, and keeps the macros that a header defines as text.
+    Ok(["__DATE__", "__TIME__", "__TIMESTAMP__"]
+        .iter()
+        .any(|name| memchr::memmem::find_iter(&pch, name).nth(1).is_some()))
+}
+
+/// The headers named in what `/sourceDependencies` wrote. Those in the precompiled
+/// header `used_pch` are not.
+fn included_files(report: &[u8], used_pch: Option<&Path>) -> Result<Vec<PathBuf>> {
     #[derive(Deserialize)]
     #[serde(rename_all = "PascalCase")]
     struct Report {
@@ -431,12 +470,25 @@ fn included_files(report: &[u8]) -> Result<Vec<PathBuf>> {
     #[serde(rename_all = "PascalCase")]
     struct Data {
         includes: Vec<PathBuf>,
+        #[serde(default, rename = "PCH")]
+        pch: String,
         /// Modules, for example. Not all versions have the same.
         #[serde(flatten)]
         others: HashMap<String, Value>,
     }
 
-    let Data { includes, others } = serde_json::from_slice::<Report>(report)?.data;
+    let Data {
+        includes,
+        pch,
+        others,
+    } = serde_json::from_slice::<Report>(report)?.data;
+    let is_expected = match used_pch {
+        Some(used_pch) => used_pch.canonicalize()? == Path::new(&pch).canonicalize()?,
+        None => pch.is_empty(),
+    };
+    if !is_expected {
+        bail!("used the precompiled header {pch:?} instead of {used_pch:?}");
+    }
     if let Some((name, value)) = others
         .iter()
         .find(|(name, value)| *name != "Source" && **value != json!("") && **value != json!([]))
@@ -492,6 +544,10 @@ ArgData! {
     Output(PathBuf),
     DepFile(PathBuf),
     ProgramDatabase(PathBuf),
+    PchFile(PathBuf),
+    PchCreate(OsString),
+    PchUse(OsString),
+    PchDisable,
     DebugInfo,
     DebugInfoInObject,
     PassThrough, // Miscellaneous flags that don't prevent caching.
@@ -551,7 +607,7 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     msvc_take_arg!("Fi", PathBuf, Concatenated, TooHardPath),
     msvc_take_arg!("Fm", PathBuf, Concatenated, PassThroughWithPath), // No effect if /c is specified.
     msvc_take_arg!("Fo", PathBuf, Concatenated, Output),
-    msvc_take_arg!("Fp", PathBuf, Concatenated, TooHardPath), // allows users to specify the name for a PCH (when using /Yu or /Yc), PCHs are not supported in sccache.
+    msvc_take_arg!("Fp", PathBuf, Concatenated, PchFile), // allows users to specify the name for a PCH (when using /Yu or /Yc)
     msvc_take_arg!("Fr", PathBuf, Concatenated, TooHardPath),
     msvc_take_arg!("Ft", PathBuf, Concatenated, TooHardPath), // #import include paths - not yet supported.
     msvc_flag!("Fx", TooHardFlag),
@@ -649,11 +705,12 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     msvc_take_arg!("Wv:", OsString, Concatenated, PassThroughWithSuffix),
     msvc_flag!("X", PassThrough),
     msvc_take_arg!("Xclang", OsString, Separated, XClang),
-    msvc_flag!("Y-", PassThrough), // Disable another PCH options
+    msvc_flag!("Y-", PchDisable), // Disable another PCH options
     msvc_take_arg!("YI", OsString, Concatenated, PassThroughWithSuffix), // Has no effect without /Yc
     msvc_flag!("YI-", PassThrough), // Has no effect without /Yc
-    msvc_take_arg!("Yc", PathBuf, Concatenated, TooHardPath), // Compile PCH - not yet supported.
+    msvc_take_arg!("Yc", OsString, Concatenated, PchCreate),
     msvc_flag!("Yd", PassThrough),
+    msvc_take_arg!("Yu", OsString, Concatenated, PchUse),
     msvc_flag!("Z7", DebugInfoInObject), // Add debug info to .obj files.
     msvc_take_arg!("ZH:", OsString, Concatenated, PassThroughWithSuffix),
     msvc_flag!("ZI", DebugInfo), // Implies /FC, which puts absolute paths in error messages -> TooHardFlag?
@@ -800,8 +857,6 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("@", PathBuf, Concatenated, TooHardPath),
 ]);
 
-// TODO: what to do with precompiled header flags? eg: /Yc, /YI, /Yu
-
 /// Options from `CL` are prepended and options from `_CL_` are appended.
 /// The first `#` in each token stands for `=`.
 fn cl_env_args(
@@ -865,6 +920,10 @@ pub fn parse_arguments(
     let mut compilation_flag = OsString::new();
     let mut debug_info = false;
     let mut pdb = None;
+    let mut pch_file = None;
+    let mut pch_create = false;
+    let mut pch_use = false;
+    let mut pch_disable = false;
     let mut depfile = None;
     let mut too_hard_for_preprocessor_cache_mode = None;
     let mut show_includes = false;
@@ -917,6 +976,10 @@ pub fn parse_arguments(
             // The last one counts.
             Some(DebugInfo) => debug_info = true,
             Some(DebugInfoInObject) => debug_info = false,
+            Some(PchFile(p)) => pch_file = Some(p.clone()),
+            Some(PchCreate(_)) => pch_create = true,
+            Some(PchUse(_)) => pch_use = true,
+            Some(PchDisable) => pch_disable = true,
             Some(PreprocessorArgument(_))
             | Some(PreprocessorArgumentPath(_))
             | Some(ExtraHashFile(_))
@@ -981,6 +1044,10 @@ pub fn parse_arguments(
                         .iter_os_strings(),
                 ),
             Some(ProgramDatabase(_))
+            | Some(PchFile(_))
+            | Some(PchCreate(_))
+            | Some(PchUse(_))
+            | Some(PchDisable)
             | Some(ClangProfileGenerate(_))
             | Some(ClangProfileUse(_))
             | Some(ClangModuleFile(_))
@@ -1338,6 +1405,50 @@ pub fn parse_arguments(
         };
     }
 
+    let mut msvc_pch = None;
+    if pch_create || pch_use {
+        let flag = if pch_create { "-Yc" } else { "-Yu" };
+        // The default name depends on the compiler version and the project.
+        let path = pch_file.map(|path| {
+            // cl.exe takes `/Fp:name` too.
+            let name = path.as_os_str().to_string_lossy();
+            PathBuf::from(name.strip_prefix(':').unwrap_or(&name))
+        });
+        match path.filter(|path| !path.to_string_lossy().ends_with(['\\', '/'])) {
+            Some(mut path)
+                if pch_create != pch_use
+                    && !pch_disable
+                    // It checks the modification times of the headers.
+                    && !is_clang
+                    // All that share a precompiled header have to share the pdb too.
+                    && !debug_info
+                    // This makes another file next to the precompiled header.
+                    && !is_analyzed
+                    && language.needs_c_preprocessing()
+                    && !path.as_os_str().is_empty() =>
+            {
+                if path.extension().is_none() {
+                    path.set_extension("pch");
+                }
+                msvc_pch = Some(cwd.join(&path));
+                if pch_create {
+                    outputs.insert(
+                        "pch",
+                        ArtifactDescriptor {
+                            path,
+                            optional: false,
+                        },
+                    );
+                } else {
+                    extra_hash_files.push(cwd.join(path));
+                }
+            }
+            _ => cannot_cache!(flag),
+        }
+    } else if pch_file.is_some() {
+        cannot_cache!("-Fp");
+    }
+
     CompilerArguments::Ok(ParsedArguments {
         input: input.into(),
         double_dash_input,
@@ -1355,6 +1466,7 @@ pub fn parse_arguments(
         uses_external_assembler: false,
         msvc_show_includes: show_includes,
         msvc_explicit_language: explicit_language.is_some(),
+        msvc_pch,
         profile_generate,
         // FIXME: implement color_mode for msvc.
         color_mode: ColorMode::Auto,
@@ -1661,6 +1773,10 @@ fn generate_compile_commands(
     let dist_command = None;
     #[cfg(feature = "dist-client")]
     let dist_command = (|| {
+        // The build server neither has nor returns a precompiled header.
+        if parsed_args.msvc_pch.is_some() {
+            return None;
+        }
         // http://releases.llvm.org/6.0.0/tools/clang/docs/UsersManual.html#clang-cl
         // TODO: Use /T... for language?
         let mut fo = String::from("-Fo");
@@ -1978,6 +2094,7 @@ mod test {
     use crate::server;
     use crate::test::mock_storage::MockStorage;
     use crate::test::utils::*;
+    use test_case::test_case;
 
     fn parse_arguments(arguments: Vec<OsString>) -> CompilerArguments<ParsedArguments> {
         super::parse_arguments(&arguments, &std::env::current_dir().unwrap(), false)
@@ -3733,11 +3850,8 @@ mod test {
     #[test]
     fn test_included_files() {
         let files = |data: Value| {
-            included_files(
-                json!({ "Version": "1.2", "Data": data })
-                    .to_string()
-                    .as_bytes(),
-            )
+            let report = json!({ "Version": "1.2", "Data": data }).to_string();
+            included_files(report.as_bytes(), None)
         };
         assert_eq!(
             files(json!({
@@ -3757,6 +3871,86 @@ mod test {
         ] {
             assert!(files(unsupported.clone()).is_err(), "{unsupported}");
         }
+    }
+
+    #[test]
+    fn test_included_files_with_a_pch() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b] = ["a.pch", "b.pch"].map(|name| dir.path().join(name));
+        for pch in [&a, &b] {
+            std::fs::write(pch, "").unwrap();
+        }
+        let report = json!({ "Data": { "Includes": ["a.h"], "PCH": a } }).to_string();
+        let files = |used_pch| included_files(report.as_bytes(), used_pch);
+        assert_eq!(files(Some(&a)).unwrap(), [Path::new("a.h")]);
+        assert!(files(Some(&b)).is_err());
+        assert!(files(None).is_err());
+    }
+
+    #[test]
+    fn test_parse_arguments_pch() {
+        let cwd = std::env::current_dir().unwrap();
+        for (fp, name) in [
+            ("-Fpout/a.pch", "out/a.pch"),
+            // cl.exe adds the extension, and takes a colon.
+            ("/Fpout/a", "out/a.pch"),
+            ("-Fp:a.pch", "a.pch"),
+        ] {
+            let parse = |flag: &str| {
+                let args = ovec!["-c", "-Z7", flag, fp, "-Foa.obj", "a.cpp"];
+                let CompilerArguments::Ok(parsed) = parse_arguments(args) else {
+                    panic!("not cacheable: {flag} {fp}");
+                };
+                assert_eq!(parsed.msvc_pch, Some(cwd.join(name)));
+                assert_eq!(parsed.common_args, ovec!["-Z7", flag, fp]);
+                parsed
+            };
+            let create = parse("-Ycpch.h");
+            assert_eq!(create.outputs["pch"].path, Path::new(name));
+            assert!(create.extra_hash_files.is_empty());
+            let using = parse("/Yupch.h");
+            assert!(!using.outputs.contains_key("pch"));
+            assert_eq!(using.extra_hash_files, [cwd.join(name)]);
+        }
+    }
+
+    #[test_case(&["-Yupch.h"], "-Yu" ; "the default name")]
+    #[test_case(&["-Yupch.h", "-Fpout/"], "-Yu" ; "the default name in a directory")]
+    #[test_case(&["-Yupch.h", "-Fpa.pch", "-Ycpch.h"], "-Yc" ; "both flags")]
+    #[test_case(&["-Yupch.h", "-Fpa.pch", "/Y-"], "-Yu" ; "turned off")]
+    #[test_case(&["-Yupch.h", "-Fpa.pch", "-Zi", "-Fda.pdb"], "-Yu" ; "a pdb")]
+    #[test_case(&["-Yupch.h", "-Fpa.pch", "/analyze:WX-"], "-Yu" ; "code analysis")]
+    fn test_parse_arguments_pch_unsupported(args: &[&str], why: &'static str) {
+        let mut all = ovec!["-c", "-Foa.obj", "a.cpp"];
+        all.extend(args.iter().map(OsString::from));
+        assert_eq!(
+            parse_arguments(all),
+            CompilerArguments::CannotCache(why, None)
+        );
+    }
+
+    #[test]
+    fn test_pch_needs_depend_mode() {
+        let msvc = Msvc {
+            includes_prefix: String::new(),
+            is_clang: false,
+            version: None,
+            has_source_dependencies: true,
+        };
+        let cwd = std::env::current_dir().unwrap();
+        let args = ovec!["-c", "-Ycpch.h", "-Fpa.pch", "-Foa.obj", "a.cpp"];
+        let on = [("SCCACHE_DEPEND".into(), "1".into())];
+        let parsed = CCompilerImpl::parse_arguments(&msvc, &args, &cwd, &on);
+        assert!(matches!(parsed, CompilerArguments::Ok(_)));
+        assert_eq!(
+            CCompilerImpl::parse_arguments(&msvc, &args, &cwd, &[]),
+            CompilerArguments::CannotCache("precompiled header without depend mode", None)
+        );
+        let args = ovec!["-c", "-Yupch.h", "-Fpmissing.pch", "-Foa.obj", "a.cpp"];
+        assert_eq!(
+            CCompilerImpl::parse_arguments(&msvc, &args, &cwd, &on),
+            CompilerArguments::CannotCache("missing precompiled header", None)
+        );
     }
 
     #[test]
@@ -4379,6 +4573,7 @@ mod test {
             uses_external_assembler: false,
             msvc_show_includes: false,
             msvc_explicit_language: false,
+            msvc_pch: None,
             profile_generate: false,
             color_mode: ColorMode::Auto,
             suppress_rewrite_includes_only: false,
@@ -4647,6 +4842,7 @@ mod test {
             uses_external_assembler: false,
             msvc_show_includes: false,
             msvc_explicit_language: false,
+            msvc_pch: None,
             profile_generate: false,
             color_mode: ColorMode::Auto,
             suppress_rewrite_includes_only: false,

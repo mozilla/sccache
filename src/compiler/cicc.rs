@@ -249,6 +249,7 @@ where
         uses_external_assembler: false,
         msvc_show_includes: false,
         msvc_explicit_language: false,
+        msvc_pch: None,
         profile_generate: false,
         color_mode: ColorMode::Off,
         suppress_rewrite_includes_only: false,

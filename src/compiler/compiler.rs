@@ -790,6 +790,8 @@ where
                 #[cfg(feature = "dist-client")]
                 if may_dist
                     && !compilation.is_locally_preprocessed()
+                    // Always compiled locally.
+                    && deferred_key.is_none()
                     && cache_control == CacheControl::Default
                 {
                     // This compilation only had enough information to find and use a cache entry (or to
@@ -4200,6 +4202,73 @@ LLVM version: 6.0",
                 ))
                 .unwrap()
         }
+    }
+
+    /// The build server has no .pch. It must not start over to preprocess for it either.
+    #[test]
+    #[cfg(feature = "dist-client")]
+    fn test_msvc_pch_is_compiled_locally() {
+        let creator = new_creator();
+        let f = TestFixture::new();
+        let runtime = Runtime::new().unwrap();
+        let pool = runtime.handle().clone();
+        let storage = Arc::new(MockStorage::new(None, false));
+        let dist_client = test_dist::ErrorPutToolchainClient::new();
+        let service = server::SccacheService::mock_with_dist_client(
+            dist_client.clone(),
+            storage.clone(),
+            pool.clone(),
+        );
+        let msvc = Msvc {
+            includes_prefix: String::new(),
+            is_clang: false,
+            version: None,
+            has_source_dependencies: true,
+        };
+        let compiler = runtime
+            .block_on(CCompiler::new(msvc, f.bins[0].clone(), &pool))
+            .unwrap();
+        let cwd = f.tempdir.path().to_owned();
+        std::fs::write(cwd.join("a.c"), "").unwrap();
+        // Otherwise it could have changed during the compile.
+        let backdated = std::time::SystemTime::now() - Duration::from_secs(10);
+        filetime::set_file_mtime(cwd.join("a.c"), backdated.into()).unwrap();
+        let arguments = ovec!["-c", "a.c", "-Yca.h", "-Fpa.pch", "-Foa.obj"];
+        let env_vars = vec![("SCCACHE_DEPEND".into(), "1".into())];
+        let mut hasher = match compiler.parse_arguments(&arguments, &cwd, &env_vars) {
+            CompilerArguments::Ok(h) => h,
+            o => panic!("Bad result from parse_arguments: {:?}", o),
+        };
+        let dir = cwd.clone();
+        next_command_calls(&creator, move |_| {
+            std::fs::write(dir.join("a.obj"), "obj")?;
+            std::fs::write(dir.join("a.pch"), "pch")?;
+            let report = r#"{"Data": {"Includes": []}}"#;
+            std::fs::write(dir.join("a.obj.sccache"), report)?;
+            Ok(MockChild::new(exit_status(0), "", ""))
+        });
+        // Looks up the headers, and finds none.
+        storage.next_get(Ok(Cache::Miss));
+        let (result, _) = runtime
+            .block_on(hasher.get_cached_or_compile(
+                &service,
+                Some(dist_client),
+                creator,
+                storage,
+                arguments,
+                cwd,
+                env_vars,
+                CacheControl::Default,
+                pool,
+            ))
+            .unwrap();
+        assert!(
+            matches!(
+                result,
+                CompileResult::CacheMiss(MissType::Normal, DistType::NoDist, ..)
+            ),
+            "{result:?}"
+        );
     }
 
     // A compile that fails on the build server has to reach the client with its exit code; it used

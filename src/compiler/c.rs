@@ -119,6 +119,10 @@ pub struct ParsedArguments {
     pub msvc_show_includes: bool,
     /// Whether the MSVC input was given with `/Tc` or `/Tp`
     pub msvc_explicit_language: bool,
+    /// The precompiled header that an MSVC compilation uses or, if it is one of the
+    /// outputs, creates. Only depend mode can cache either: what the preprocessor
+    /// prints shows neither the macros in it nor that it is used.
+    pub msvc_pch: Option<PathBuf>,
     /// Whether the compilation is generating profiling or coverage data.
     pub profile_generate: bool,
     /// The color mode.
@@ -246,7 +250,12 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
         None
     }
     /// The files named in the `report` of a compile. An error if it depends on more.
-    fn included_files(&self, _report: &Path) -> Result<Vec<PathBuf>> {
+    fn included_files(
+        &self,
+        _report: &Path,
+        _parsed_args: &ParsedArguments,
+        _config: PreprocessorCacheModeConfig,
+    ) -> Result<Vec<PathBuf>> {
         bail!("depend mode is not supported")
     }
     /// Determine whether `arguments` are supported by this compiler.
@@ -580,18 +589,24 @@ where
 
         if needs_preprocessing
             // The build server is sent preprocessed source.
-            && !may_dist
+            && (!may_dist || self.parsed_args.msvc_pch.is_some())
             && let Some((arg, report)) =
                 self.compiler.depend_mode_arg(&self.parsed_args, &env_vars, &cwd)
             // Without basedirs: nothing would tell the headers of two checkouts apart.
             && let Some(key) = direct_key(&[], false, Some(&*cwd), None)?
+                // Not cached then.
+                .or_else(|| self.parsed_args.msvc_pch.is_some().then(String::new))
         {
             let mut depend_mode = DependMode {
                 storage,
                 config: preprocessor_cache_mode_config,
                 start_of_compilation,
                 cwd: cwd.clone(),
-                inputs: vec![absolute_input_path.clone().into_owned()],
+                inputs: [
+                    &[absolute_input_path.clone().into_owned()],
+                    &*self.parsed_args.extra_hash_files,
+                ]
+                .concat(),
                 report: tempfile::TempPath::try_from_path(cwd.join(report))?,
                 key,
                 known: None,
@@ -607,7 +622,7 @@ where
             };
             let mut parsed_args = self.parsed_args.clone();
             parsed_args.unhashed_args.push(arg);
-            let compiler = self.compiler.clone();
+            let (compiler, args) = (self.compiler.clone(), self.parsed_args.clone());
             return Ok(HashResult {
                 direct_cache_type: match (cache_control, &key) {
                     (CacheControl::Default, Some(_)) => DirectCacheType::Hit,
@@ -615,10 +630,12 @@ where
                     _ => DirectCacheType::NotAttempted,
                 },
                 key: key.unwrap_or_default(),
-                deferred_key: Some(Box::pin(
-                    depend_mode
-                        .resolve(move |report| compiler.included_files(report), pool.clone()),
-                )),
+                deferred_key: Some(Box::pin(depend_mode.resolve(
+                    move |report| {
+                        compiler.included_files(report, &args, preprocessor_cache_mode_config)
+                    },
+                    pool.clone(),
+                ))),
                 compilation: Box::new(CCompilation {
                     parsed_args,
                     is_locally_preprocessed: false,
@@ -884,7 +901,12 @@ where
     }
 
     fn language(&self) -> Language {
-        self.parsed_args.language
+        // As for gcc in the statistics.
+        match self.parsed_args.language {
+            Language::C if self.parsed_args.outputs.contains_key("pch") => Language::CHeader,
+            Language::Cxx if self.parsed_args.outputs.contains_key("pch") => Language::CxxHeader,
+            language => language,
+        }
     }
 }
 
