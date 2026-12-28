@@ -84,8 +84,9 @@ environment of the compile, it compiles right away, has the compiler report the 
 The names of the headers are stored in the cache next to the objects, so this works with any storage, with or without
 preprocessor cache mode. Of the settings of that mode, only `ignore_time_macros` has an effect.
 
-It works with `cl.exe` since Visual Studio 2019 16.7, and not with distributed compilation, `/clr`, `/ZW`, `/sourceDependencies` or a
-time macro in `/D`. Everything else is compiled as without it.
+It works with `cl.exe`, and not with distributed compilation, `/clr`, `/ZW`, `/sourceDependencies` or a time macro in `/D`.
+Everything else is compiled as without it. Before Visual Studio 2019 16.7, the headers are those that `/showIncludes` prints, and
+file names that the OEM code page cannot represent may be mixed up.
 
 - An edit that does not change the preprocessor output, such as one to a comment, is a miss.
 - Only the headers that a compile included are checked. If a header is added where it is now found first, or to be found by

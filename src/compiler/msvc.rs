@@ -16,13 +16,13 @@ use crate::compiler::args::*;
 use crate::compiler::c::{ArtifactDescriptor, CCompilerImpl, CCompilerKind, ParsedArguments};
 use crate::compiler::rust::{COMMAND_LINE_LIMIT, WithResponseFile, arguments_for_spawn_with};
 use crate::compiler::{
-    CCompileCommand, Cacheable, ColorMode, CompileCommand, CompilerArguments, Language,
-    SingleCompileCommand, clang, gcc, write_temp_file,
+    CCompileCommand, Cacheable, ColorMode, CompileCommand, CompileCommandImpl, CompilerArguments,
+    Language, SingleCompileCommand, clang, gcc, write_temp_file,
 };
 use crate::config::{PreprocessorCacheModeConfig, parse_bool};
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::{OsStrExt, TimeMacroFinder, encode_path, env_var_name_matches, run_input_output};
-use crate::{counted_array, dist};
+use crate::{counted_array, dist, server};
 use async_trait::async_trait;
 use fs::File;
 use fs_err as fs;
@@ -145,29 +145,25 @@ impl CCompilerImpl for Msvc {
             arg == "ZW" || arg.starts_with("clr")
         });
         if !is_on
+            || self.is_clang
             || is_managed
-            || !self.has_source_dependencies
             || parsed_args.too_hard_for_preprocessor_cache_mode.is_some()
             || has_time_macro(&parsed_args.preprocessor_args)
         {
             return None;
         }
-        // /Z7 puts the arguments in the object, so not the name of a temporary file.
-        let mut report = parsed_args
-            .outputs
-            .get("obj")?
-            .path
-            .clone()
-            .into_os_string();
-        report.push(".sccache");
+        let report = depend_mode_report(parsed_args)?;
         // cl.exe fails if it cannot write it.
         const MAX_PATH: usize = 260;
         if cwd.join(&report).as_os_str().len() >= MAX_PATH {
             return None;
         }
+        if !self.has_source_dependencies {
+            return Some((SHOW_INCLUDES.into(), report));
+        }
         let mut arg = OsString::from("-sourceDependencies");
         arg.push(&report);
-        Some((arg, report.into()))
+        Some((arg, report))
     }
 
     fn included_files(
@@ -186,7 +182,12 @@ impl CCompilerImpl for Msvc {
         {
             bail!("a macro in {} uses a time macro", pch.display());
         }
-        included_files(&fs::read(report)?, used_pch)
+        let report = fs::read(report)?;
+        if self.has_source_dependencies {
+            included_files(&report, used_pch)
+        } else {
+            shown_includes(&report, &self.includes_prefix)
+        }
     }
 
     fn cached_stdout(
@@ -233,7 +234,82 @@ impl CCompilerImpl for Msvc {
             inner: command,
             _response_file: response_file,
         };
-        Ok((CCompileCommand::new(command), dist_command, cacheable))
+        let command = match depend_mode_report(parsed_args) {
+            Some(report) if parsed_args.unhashed_args.iter().any(|a| a == SHOW_INCLUDES) => {
+                CCompileCommand::new(ShowIncludesCommand {
+                    command,
+                    includes_prefix: self.includes_prefix.clone(),
+                    report: cwd.join(report),
+                    is_shown: parsed_args.msvc_show_includes,
+                })
+            }
+            _ => CCompileCommand::new(command),
+        };
+        Ok((command, dist_command, cacheable))
+    }
+}
+
+const SHOW_INCLUDES: &str = "-showIncludes";
+
+/// Where depend mode has the included files written to. Not a temporary file, as /Z7
+/// puts the arguments in the object.
+fn depend_mode_report(parsed_args: &ParsedArguments) -> Option<PathBuf> {
+    let mut report = parsed_args
+        .outputs
+        .get("obj")?
+        .path
+        .clone()
+        .into_os_string();
+    report.push(".sccache");
+    Some(report.into())
+}
+
+/// A compile with [`SHOW_INCLUDES`], which writes what that prints to `report`.
+struct ShowIncludesCommand<C> {
+    command: C,
+    includes_prefix: String,
+    report: PathBuf,
+    /// Whether the user wants to see it too.
+    is_shown: bool,
+}
+
+#[async_trait]
+impl<C: CompileCommandImpl> CompileCommandImpl for ShowIncludesCommand<C> {
+    fn get_executable(&self) -> PathBuf {
+        self.command.get_executable()
+    }
+    fn get_arguments(&self) -> Vec<OsString> {
+        self.command.get_arguments()
+    }
+    fn get_env_vars(&self) -> Vec<(OsString, OsString)> {
+        self.command.get_env_vars()
+    }
+    fn get_cwd(&self) -> PathBuf {
+        self.command.get_cwd()
+    }
+
+    async fn execute<T>(
+        &self,
+        service: &server::SccacheService<T>,
+        creator: &T,
+    ) -> Result<process::Output>
+    where
+        T: CommandCreatorSync,
+    {
+        let (succeeded, mut output) = match self.command.execute(service, creator).await {
+            Ok(output) => {
+                fs::write(&self.report, &output.stdout)?;
+                (true, output)
+            }
+            Err(e) => (false, e.downcast::<ProcessError>()?.0),
+        };
+        if !self.is_shown {
+            output.stdout = replace_show_includes(&output.stdout, b"", &self.includes_prefix);
+        }
+        if !succeeded {
+            bail!(ProcessError(output));
+        }
+        Ok(output)
     }
 }
 
@@ -495,13 +571,37 @@ fn included_files(report: &[u8], used_pch: Option<&Path>) -> Result<Vec<PathBuf>
     {
         bail!("cannot tell when {name} {value} changes");
     }
-    // These are generated from a type library, which older versions do not name.
+    check_type_libraries(&includes)?;
+    Ok(includes)
+}
+
+/// Fails if one of `includes` was generated from a type library, which `cl.exe` does
+/// not always name.
+fn check_type_libraries(includes: &[PathBuf]) -> Result<()> {
     if let Some(header) = includes.iter().find(|path| {
         path.extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("tlh") || ext.eq_ignore_ascii_case("tli"))
     }) {
         bail!("{} comes from a type library", header.display());
     }
+    Ok(())
+}
+
+/// The headers named in `stdout`, which `/showIncludes` printed.
+fn shown_includes(stdout: &[u8], includes_prefix: &str) -> Result<Vec<PathBuf>> {
+    let stdout = from_local_codepage(stdout)?;
+    let includes: Vec<_> = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix(includes_prefix))
+        // Indented by how deep the #include is.
+        .map(|path| PathBuf::from(path.trim()))
+        .collect();
+    // The prefix is translated, and the language can have changed since it was
+    // detected. The name of the source file is always there.
+    if includes.is_empty() && stdout.lines().count() > 1 {
+        bail!("cannot tell the included files from other output");
+    }
+    check_type_libraries(&includes)?;
     Ok(includes)
 }
 
@@ -3832,8 +3932,11 @@ mod test {
                 "out/a.obj.sccache".into()
             ))
         );
+        assert_eq!(
+            depend_mode_arg(false, "1", &["-DA"]),
+            Some(("-showIncludes".into(), "out/a.obj.sccache".into()))
+        );
         assert_eq!(depend_mode_arg(true, "0", &[]), None);
-        assert_eq!(depend_mode_arg(false, "1", &[]), None);
         let long_path = format!("-Fo{}.obj", "a".repeat(250));
         for extra in [
             &["-DNOW=__TIME__"][..],
@@ -3845,6 +3948,58 @@ mod test {
         ] {
             assert_eq!(depend_mode_arg(true, "1", extra), None, "{extra:?}");
         }
+    }
+
+    #[test_case(true, 0 ; "asked for")]
+    #[test_case(false, 0 ; "not asked for")]
+    #[test_case(false, 2 ; "failed")]
+    fn test_show_includes_command(is_shown: bool, status: ExitStatusValue) {
+        let f = TestFixture::new();
+        let creator = new_creator();
+        let stdout = "a.cpp\nNote: including file: b.h\na.cpp(1): warning\n";
+        next_command(
+            &creator,
+            Ok(MockChild::new(exit_status(status), stdout, "")),
+        );
+        let runtime = single_threaded_runtime();
+        let storage = std::sync::Arc::new(MockStorage::new(None, false));
+        let service = server::SccacheService::mock_with_storage(storage, runtime.handle().clone());
+        let command = ShowIncludesCommand {
+            command: SingleCompileCommand {
+                executable: f.bins[0].clone(),
+                arguments: vec![],
+                env_vars: vec![],
+                cwd: f.tempdir.path().to_owned(),
+                share_jobserver: false,
+            },
+            includes_prefix: "Note: including file: ".to_owned(),
+            report: f.tempdir.path().join("a.obj.sccache"),
+            is_shown,
+        };
+        let output = match command.execute(&service, &creator).wait() {
+            Ok(output) => output,
+            Err(e) => e.downcast::<ProcessError>().unwrap().0,
+        };
+        let hidden = "a.cpp\na.cpp(1): warning\n";
+        let expected = if is_shown { stdout } else { hidden };
+        assert_eq!(output.stdout, expected.as_bytes());
+        let report = fs::read(&command.report).ok();
+        assert_eq!(report, (status == 0).then(|| stdout.into()));
+    }
+
+    #[test]
+    fn test_shown_includes() {
+        let includes = |stdout: &[u8]| shown_includes(stdout, "Note: including file: ");
+        let stdout =
+            b"a.cpp\r\nNote: including file: C:\\b.h\r\nNote: including file:  C:\\c d.h\r\n\
+            a.cpp(3): warning C4189: 'i'\r\n";
+        assert_eq!(
+            includes(stdout).unwrap(),
+            ["C:\\b.h", "C:\\c d.h"].map(PathBuf::from)
+        );
+        assert!(includes(b"a.cpp\r\n").unwrap().is_empty());
+        assert!(includes(b"a.cpp\r\nHinweis: Einlesen der Datei: C:\\b.h\r\n").is_err());
+        assert!(includes(b"a.cpp\r\nNote: including file: C:\\a.tlh\r\n").is_err());
     }
 
     #[test]
