@@ -400,6 +400,7 @@ ArgData! {
     DepFile(PathBuf),
     ProgramDatabase(PathBuf),
     DebugInfo,
+    DebugInfoInObject,
     PassThrough, // Miscellaneous flags that don't prevent caching.
     PassThroughWithPath(PathBuf), // As above, recognised by prefix.
     PassThroughWithSuffix(OsString), // As above, recognised by prefix.
@@ -560,7 +561,7 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     msvc_flag!("YI-", PassThrough), // Has no effect without /Yc
     msvc_take_arg!("Yc", PathBuf, Concatenated, TooHardPath), // Compile PCH - not yet supported.
     msvc_flag!("Yd", PassThrough),
-    msvc_flag!("Z7", PassThrough), // Add debug info to .obj files.
+    msvc_flag!("Z7", DebugInfoInObject), // Add debug info to .obj files.
     msvc_take_arg!("ZH:", OsString, Concatenated, PassThroughWithSuffix),
     msvc_flag!("ZI", DebugInfo), // Implies /FC, which puts absolute paths in error messages -> TooHardFlag?
     msvc_flag!("ZW", PassThrough),
@@ -820,7 +821,9 @@ pub fn parse_arguments(
                 too_hard_for_preprocessor_cache_mode = Some(arg.to_os_string());
             }
             Some(ProgramDatabase(p)) => pdb = Some(p.clone()),
+            // The last one counts.
             Some(DebugInfo) => debug_info = true,
+            Some(DebugInfoInObject) => debug_info = false,
             Some(PreprocessorArgument(_))
             | Some(PreprocessorArgumentPath(_))
             | Some(ExtraHashFile(_))
@@ -891,6 +894,7 @@ pub fn parse_arguments(
             | Some(ClangModuleOutput(_))
             | Some(ClangLanguage(_))
             | Some(DebugInfo)
+            | Some(DebugInfoInObject)
             | Some(PassThrough)
             | Some(PassThroughWithPath(_))
             | Some(PassThroughWithSuffix(_)) => common_args.extend(
@@ -4030,6 +4034,23 @@ mod test {
             CompilerArguments::CannotCache("shared pdb", None),
             parse_arguments(ovec!["-c", "foo.c", "-ZI", "-Fofoo.obj"])
         );
+    }
+
+    #[test]
+    fn test_the_last_debug_information_format_counts() {
+        for (args, has_pdb) in [
+            (["-Zi", "-Z7"], false),
+            (["-ZI", "-Z7"], false),
+            (["-Z7", "-Zi"], true),
+        ] {
+            let mut arguments = ovec!["-c", "foo.c", "-Fdfoo.pdb", "-Fofoo.obj"];
+            arguments.extend(args.map(OsString::from));
+            let CompilerArguments::Ok(parsed) = parse_arguments(arguments) else {
+                panic!("not cacheable: {args:?}");
+            };
+            assert_eq!(parsed.outputs.contains_key("pdb"), has_pdb, "{args:?}");
+            assert_eq!(parsed.common_args[1..], args.map(OsString::from));
+        }
     }
 
     #[test]
