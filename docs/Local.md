@@ -90,7 +90,9 @@ time macro in `/D`. Everything else is compiled as without it.
 - An edit that does not change the preprocessor output, such as one to a comment, is a miss.
 - Only the headers that a compile included are checked. If a header is added where it is now found first, or to be found by
   `__has_include`, the old object is returned until `SCCACHE_RECACHE` replaces it.
-- [`basedirs`](Configuration.md) have no effect: checkouts in different directories do not share objects.
+- With [`basedirs`](Configuration.md), checkouts share objects like with the preprocessor cache, and paths of the checkout inside
+  its files are ignored too. An object is not shared if a header outside the checkout is in no absolute include directory, such
+  as that of `#include "../other/a.h"`. `SCCACHE_BASEDIRS_GIT_ROOT` has no effect.
 - An object is not cached if a file uses `__TIME__`, if it needs a C++ module or a type
   library, or if an input changes during the compile.
 
@@ -101,7 +103,7 @@ otherwise. They need the name of the `.pch` in `/Fp`, and `/Z7` instead of `/Zi`
 precompiled header uses `__DATE__`, `__TIME__` or `__TIMESTAMP__`, they are not cached. They are always compiled locally.
 
 Without `/Brepro`, `cl.exe` writes a different `.pch` each time, so everything that uses one is compiled again after a miss for the
-`.pch` itself.
+`.pch` itself. Checkouts in different directories do not share it.
 
 ## Read-only cache mode
 

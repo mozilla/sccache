@@ -463,6 +463,7 @@ pub fn preprocessor_cache_entry_hash_key(
     config: PreprocessorCacheModeConfig,
     basedirs: &[Vec<u8>],
     git_root: bool,
+    tree_root: Option<&Path>,
 ) -> anyhow::Result<Option<String>> {
     // If you change any of the inputs to the hash, you should change `FORMAT_VERSION`.
     let mut m = Digest::new();
@@ -513,7 +514,7 @@ pub fn preprocessor_cache_entry_hash_key(
     // Strip basedirs from the input file path if configured
     let buf_to_hash = strip_basedirs(&buf, basedirs);
     m.update(&buf_to_hash);
-    let digest = digest_with_time_macros(input_file, config)
+    let digest = digest_with_time_macros(input_file, config, tree_root)
         .with_context(|| format!("while hashing the input file '{}'", input_file.display()))?;
     let Some(digest) = digest else {
         // Disable preprocessor cache mode
@@ -524,12 +525,18 @@ pub fn preprocessor_cache_entry_hash_key(
 }
 
 /// The digest of the file at `path`, and of what the time macros in it expand to.
-/// `None` if that cannot be known.
+/// `None` if that cannot be known. The names of files in `tree_root` do not count.
 pub fn digest_with_time_macros(
     path: &Path,
     config: PreprocessorCacheModeConfig,
+    tree_root: Option<&Path>,
 ) -> anyhow::Result<Option<String>> {
-    let (digest, finder) = file_digest(path, None)?;
+    let (digest, finder) = match tree_root {
+        Some(root) => {
+            Digest::reader_sync_time_macros(&*mangle_depfile(&std::fs::read(path)?, root)?)?
+        }
+        None => file_digest(path, None)?,
+    };
     if config.ignore_time_macros {
         return Ok(Some(digest));
     }
@@ -922,7 +929,7 @@ fn relativize_include(
 }
 
 /// `dir` spelled so that two spellings of the same directory compare equal.
-fn comparable_dir(dir: &Path) -> std::io::Result<Vec<u8>> {
+pub fn comparable_dir(dir: &Path) -> std::io::Result<Vec<u8>> {
     Ok(normalize_dir(&encode_dir(dir)?).into_owned())
 }
 
@@ -1523,6 +1530,7 @@ mod test {
                 PreprocessorCacheModeConfig::activated(),
                 self.basedirs,
                 self.git_root,
+                None,
             )
             .unwrap()
             .expect("no time macros in the input")
@@ -1624,6 +1632,7 @@ mod test {
                 config,
                 &[],
                 false,
+                None,
             )
             .unwrap()
             .unwrap()

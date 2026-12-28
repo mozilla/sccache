@@ -3276,6 +3276,102 @@ fn test_msvc_depend_mode(client_side: bool) {
     stop_local_daemon();
 }
 
+#[test]
+#[cfg(target_env = "msvc")]
+fn test_msvc_depend_mode_in_two_trees() {
+    let _ = env_logger::try_init();
+    let tempdir = msvc_tempdir();
+    let trees = ["tree a", "tree b"].map(|name| tempdir.path().join(name));
+    let compiler = start_msvc_daemon(tempdir.path(), &trees);
+    for tree in &trees {
+        write_backdated(&tree.join("a.h"), "#include <b.h>\n");
+        write_backdated(&tree.join("include").join("b.h"), "#define B 1\n");
+        // Like the sources that CMake generates.
+        let header = tree.join("a.h").to_str().unwrap().replace('\\', "/");
+        let source = format!("#include \"{header}\"\nint f(void) {{ return B; }}\n");
+        write_backdated(&tree.join("a.c"), &source);
+    }
+    let compile = |tree: &Path| {
+        let _ = fs::remove_file(tree.join("a.o"));
+        let mut cmd = compiler.compile(tree, "a.c", "a.o");
+        cmd.env("SCCACHE_DEPEND", "1").arg("/showIncludes");
+        cmd.arg(format!("-I{}", tree.join("include").display()));
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout).replace('/', "\\");
+        (stdout, fs::read(tree.join("a.o")).unwrap())
+    };
+
+    let (first, first_object) = compile(&trees[0]);
+    let (second, second_object) = compile(&trees[1]);
+    assert_hits_and_misses(1, 1);
+    assert!(first_object == second_object);
+    assert!(first.contains("tree a"), "{first}");
+    assert_eq!(first.replace("tree a", "tree b"), second);
+
+    write_backdated(&trees[1].join("include").join("b.h"), "#define B 2\n");
+    assert!(compile(&trees[1]).1 != first_object);
+    assert_hits_and_misses(1, 2);
+    assert!(compile(&trees[0]).1 == first_object);
+    assert_hits_and_misses(2, 2);
+
+    stop_local_daemon();
+}
+
+/// Where such headers are depends on the tree, but their names do not show it.
+#[test]
+#[cfg(target_env = "msvc")]
+fn test_msvc_depend_mode_with_headers_next_to_the_trees() {
+    let _ = env_logger::try_init();
+    let tempdir = msvc_tempdir();
+    let trees = ["a", "b"].map(|name| tempdir.path().join(name).join("tree"));
+    let compiler = start_msvc_daemon(tempdir.path(), &trees);
+    let common = tempdir.path().join("common");
+    write_backdated(&common.join("c.h"), "#define N \"common\"\n");
+    for (tree, value) in trees.iter().zip(["of a", "of b"]) {
+        write_backdated(
+            &tree.parent().unwrap().join("next").join("n.h"),
+            &format!("#define N \"{value}\"\n"),
+        );
+        for (name, header) in [
+            ("n.c", "<n.h>"),
+            ("r.c", "\"../next/n.h\""),
+            ("c.c", "<c.h>"),
+        ] {
+            let source = format!("#include {header}\nconst char *f(void) {{ return N; }}\n");
+            write_backdated(&tree.join(name), &source);
+        }
+    }
+    let compile = |tree: &Path, source: &str, dir: &str| {
+        let mut cmd = compiler.compile(tree, source, "out.o");
+        cmd.env("SCCACHE_DEPEND", "1").arg(format!("-I{dir}"));
+        assert!(cmd.status().unwrap().success());
+        fs::read(tree.join("out.o")).unwrap()
+    };
+
+    for (tree, value) in trees.iter().zip(["of a", "of b"]) {
+        for (source, dir) in [
+            ("n.c", "..\\next"),
+            ("n.c", &format!("{}\\..\\next", tree.display())),
+            ("r.c", "."),
+        ] {
+            let object = compile(tree, source, dir);
+            let object = String::from_utf8_lossy(&object);
+            assert!(object.contains(value), "{source} {dir}");
+        }
+    }
+    // Only from the same tree, for the other spelling of the directory.
+    assert_hits_and_misses(2, 4);
+
+    // The same directory for both trees.
+    for tree in &trees {
+        compile(tree, "c.c", common.to_str().unwrap());
+    }
+    assert_hits_and_misses(3, 5);
+
+    stop_local_daemon();
+}
+
 /// The report of the headers is for sccache alone, whether the compile succeeds or not.
 #[test]
 #[cfg(target_env = "msvc")]
@@ -3370,6 +3466,33 @@ fn test_msvc_pch() {
     write_backdated(&dir.join("own.h"), "int f(); // edited\n");
     compile(2);
     assert_hits_and_misses(5, 5);
+
+    stop_local_daemon();
+}
+
+/// `use.cpp` would not compile with the `.pch` of the other tree, where `#pragma once`
+/// is about another `a.h`.
+#[test]
+#[cfg(target_env = "msvc")]
+fn test_msvc_pch_in_two_trees() {
+    let _ = env_logger::try_init();
+    let tempdir = msvc_tempdir();
+    let trees = ["a", "b"].map(|name| tempdir.path().join(name));
+    let compiler = start_msvc_daemon(tempdir.path(), &trees);
+    for tree in &trees {
+        write_backdated(&tree.join("a.h"), "#pragma once\nstruct A { int i; };\n");
+        write_backdated(&tree.join("pch.h"), "#include \"a.h\"\n");
+        write_backdated(&tree.join("pch.cpp"), "#include \"pch.h\"\n");
+        let source = "#include \"pch.h\"\n#include \"a.h\"\nA a;\n";
+        write_backdated(&tree.join("use.cpp"), source);
+    }
+
+    for hits in [0, 4] {
+        for tree in &trees {
+            compile_with_pch(&compiler, tree);
+        }
+        assert_hits_and_misses(hits, 4);
+    }
 
     stop_local_daemon();
 }

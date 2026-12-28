@@ -15,8 +15,8 @@
 use crate::cache::{FileObjectSource, Storage};
 use crate::compiler::basedirs::{compile_basedirs, compile_uses_git_root, with_worktree_roots};
 use crate::compiler::preprocessor_cache::{
-    compilation_tree_root, normalize_include_path, preprocessor_cache_entry_hash_key,
-    time_macro_adjusted_digest,
+    comparable_dir, compilation_tree_root, normalize_include_path,
+    preprocessor_cache_entry_hash_key, time_macro_adjusted_digest,
 };
 use crate::compiler::{
     Cacheable, ColorMode, Compilation, CompileCommand, Compiler, CompilerArguments, CompilerHasher,
@@ -48,7 +48,7 @@ use std::process;
 use std::sync::{Arc, LazyLock};
 
 use super::CacheControl;
-use super::depend_mode::DependMode;
+use super::depend_mode::{Checkout, DependMode};
 use super::preprocessor_cache::PreprocessorCacheEntry;
 
 /// A generic implementation of the `Compiler` trait for C/C++ compilers.
@@ -555,9 +555,9 @@ where
             tree_root.clone()
         };
 
-        let direct_key = |basedirs: &[Vec<u8>], uses_git_root, hashed_cwd, root: Option<&Path>| {
+        let include_paths = self.compiler.include_paths(&self.parsed_args, &env_vars);
+        let direct_key = |basedirs: &[Vec<u8>], hashed_cwd, root: Option<&Path>, contents_root| {
             let mut extra_hashes = extra_hashes.clone();
-            let include_paths = self.compiler.include_paths(&self.parsed_args, &env_vars);
             if !include_paths.is_empty() {
                 extra_hashes.push(include_paths_digest(&include_paths, &cwd, root));
             }
@@ -575,6 +575,7 @@ where
                 preprocessor_cache_mode_config,
                 basedirs,
                 uses_git_root,
+                contents_root,
             )
         };
 
@@ -587,15 +588,36 @@ where
             self.executable_digest
         );
 
-        if needs_preprocessing
+        let depend_mode_arg = if needs_preprocessing
             // The build server is sent preprocessed source.
             && (!may_dist || self.parsed_args.msvc_pch.is_some())
-            && let Some((arg, report)) =
-                self.compiler.depend_mode_arg(&self.parsed_args, &env_vars, &cwd)
-            // Without basedirs: nothing would tell the headers of two checkouts apart.
-            && let Some(key) = direct_key(&[], false, Some(&*cwd), None)?
-                // Not cached then.
-                .or_else(|| self.parsed_args.msvc_pch.is_some().then(String::new))
+        {
+            self.compiler
+                .depend_mode_arg(&self.parsed_args, &env_vars, &cwd)
+        } else {
+            None
+        };
+        // `#pragma once` in a .pch is about the headers of the checkout that made it.
+        let checkout_root =
+            if depend_mode_arg.is_none() || self.parsed_args.outputs.contains_key("pch") {
+                None
+            } else {
+                entry_root.clone()
+            };
+        let checkout_basedir = checkout_root.as_deref().map(comparable_dir).transpose()?;
+        let checkout = checkout_root
+            .clone()
+            .map(|root| Checkout::new(root, &include_paths, &cwd));
+
+        if let Some((arg, report)) = depend_mode_arg
+            && let Some(key) = direct_key(
+                checkout_basedir.as_slice(),
+                Some(&*cwd),
+                checkout_root.as_deref(),
+                checkout_root.as_deref(),
+            )?
+            // Not cached then.
+            .or_else(|| self.parsed_args.msvc_pch.is_some().then(String::new))
         {
             let mut depend_mode = DependMode {
                 storage,
@@ -607,6 +629,7 @@ where
                     &*self.parsed_args.extra_hash_files,
                 ]
                 .concat(),
+                checkout,
                 report: tempfile::TempPath::try_from_path(cwd.join(report))?,
                 key,
                 known: None,
@@ -646,7 +669,7 @@ where
                     compiler: self.compiler.clone(),
                     cwd,
                     env_vars,
-                    tree_root: None,
+                    tree_root: checkout_root,
                 }),
                 weak_toolchain_key,
             });
@@ -656,12 +679,7 @@ where
             let hashed_cwd = preprocessor_cache_mode_config
                 .hash_working_directory
                 .then_some(&*cwd);
-            direct_key(
-                &direct_basedirs,
-                uses_git_root,
-                hashed_cwd,
-                entry_root.as_deref(),
-            )?
+            direct_key(&direct_basedirs, hashed_cwd, entry_root.as_deref(), None)?
         } else {
             None
         };
@@ -945,7 +963,7 @@ fn invocation_digest(input: &Path, cwd: Option<&Path>, tree_root: Option<&Path>)
 }
 
 /// `path` relative to `dir`, if it is in there.
-fn strip_dir<'a>(path: &'a Path, dir: &Path) -> Option<&'a Path> {
+pub(super) fn strip_dir<'a>(path: &'a Path, dir: &Path) -> Option<&'a Path> {
     let mut components = path.components();
     for expected in dir.components() {
         let (component, expected) = (components.next()?.as_os_str(), expected.as_os_str());

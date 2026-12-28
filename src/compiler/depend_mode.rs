@@ -18,7 +18,7 @@
 //! result, a compile can include other files. The names of those are then stored under
 //! that key, for the lookup to go on with. Nothing that is stored is ever out of date.
 
-use super::c::{CACHE_VERSION, include_is_too_new};
+use super::c::{CACHE_VERSION, include_is_too_new, normalize_path, strip_dir};
 use super::compiler::{ResolvedKey, cache_read_timeout};
 use super::preprocessor_cache::digest_with_time_macros;
 use crate::cache::{Cache, CacheRead, CacheWrite, Storage};
@@ -34,11 +34,51 @@ use tempfile::TempPath;
 
 const INCLUDED_FILES: &str = "included_files";
 
+/// A checkout that shares its results with others. Included files in it are named
+/// relative to its root.
+#[derive(Clone)]
+pub(super) struct Checkout {
+    root: PathBuf,
+    /// Another checkout has other paths for those that depend on where it is.
+    include_dirs: Vec<PathBuf>,
+}
+
+impl Checkout {
+    /// `include_paths` have to be part of the key, with `root` left out.
+    pub fn new(root: PathBuf, include_paths: &[PathBuf], cwd: &Path) -> Self {
+        let include_dirs = include_paths
+            .iter()
+            .map(|path| normalize_path(&cwd.join(path)))
+            // A path relative to the checkout can lead to anywhere in such a directory.
+            .filter(|path| strip_dir(&root, path).is_none())
+            .collect();
+        Self { root, include_dirs }
+    }
+
+    /// Whether another checkout can have included another file than the one with the
+    /// absolute path `file`: one that is found by a path relative to the checkout.
+    fn is_ambiguous(&self, file: &Path) -> bool {
+        file.is_absolute()
+            && !self
+                .include_dirs
+                .iter()
+                .any(|dir| strip_dir(file, dir).is_some())
+    }
+}
+
+/// The absolute `path`, relative to the root of `checkout` if it is in there.
+fn name(checkout: Option<&Checkout>, path: PathBuf) -> PathBuf {
+    checkout
+        .and_then(|checkout| strip_dir(&path, &checkout.root).map(Path::to_owned))
+        .unwrap_or(path)
+}
+
 pub(super) struct DependMode {
     pub storage: Arc<dyn Storage>,
     pub config: PreprocessorCacheModeConfig,
     pub start_of_compilation: SystemTime,
     pub cwd: PathBuf,
+    pub checkout: Option<Checkout>,
     /// The files that `key` was made of.
     pub inputs: Vec<PathBuf>,
     /// Where the compiler writes what it includes.
@@ -58,12 +98,13 @@ impl DependMode {
         )
         .await??
         {
-            let (key, config, start) = (self.key.clone(), self.config, self.start_of_compilation);
+            let (key, checkout) = (self.key.clone(), self.checkout.clone());
+            let (config, start) = (self.config, self.start_of_compilation);
             let (files, next) = pool
                 .spawn_blocking(move || {
                     let files = read_included_files(entry)?;
-                    let digests = digests(&files, config, start)?;
-                    let next = next_key(&key, &files, &digests);
+                    let digests = digests(&files, checkout.as_ref(), config, start)?;
+                    let next = next_key(&key, checkout.as_ref(), &files, &digests);
                     anyhow::Ok((files, next))
                 })
                 .await??;
@@ -84,10 +125,14 @@ impl DependMode {
         }
         pool.spawn_blocking(move || {
             let files = included_files(&self.report)?;
-            let mut files: Vec<_> = files.iter().map(|file| self.cwd.join(file)).collect();
+            let checkout = self.checkout.as_ref();
+            let mut files: Vec<_> = files
+                .iter()
+                .map(|file| name(checkout, self.cwd.join(file)))
+                .collect();
             files.sort_unstable();
             files.dedup();
-            let digests = digests(&files, self.config, self.start_of_compilation)?;
+            let digests = digests(&files, checkout, self.config, self.start_of_compilation)?;
             if let Some(i) = digests.iter().position(Option::is_none) {
                 bail!("{} is gone", files[i].display());
             }
@@ -104,12 +149,12 @@ impl DependMode {
             }
             if let Some((key, _)) = self.known.filter(|(_, known)| *known == files) {
                 return Ok(ResolvedKey {
-                    key: next_key(&key, &files, &digests),
+                    key: next_key(&key, checkout, &files, &digests),
                     included_files: None,
                 });
             }
             Ok(ResolvedKey {
-                key: next_key(&self.key, &files, &digests),
+                key: next_key(&self.key, checkout, &files, &digests),
                 included_files: Some((
                     included_files_key(&self.key),
                     write_included_files(&files)?,
@@ -124,11 +169,14 @@ impl DependMode {
 /// be relied on.
 fn digests(
     files: &[PathBuf],
+    checkout: Option<&Checkout>,
     config: PreprocessorCacheModeConfig,
     start_of_compilation: SystemTime,
 ) -> Result<Vec<Option<String>>> {
-    let digest = |path: &PathBuf| {
-        let digest = digest_with_time_macros(path, config)?
+    let digest = |file: &PathBuf| {
+        let root = checkout.map(|checkout| &*checkout.root);
+        let path = &root.map_or_else(|| file.clone(), |root| root.join(file));
+        let digest = digest_with_time_macros(path, config, root.filter(|_| file.is_relative()))?
             .with_context(|| format!("{} uses a time macro", path.display()))?;
         // Last, so that a change while it was read is noticed.
         let meta = std::fs::metadata(path)?.into();
@@ -148,11 +196,22 @@ fn digests(
 }
 
 /// The key that `key` and the contents of `files` lead to.
-fn next_key(key: &str, files: &[PathBuf], digests: &[Option<String>]) -> String {
+fn next_key(
+    key: &str,
+    checkout: Option<&Checkout>,
+    files: &[PathBuf],
+    digests: &[Option<String>],
+) -> String {
     let mut m = Digest::new();
     m.update(CACHE_VERSION);
     m.delimiter(b"depend_mode");
     m.update(key.as_bytes());
+    if let Some(checkout) = checkout
+        && files.iter().any(|file| checkout.is_ambiguous(file))
+    {
+        m.delimiter(b"tree_root");
+        m.update(checkout.root.as_os_str().as_encoded_bytes());
+    }
     for (path, digest) in files.iter().zip(digests) {
         m.delimiter(b"include");
         m.update(path.as_os_str().as_encoded_bytes());
@@ -191,6 +250,7 @@ mod test {
     use crate::cache::disk::DiskCache;
     use crate::test::utils::single_threaded_runtime;
     use std::time::Duration;
+    use test_case::test_case;
 
     struct Tree {
         dir: tempfile::TempDir,
@@ -232,6 +292,7 @@ mod test {
                 // Later than all the files here.
                 start_of_compilation: SystemTime::now() + Duration::from_secs(10),
                 cwd: self.dir.path().to_owned(),
+                checkout: None,
                 inputs: vec![path("a.c")],
                 report: TempPath::try_from_path(path("a.obj.sccache")).unwrap(),
                 key: "key".to_owned(),
@@ -240,7 +301,13 @@ mod test {
         }
 
         fn find_key(&self) -> Result<(DependMode, Option<String>)> {
-            let mut depend_mode = self.depend_mode();
+            self.find_key_with(self.depend_mode())
+        }
+
+        fn find_key_with(
+            &self,
+            mut depend_mode: DependMode,
+        ) -> Result<(DependMode, Option<String>)> {
             let handle = self.runtime.handle();
             let key = self.runtime.block_on(depend_mode.find_key(handle))?;
             Ok((depend_mode, key))
@@ -249,7 +316,11 @@ mod test {
         /// Look up a compile that would include `files`, and run it on a miss.
         /// Whether it was a hit, and the key.
         fn compile(&self, files: &[&str]) -> Result<(bool, String)> {
-            let (depend_mode, key) = self.find_key()?;
+            self.compile_with(self.depend_mode(), files)
+        }
+
+        fn compile_with(&self, depend_mode: DependMode, files: &[&str]) -> Result<(bool, String)> {
+            let (depend_mode, key) = self.find_key_with(depend_mode)?;
             if let Some(key) = key
                 && let Cache::Hit(_) = self.runtime.block_on(self.storage.get(&key))?
             {
@@ -318,6 +389,34 @@ mod test {
         tree.write("a.h", "__TIME__");
         assert!(tree.find_key().is_err());
         assert!(tree.finish(tree.depend_mode(), &["a.h"]).is_err());
+    }
+
+    #[test_case("include", "include/a.h", "", true ; "in the checkout")]
+    #[test_case("", "a.h", "#include \"{root}/b.h\"", true ; "naming the checkout")]
+    #[test_case("{dir}/common", "../../common/a.h", "", true ; "in a common directory")]
+    #[test_case("", "../next/a.h", "", false ; "next to the checkout")]
+    #[test_case("../next", "../next/a.h", "", false ; "in a relative directory")]
+    #[test_case("{root}/../next", "../next/a.h", "", false ; "in a directory relative to the root")]
+    fn test_headers_of_two_checkouts(include: &str, header: &str, contents: &str, shared: bool) {
+        let tree = Tree::new();
+        let hits = ["one/tree", "two/tree", "one/tree", "two/tree"].map(|root| {
+            let root = tree.dir.path().join(root);
+            // As cl.exe reports it.
+            let header = normalize_path(&root.join(header));
+            std::fs::create_dir_all(header.parent().unwrap()).unwrap();
+            let expand = |text: &str| {
+                text.replace("{root}", root.to_str().unwrap())
+                    .replace("{dir}", tree.dir.path().to_str().unwrap())
+            };
+            std::fs::write(&header, expand(contents)).unwrap();
+            let include = PathBuf::from(expand(include));
+            let mut depend_mode = tree.depend_mode();
+            depend_mode.cwd = root.clone();
+            depend_mode.checkout = Some(Checkout::new(root.clone(), &[include], &root));
+            let header = header.to_str().unwrap();
+            tree.compile_with(depend_mode, &[header]).unwrap().0
+        });
+        assert_eq!(hits, [false, shared, true, true]);
     }
 
     /// What a compile includes can change without a change to what it included before.
