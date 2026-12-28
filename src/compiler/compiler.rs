@@ -29,7 +29,7 @@ use crate::compiler::msvc::Msvc;
 use crate::compiler::nvcc::Nvcc;
 use crate::compiler::nvcc::NvccHostCompiler;
 use crate::compiler::nvhpc::Nvhpc;
-use crate::compiler::preprocessor_cache::{mangle_depfile, unmangle_depfile};
+use crate::compiler::preprocessor_cache::{mangle_depfile, unmangle_depfile, unmangle_stdout};
 use crate::compiler::ptxas::Ptxas;
 use crate::compiler::rust::{Rust, RustupProxy};
 use crate::compiler::tasking_vx::TaskingVX;
@@ -676,7 +676,10 @@ where
                 );
                 let output = process::Output {
                     status: exit_status(0),
-                    stdout: compilation.cached_stdout(entry.get_stdout()),
+                    stdout: compilation.cached_stdout(unmangle_stdout(
+                        entry.get_stdout(),
+                        depfile_root.as_deref(),
+                    )?),
                     stderr: entry.get_stderr(),
                 };
 
@@ -852,11 +855,15 @@ where
                     fmt_duration_as_secs(&duration_compilation)
                 );
                 let start_create_artifact = Instant::now();
+                let stdout = match &depfile_root {
+                    Some(root) => mangle_depfile(&compiler_result.stdout, root)?,
+                    None => Cow::Borrowed(&*compiler_result.stdout),
+                };
                 let mut entry = outputs_to_cache_entry(outputs, depfile_root, &pool)
                     .await
                     .context("failed to zip up compiler outputs")?;
 
-                entry.put_stdout(&compiler_result.stdout)?;
+                entry.put_stdout(&stdout)?;
                 entry.put_stderr(&compiler_result.stderr)?;
                 debug!(
                     "[{}]: Created cache artifact in {}",
@@ -1208,8 +1215,8 @@ where
         true
     }
 
-    /// The basedir the dependency file is relative to: stored in the cache
-    /// without it and restored with it, so another checkout can use it.
+    /// The basedir the dependency file and the output are relative to: stored in
+    /// the cache without it and restored with it, so another checkout can use them.
     fn depfile_root(&self) -> Option<&Path> {
         None
     }

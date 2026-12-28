@@ -2232,7 +2232,7 @@ fn find_gcc_or_clang() -> Option<Compiler> {
     compiler
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, target_env = "msvc"))]
 fn restart_local_daemon_with(dir: &Path, cfg: &sccache::config::FileConfig) {
     write_json_cfg(dir, "sccache-cfg.json", cfg);
     stop_local_daemon();
@@ -2468,7 +2468,7 @@ const DEPFILE_HEADER: &str = "struct S { int a; };\n";
 
 // Preprocessor cache mode refuses to record files modified during the
 // compilation, and would not store an entry at all otherwise.
-#[cfg(unix)]
+#[cfg(any(unix, target_env = "msvc"))]
 fn write_backdated(path: &Path, contents: &str) {
     let backdated =
         filetime::FileTime::from_system_time(SystemTime::now() - Duration::from_secs(10));
@@ -2816,6 +2816,72 @@ fn test_basedirs_git_root() {
     // Turned off, b's entry no longer hands back the object a built.
     compile_with("b", "false");
     stats(3, 3, 2, 4);
+
+    stop_local_daemon();
+}
+
+/// cl.exe reports long paths, and `TEMP` can have a short one like `RUNNER~1`,
+/// which would not match as a basedir.
+#[cfg(target_env = "msvc")]
+fn msvc_tempdir() -> tempfile::TempDir {
+    let parent = std::env::temp_dir().canonicalize().unwrap();
+    let parent = parent.to_str().unwrap().trim_start_matches(r"\\?\");
+    tempfile::Builder::new()
+        .prefix("sccache_system_test")
+        .tempdir_in(parent)
+        .unwrap()
+}
+
+/// Starts a server whose basedirs are `trees`.
+#[cfg(target_env = "msvc")]
+fn start_msvc_daemon(dir: &Path, trees: &[PathBuf]) -> Compiler {
+    let mut cfg = sccache_client_cfg(dir, true);
+    cfg.basedirs = trees
+        .iter()
+        .map(|tree| tree.to_str().unwrap().to_owned())
+        .collect();
+    restart_local_daemon_with(dir, &cfg);
+    zero_stats();
+    find_compilers().remove(0)
+}
+
+#[cfg(target_env = "msvc")]
+fn assert_hits_and_misses(hits: u64, misses: u64) {
+    get_stats(move |info| {
+        assert_eq!(hits, info.stats.cache_hits.all());
+        assert_eq!(misses, info.stats.cache_misses.all());
+    });
+}
+
+/// A build system tracks the headers named there.
+#[test]
+#[cfg(target_env = "msvc")]
+fn test_msvc_show_includes_of_another_basedir() {
+    let _ = env_logger::try_init();
+    let tempdir = msvc_tempdir();
+    let trees = ["tree a", "tree b"].map(|name| tempdir.path().join(name));
+    let compiler = start_msvc_daemon(tempdir.path(), &trees);
+    let compile = |tree: &Path| {
+        let mut cmd = compiler.compile(tree, "a.c", "a.o");
+        let output = cmd.args(["/showIncludes", "/W4"]).output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    for tree in &trees {
+        write_backdated(&tree.join("a.h"), "static int unused(void) { return 1; }\n");
+        write_backdated(&tree.join("a.c"), "#include \"a.h\"\n");
+    }
+
+    let first = compile(&trees[0]);
+    assert!(
+        first.contains(trees[0].join("a.h").to_str().unwrap()),
+        "{first}"
+    );
+    let second = compile(&trees[1]);
+    assert_eq!(first.replace("tree a", "tree b"), second);
+    assert_eq!(first, compile(&trees[0]));
+    assert_hits_and_misses(2, 1);
+    get_stats(|info| assert_eq!(2, info.stats.direct_cache_hits.all()));
 
     stop_local_daemon();
 }

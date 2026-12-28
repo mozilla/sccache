@@ -812,25 +812,44 @@ pub fn unmangle_depfile<'a>(
     let Some(tree_root) = tree_root else {
         return Ok(None);
     };
-    // Not encode_dir(), whose separator is for comparing: this one is written
-    // out and must match the rest of the path on Windows.
+    let root = encode_root(tree_root)?;
+    if root.iter().any(|b| b" \t#$".contains(b)) {
+        return Ok(None);
+    }
+    Ok(Some(Cow::Owned(put_back_root(depfile, &root))))
+}
+
+/// Undo [`mangle_depfile`] for what a compiler printed: any root can be put back, as
+/// make does not read it.
+pub fn unmangle_stdout(stdout: Vec<u8>, tree_root: Option<&Path>) -> std::io::Result<Vec<u8>> {
+    if memchr::memmem::find(&stdout, DEPFILE_ROOT_MARKER).is_none() {
+        return Ok(stdout);
+    }
+    let root = tree_root.map(encode_root).transpose()?.unwrap_or_default();
+    Ok(put_back_root(&stdout, &root))
+}
+
+/// Not encode_dir(), whose separator is for comparing: this one is written
+/// out and must match the rest of the path on Windows.
+fn encode_root(tree_root: &Path) -> std::io::Result<Vec<u8>> {
     let mut root = vec![];
     encode_path(&mut root, tree_root)?;
     if !matches!(root.last(), Some(b'/') | Some(b'\\')) {
         root.extend_from_slice(std::path::MAIN_SEPARATOR_STR.as_bytes());
     }
-    if root.iter().any(|b| b" \t#$".contains(b)) {
-        return Ok(None);
-    }
-    let mut out = Vec::with_capacity(depfile.len());
-    let mut rest = depfile;
+    Ok(root)
+}
+
+fn put_back_root(mangled: &[u8], root: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(mangled.len());
+    let mut rest = mangled;
     while let Some(pos) = memchr::memmem::find(rest, DEPFILE_ROOT_MARKER) {
         out.extend_from_slice(&rest[..pos]);
-        out.extend_from_slice(&root);
+        out.extend_from_slice(root);
         rest = &rest[pos + DEPFILE_ROOT_MARKER.len()..];
     }
     out.extend_from_slice(rest);
-    Ok(Some(Cow::Owned(out)))
+    out
 }
 
 /// Encode `path` with a trailing separator, the way basedirs are spelled so
@@ -1172,6 +1191,19 @@ mod test {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn test_unmangle_stdout() {
+        let tree = std::env::temp_dir().join("tree a");
+        let stdout = |dir: &Path| format!("{}(1): warning\n", dir.join("a.c").display());
+        let mangled = mangle_depfile(stdout(&tree).as_bytes(), &tree)
+            .unwrap()
+            .into_owned();
+        let unmangle = |root| unmangle_stdout(mangled.clone(), root).unwrap();
+        let other = std::env::temp_dir().join("tree b");
+        assert_eq!(unmangle(Some(&other)), stdout(&other).as_bytes());
+        assert_eq!(unmangle(None), stdout(Path::new("")).as_bytes());
     }
 
     fn contents_digest(path: &Path) -> String {
