@@ -106,6 +106,14 @@ impl CCompilerImpl for Msvc {
         .await
     }
 
+    fn include_paths(
+        &self,
+        parsed_args: &ParsedArguments,
+        env_vars: &[(OsString, OsString)],
+    ) -> Vec<PathBuf> {
+        include_paths(parsed_args, env_vars)
+    }
+
     fn cached_stdout(
         &self,
         parsed_args: &ParsedArguments,
@@ -281,6 +289,41 @@ where
     );
 
     bail!("Failed to detect showIncludes prefix")
+}
+
+/// Where headers are looked for, and the files that `/FI` includes.
+fn include_paths(parsed_args: &ParsedArguments, env_vars: &[(OsString, OsString)]) -> Vec<PathBuf> {
+    let mut paths = vec![];
+    let mut args = parsed_args
+        .preprocessor_args
+        .iter()
+        .chain(&parsed_args.common_args)
+        .map(|arg| arg.to_string_lossy());
+    while let Some(arg) = args.next() {
+        let Some(arg) = arg.strip_prefix(['-', '/']) else {
+            continue;
+        };
+        if let Some(path) = ["external:I", "imsvc", "FI", "I"]
+            .iter()
+            .find_map(|flag| arg.strip_prefix(flag))
+        {
+            if path.is_empty() {
+                paths.extend(args.next().map(|path| PathBuf::from(&*path)));
+            } else {
+                paths.push(path.into());
+            }
+        }
+    }
+    for (var, dirs) in env_vars {
+        if ["INCLUDE", "EXTERNAL_INCLUDE"]
+            .iter()
+            .any(|name| env_var_name_matches(var, name))
+        {
+            paths.extend(std::env::split_paths(dirs));
+        }
+    }
+    paths.retain(|path| !path.as_os_str().is_empty());
+    paths
 }
 
 fn replace_show_includes(
@@ -3346,6 +3389,27 @@ mod test {
             CompilerArguments::CannotCache("-Yc", None),
             parse_arguments(ovec!["-c", "-Ycfoo.h", "foo.c"])
         );
+    }
+
+    #[test]
+    fn test_include_paths() {
+        let args = ovec![
+            "-c",
+            "-Ia",
+            "/I",
+            "b",
+            "-FIc.h",
+            "/external:Id",
+            "-Foa.obj",
+            "a.cpp"
+        ];
+        let CompilerArguments::Ok(parsed) = parse_arguments(args) else {
+            panic!("not cacheable");
+        };
+        let env_vars = [("INCLUDE", "e"), ("EXTERNAL_INCLUDE", "f"), ("LIB", "g")]
+            .map(|(name, value)| (name.into(), value.into()));
+        let paths = ["a", "b", "c.h", "d", "e", "f"].map(PathBuf::from);
+        assert_eq!(include_paths(&parsed, &env_vars), paths);
     }
 
     #[test]

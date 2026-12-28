@@ -15,7 +15,8 @@
 use crate::cache::{FileObjectSource, Storage};
 use crate::compiler::basedirs::{compile_basedirs, compile_uses_git_root, with_worktree_roots};
 use crate::compiler::preprocessor_cache::{
-    compilation_tree_root, preprocessor_cache_entry_hash_key, time_macro_adjusted_digest,
+    comparable_dir, compilation_tree_root, preprocessor_cache_entry_hash_key,
+    time_macro_adjusted_digest,
 };
 use crate::compiler::{
     Cacheable, ColorMode, Compilation, CompileCommand, Compiler, CompilerArguments, CompilerHasher,
@@ -224,6 +225,14 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
         _preprocessor_stderr: &[u8],
     ) -> Vec<u8> {
         stdout
+    }
+    /// Where the compiler looks for headers, if the arguments alone do not show it.
+    fn include_paths(
+        &self,
+        _parsed_args: &ParsedArguments,
+        _env_vars: &[(OsString, OsString)],
+    ) -> Vec<PathBuf> {
+        vec![]
     }
     /// Determine whether `arguments` are supported by this compiler.
     fn parse_arguments(
@@ -510,7 +519,18 @@ where
             Cow::Borrowed(&*direct_basedirs)
         };
 
+        let entry_root = compilation_tree_root(&absolute_input_path, &cwd, &direct_basedirs)?;
+        let entry_basedir = entry_root.as_deref().map(comparable_dir).transpose()?;
         let mut preprocessor_key = if use_preprocessor_cache_mode {
+            let mut extra_hashes = extra_hashes.clone();
+            let include_paths = self.compiler.include_paths(&self.parsed_args, &env_vars);
+            if !include_paths.is_empty() {
+                extra_hashes.push(include_paths_digest(
+                    &include_paths,
+                    &cwd,
+                    entry_basedir.as_slice(),
+                ));
+            }
             preprocessor_cache_entry_hash_key(
                 &self.executable_digest,
                 self.parsed_args.language,
@@ -541,11 +561,10 @@ where
         // cache entry records have to be checked against this tree's copies and
         // not against the ones that happened to write the entry, and the
         // dependency file has to name this tree's files.
-        let tree_root = compilation_tree_root(&absolute_input_path, &cwd, &basedirs)?;
-        let entry_root = if uses_git_root {
-            compilation_tree_root(&absolute_input_path, &cwd, &direct_basedirs)?
+        let tree_root = if uses_git_root {
+            compilation_tree_root(&absolute_input_path, &cwd, &basedirs)?
         } else {
-            tree_root.clone()
+            entry_root.clone()
         };
 
         let (preprocessor_output, preprocessor_stderr, include_files) = if needs_preprocessing {
@@ -793,6 +812,24 @@ where
     fn language(&self) -> Language {
         self.parsed_args.language
     }
+}
+
+/// A preprocessor cache entry only checks the headers that a compile opened. Those can
+/// be unchanged while the compiler now finds others, because one of `paths` is another
+/// directory or exists by now. Only the `basedir` of the compile is left out, as an
+/// entry does not look for headers in the others.
+fn include_paths_digest(paths: &[PathBuf], cwd: &Path, basedir: &[Vec<u8>]) -> String {
+    let mut m = Digest::new();
+    for path in paths {
+        let path = normalize_path(&cwd.join(path));
+        m.delimiter(b"include_path");
+        m.update(&strip_basedirs_from_arg(
+            path.as_os_str().as_encoded_bytes(),
+            basedir,
+        ));
+        m.update(&[path.exists() as u8]);
+    }
+    m.finish()
 }
 
 const PRAGMA_GCC_PCH_PREPROCESS: &[u8] = b"pragma GCC pch_preprocess";
