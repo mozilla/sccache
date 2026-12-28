@@ -513,24 +513,32 @@ pub fn preprocessor_cache_entry_hash_key(
     // Strip basedirs from the input file path if configured
     let buf_to_hash = strip_basedirs(&buf, basedirs);
     m.update(&buf_to_hash);
-    let (digest, finder) = file_digest(input_file, None)
+    let digest = digest_with_time_macros(input_file, config)
         .with_context(|| format!("while hashing the input file '{}'", input_file.display()))?;
-    if !config.ignore_time_macros && finder.found_time() {
+    let Some(digest) = digest else {
         // Disable preprocessor cache mode
-        debug!("Found __TIME__ in {}", input_file.display());
         return Ok(None);
-    }
-    let digest = if config.ignore_time_macros {
-        digest
-    } else {
-        let mtime = timestamp_mtime(&finder, input_file);
-        match time_macro_adjusted_digest(digest, &finder, input_file, mtime) {
-            Some(digest) => digest,
-            None => return Ok(None),
-        }
     };
     m.update(digest.as_bytes());
     Ok(Some(m.finish()))
+}
+
+/// The digest of the file at `path`, and of what the time macros in it expand to.
+/// `None` if that cannot be known.
+pub fn digest_with_time_macros(
+    path: &Path,
+    config: PreprocessorCacheModeConfig,
+) -> anyhow::Result<Option<String>> {
+    let (digest, finder) = file_digest(path, None)?;
+    if config.ignore_time_macros {
+        return Ok(Some(digest));
+    }
+    if finder.found_time() {
+        debug!("Found __TIME__ in {}", path.display());
+        return Ok(None);
+    }
+    let mtime = timestamp_mtime(&finder, path);
+    Ok(time_macro_adjusted_digest(digest, &finder, path, mtime))
 }
 
 /// Digest of the contents of `path`, and the time macros found in it.

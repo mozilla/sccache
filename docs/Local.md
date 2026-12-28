@@ -77,6 +77,23 @@ Configuration options and their default values:
 
 See where to write the config in [the configuration doc](Configuration.md).
 
+## Depend mode
+
+On a miss, sccache normally runs the preprocessor to compute the hash key and then compiles. With `SCCACHE_DEPEND=1` in the
+environment of the compile, it compiles right away, has the compiler report the headers it included, and hashes those instead.
+The names of the headers are stored in the cache next to the objects, so this works with any storage, with or without
+preprocessor cache mode. Of the settings of that mode, only `ignore_time_macros` has an effect.
+
+It works with `cl.exe` since Visual Studio 2019 16.7, and not with distributed compilation, `/clr`, `/ZW`, `/sourceDependencies` or a
+time macro in `/D`. Everything else is compiled as without it.
+
+- An edit that does not change the preprocessor output, such as one to a comment, is a miss.
+- Only the headers that a compile included are checked. If a header is added where it is now found first, or to be found by
+  `__has_include`, the old object is returned until `SCCACHE_RECACHE` replaces it.
+- [`basedirs`](Configuration.md) have no effect: checkouts in different directories do not share objects.
+- An object is not cached if a file uses `__TIME__`, if it needs a C++ module or a type
+  library, or if an input changes during the compile.
+
 ## Read-only cache mode
 
 By default, the local cache operates in read/write mode. The `SCCACHE_LOCAL_RW_MODE` environment variable can be set to `READ_ONLY` (or `READ_WRITE`) to modify this behavior.

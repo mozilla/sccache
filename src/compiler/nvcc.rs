@@ -1333,6 +1333,9 @@ where
                                 cwd.to_owned(),
                                 env_vars
                                     .iter()
+                                    // The input is in another temporary directory each
+                                    // time, which is part of its key.
+                                    .filter(|(k, _)| k != "SCCACHE_DEPEND")
                                     .chain([("SCCACHE_DIRECT".into(), "false".into())].iter())
                                     .cloned()
                                     .collect::<Vec<_>>(),

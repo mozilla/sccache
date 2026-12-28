@@ -3228,6 +3228,94 @@ fn test_msvc_show_includes_of_another_basedir() {
     stop_local_daemon();
 }
 
+#[test_case(false ; "with the server")]
+#[test_case(true ; "in client side mode")]
+#[cfg(target_env = "msvc")]
+fn test_msvc_depend_mode(client_side: bool) {
+    let _ = env_logger::try_init();
+    let tempdir = msvc_tempdir();
+    let dir = tempdir.path().join("src");
+    let compiler = start_msvc_daemon(tempdir.path(), &[]);
+    write_backdated(
+        &dir.join("a.c"),
+        "#include <cfg.h>\nint f(void) { return V; }\n",
+    );
+    // Not a letter of any OEM code page, and none may take another for it.
+    let include = dir.join("\u{101}");
+    write_backdated(&dir.join("a").join("cfg.h"), "#define V 0\n");
+    let compile = |value: u32, env: &[(&str, &str)]| {
+        // Only the macro differs, which cl -E does not print for an unused one.
+        write_backdated(&include.join("cfg.h"), &format!("#define V {value}\n"));
+        let _ = fs::remove_file(dir.join("a.o"));
+        let mut cmd = compiler.compile(&dir, "a.c", "a.o");
+        cmd.env("SCCACHE_DEPEND", "1").envs(env.iter().copied());
+        if client_side {
+            cmd.env("SCCACHE_CLIENT_SIDE", "1");
+        }
+        let output = cmd.args(["-I\u{101}", "/showIncludes"]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        (output.stdout, fs::read(dir.join("a.o")).unwrap())
+    };
+
+    let one = compile(1, &[]);
+    assert!(String::from_utf8_lossy(&one.0).contains("cfg.h"));
+    let two = compile(2, &[]);
+    assert!(one.1 != two.1);
+    assert_hits_and_misses(0, 2);
+    assert!(one == compile(1, &[]));
+    assert!(two == compile(2, &[]));
+    assert_hits_and_misses(2, 2);
+    if !client_side {
+        get_stats(|info| assert_eq!(2, info.stats.direct_cache_hits.all()));
+    }
+
+    let recached = compile(2, &[("SCCACHE_RECACHE", "1")]);
+    assert!(recached == compile(2, &[]));
+    assert_hits_and_misses(3, 3);
+
+    stop_local_daemon();
+}
+
+/// The report of the headers is for sccache alone, whether the compile succeeds or not.
+#[test]
+#[cfg(target_env = "msvc")]
+fn test_msvc_depend_mode_does_not_show() {
+    let _ = env_logger::try_init();
+    let tempdir = msvc_tempdir();
+    let dir = tempdir.path().join("src");
+    let compiler = start_msvc_daemon(tempdir.path(), &[]);
+    write_backdated(&dir.join("good.c"), "#include <stdio.h>\nint i;\n");
+    write_backdated(&dir.join("bad.c"), "#include <stdio.h>\nint i = ;\n");
+
+    let files = || {
+        let entries = fs::read_dir(&dir).unwrap();
+        let mut names: Vec<_> = entries.map(|entry| entry.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    for (source, succeeds) in [("good.c", true), ("bad.c", false)] {
+        let run = |mut cmd: Command| {
+            let _ = fs::remove_file(dir.join("a.o"));
+            let output = cmd
+                .args(["/nologo", "/c", "/Foa.o", "/showIncludes", source])
+                .current_dir(&dir)
+                .envs(compiler.env_vars.clone())
+                .output()
+                .unwrap();
+            assert_eq!(output.status.success(), succeeds, "{output:?}");
+            // The client writes \n for \r\n.
+            let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+            (stdout, files())
+        };
+        let mut cmd = sccache_command();
+        cmd.arg(&compiler.exe).env("SCCACHE_DEPEND", "1");
+        assert_eq!(run(cmd), run(Command::new(&compiler.exe)));
+    }
+    assert_hits_and_misses(0, 1);
+
+    stop_local_daemon();
+}
+
 #[test]
 fn test_stats_no_server() {
     // Ensure there's no existing sccache server running.

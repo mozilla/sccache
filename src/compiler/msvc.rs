@@ -19,13 +19,16 @@ use crate::compiler::{
     CCompileCommand, Cacheable, ColorMode, CompileCommand, CompilerArguments, Language,
     SingleCompileCommand, clang, gcc, write_temp_file,
 };
+use crate::config::parse_bool;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
-use crate::util::{OsStrExt, encode_path, env_var_name_matches, run_input_output};
+use crate::util::{OsStrExt, TimeMacroFinder, encode_path, env_var_name_matches, run_input_output};
 use crate::{counted_array, dist};
 use async_trait::async_trait;
 use fs::File;
 use fs_err as fs;
 use log::Level::Debug;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufWriter, Read, Write};
@@ -43,6 +46,8 @@ pub struct Msvc {
     pub includes_prefix: String,
     pub is_clang: bool,
     pub version: Option<String>,
+    /// Whether it has `/sourceDependencies`, which came with Visual Studio 2019 16.7.
+    pub has_source_dependencies: bool,
 }
 
 #[async_trait]
@@ -113,6 +118,51 @@ impl CCompilerImpl for Msvc {
         env_vars: &[(OsString, OsString)],
     ) -> Vec<PathBuf> {
         include_paths(parsed_args, env_vars)
+    }
+
+    fn depend_mode_arg(
+        &self,
+        parsed_args: &ParsedArguments,
+        env_vars: &[(OsString, OsString)],
+        cwd: &Path,
+    ) -> Option<(OsString, PathBuf)> {
+        let is_on = env_vars.iter().any(|(key, value)| {
+            key == "SCCACHE_DEPEND" && value.to_str().and_then(parse_bool) == Some(true)
+        });
+        // Managed code refers to more than headers.
+        let is_managed = parsed_args.common_args.iter().any(|arg| {
+            let arg = arg.to_string_lossy();
+            let arg = arg.trim_start_matches(['-', '/']);
+            arg == "ZW" || arg.starts_with("clr")
+        });
+        if !is_on
+            || is_managed
+            || !self.has_source_dependencies
+            || parsed_args.too_hard_for_preprocessor_cache_mode.is_some()
+            || has_time_macro(&parsed_args.preprocessor_args)
+        {
+            return None;
+        }
+        // /Z7 puts the arguments in the object, so not the name of a temporary file.
+        let mut report = parsed_args
+            .outputs
+            .get("obj")?
+            .path
+            .clone()
+            .into_os_string();
+        report.push(".sccache");
+        // cl.exe fails if it cannot write it.
+        const MAX_PATH: usize = 260;
+        if cwd.join(&report).as_os_str().len() >= MAX_PATH {
+            return None;
+        }
+        let mut arg = OsString::from("-sourceDependencies");
+        arg.push(&report);
+        Some((arg, report.into()))
+    }
+
+    fn included_files(&self, report: &Path) -> Result<Vec<PathBuf>> {
+        included_files(&fs::read(report)?)
     }
 
     fn cached_stdout(
@@ -358,6 +408,49 @@ fn include_paths(parsed_args: &ParsedArguments, env_vars: &[(OsString, OsString)
     }
     paths.retain(|path| !path.as_os_str().is_empty());
     paths
+}
+
+/// Whether a macro defined in `args` expands to the time of the compile, which neither
+/// they nor the included files show.
+fn has_time_macro(args: &[OsString]) -> bool {
+    args.iter().any(|arg| {
+        let mut finder = TimeMacroFinder::new();
+        finder.find_time_macros(arg.as_encoded_bytes());
+        finder.found_time_macros()
+    })
+}
+
+/// The headers named in what `/sourceDependencies` wrote.
+fn included_files(report: &[u8]) -> Result<Vec<PathBuf>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Report {
+        data: Data,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Data {
+        includes: Vec<PathBuf>,
+        /// Modules, for example. Not all versions have the same.
+        #[serde(flatten)]
+        others: HashMap<String, Value>,
+    }
+
+    let Data { includes, others } = serde_json::from_slice::<Report>(report)?.data;
+    if let Some((name, value)) = others
+        .iter()
+        .find(|(name, value)| *name != "Source" && **value != json!("") && **value != json!([]))
+    {
+        bail!("cannot tell when {name} {value} changes");
+    }
+    // These are generated from a type library, which older versions do not name.
+    if let Some(header) = includes.iter().find(|path| {
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("tlh") || ext.eq_ignore_ascii_case("tli"))
+    }) {
+        bail!("{} comes from a type library", header.display());
+    }
+    Ok(includes)
 }
 
 fn replace_show_includes(
@@ -1997,6 +2090,7 @@ mod test {
             includes_prefix: String::new(),
             is_clang: false,
             version: None,
+            has_source_dependencies: true,
         };
         let cwd = std::env::current_dir().unwrap();
         let args = ovec!["-c", "foo.c", "-Fofoo.obj"];
@@ -2034,6 +2128,7 @@ mod test {
             includes_prefix: String::new(),
             is_clang: false,
             version: None,
+            has_source_dependencies: true,
         };
         let cwd = std::env::current_dir().unwrap();
         let args = ovec!["-c", "foo.c", "-Fofoo.obj"];
@@ -3544,6 +3639,7 @@ mod test {
                 includes_prefix: String::new(),
                 is_clang: true,
                 version: None,
+                has_source_dependencies: false,
             };
             msvc.include_paths(&parsed, &env_vars)
         };
@@ -3592,6 +3688,74 @@ mod test {
             let env_vars = [(name, dirs.to_str().unwrap())];
             let paths = ["a", "b"].map(PathBuf::from);
             assert_eq!(include_paths(&[], &env_vars), paths, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_depend_mode_arg() {
+        let depend_mode_arg = |has_source_dependencies, value: &str, extra: &[&str]| {
+            let msvc = Msvc {
+                includes_prefix: String::new(),
+                is_clang: false,
+                version: None,
+                has_source_dependencies,
+            };
+            let mut args = ovec!["-c", "a.cpp", "-Foout/a.obj"];
+            args.extend(extra.iter().map(OsString::from));
+            let CompilerArguments::Ok(parsed) = parse_arguments(args) else {
+                panic!("not cacheable: {extra:?}");
+            };
+            let env_vars = [("SCCACHE_DEPEND".into(), value.into())];
+            msvc.depend_mode_arg(&parsed, &env_vars, Path::new("cwd"))
+        };
+        assert_eq!(
+            depend_mode_arg(true, "1", &["-DA"]),
+            Some((
+                "-sourceDependenciesout/a.obj.sccache".into(),
+                "out/a.obj.sccache".into()
+            ))
+        );
+        assert_eq!(depend_mode_arg(true, "0", &[]), None);
+        assert_eq!(depend_mode_arg(false, "1", &[]), None);
+        let long_path = format!("-Fo{}.obj", "a".repeat(250));
+        for extra in [
+            &["-DNOW=__TIME__"][..],
+            &["/sourceDependencies", "a.json"],
+            &["/clr"],
+            &["-clr:pure"],
+            &["/ZW"],
+            &[&long_path],
+        ] {
+            assert_eq!(depend_mode_arg(true, "1", extra), None, "{extra:?}");
+        }
+    }
+
+    #[test]
+    fn test_included_files() {
+        let files = |data: Value| {
+            included_files(
+                json!({ "Version": "1.2", "Data": data })
+                    .to_string()
+                    .as_bytes(),
+            )
+        };
+        assert_eq!(
+            files(json!({
+                "Source": "a.cpp",
+                "ProvidedModule": "",
+                "Includes": ["b.h", "\u{e9}.h"],
+                "ImportedModules": []
+            }))
+            .unwrap(),
+            ["b.h", "\u{e9}.h"].map(PathBuf::from)
+        );
+        for unsupported in [
+            json!({ "Includes": [], "ImportedModules": [{ "Name": "std" }] }),
+            json!({ "Includes": [], "PCH": "a.pch" }),
+            json!({ "Includes": ["a.TLH"] }),
+            json!({}),
+        ] {
+            assert!(files(unsupported.clone()).is_err(), "{unsupported}");
         }
     }
 
@@ -4329,6 +4493,7 @@ mod test {
             includes_prefix: String::new(),
             is_clang: false,
             version: None,
+            has_source_dependencies: true,
         };
         let cwd = std::env::current_dir().unwrap();
         let args = ovec!["-c", "foo.c", "-Fofoo.obj"];
@@ -4392,6 +4557,7 @@ mod test {
             includes_prefix: String::new(),
             is_clang: false,
             version: None,
+            has_source_dependencies: true,
         };
         let cwd = std::env::current_dir().unwrap();
         let args = ovec!["-c", "foo.c", "-Fofoo.obj"];

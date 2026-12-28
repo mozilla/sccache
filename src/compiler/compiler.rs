@@ -256,7 +256,7 @@ const DEFAULT_CACHE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long a cache lookup may take before the compilation runs locally
 /// instead, from `SCCACHE_CACHE_READ_TIMEOUT_SECS`.
-fn cache_read_timeout() -> Duration {
+pub(super) fn cache_read_timeout() -> Duration {
     static TIMEOUT: LazyLock<Duration> = LazyLock::new(|| {
         parse_cache_read_timeout(env::var("SCCACHE_CACHE_READ_TIMEOUT_SECS").ok().as_deref())
     });
@@ -618,7 +618,7 @@ where
             out_pretty,
             fmt_duration_as_secs(&start.elapsed())
         );
-        let (key, compilation, weak_toolchain_key, direct_cache_type) = match result {
+        let (key, deferred_key, compilation, weak_toolchain_key, direct_cache_type) = match result {
             Err(e) => {
                 return match e.downcast::<ProcessError>() {
                     Ok(ProcessError(output)) => {
@@ -630,12 +630,21 @@ where
             }
             Ok(HashResult {
                 key,
+                deferred_key,
                 compilation,
                 weak_toolchain_key,
                 direct_cache_type,
-            }) => (key, compilation, weak_toolchain_key, direct_cache_type),
+            }) => (
+                key,
+                deferred_key,
+                compilation,
+                weak_toolchain_key,
+                direct_cache_type,
+            ),
         };
-        debug!("[{}]: Hash key: {}", out_pretty, key);
+        if !key.is_empty() {
+            debug!("[{}]: Hash key: {}", out_pretty, key);
+        }
         // If `ForceRecache` is enabled, we won't check the cache.
         let start = Instant::now();
         let cache_status = async {
@@ -643,6 +652,8 @@ where
                 Ok(Cache::None)
             } else if cache_control == CacheControl::ForceRecache {
                 Ok(Cache::Recache)
+            } else if key.is_empty() {
+                Ok(Cache::Miss)
             } else {
                 storage.get(&key).await
             }
@@ -849,6 +860,33 @@ where
                         compiler_result,
                     ));
                 }
+                let ResolvedKey {
+                    key,
+                    included_files,
+                } = match deferred_key {
+                    None => ResolvedKey {
+                        key,
+                        included_files: None,
+                    },
+                    Some(deferred_key) => match deferred_key.await {
+                        Ok(resolved) => {
+                            debug!("[{}]: Hash key: {}", out_pretty, resolved.key);
+                            resolved
+                        }
+                        Err(e) => {
+                            debug!(
+                                "[{}]: Compiled in {}, but not cacheable: {:#}",
+                                out_pretty,
+                                fmt_duration_as_secs(&duration_compilation),
+                                e
+                            );
+                            return Ok((
+                                CompileResult::NotCacheable(dist_type, duration_compilation),
+                                compiler_result,
+                            ));
+                        }
+                    },
+                };
                 debug!(
                     "[{}]: Compiled in {}, storing in cache",
                     out_pretty,
@@ -876,6 +914,9 @@ where
                 // entry. We'll get the result back elsewhere.
                 let future = async move {
                     let start = Instant::now();
+                    if let Some((key, included_files)) = included_files {
+                        storage.put(&key, included_files).await?;
+                    }
                     match storage.put(&key, entry).await {
                         Ok(_) => {
                             debug!("[{}]: Stored in cache successfully!", out_pretty2);
@@ -1331,13 +1372,23 @@ async fn extract_outputs(
     Ok(true)
 }
 
+/// Where to store the result of a compile that had to run for its key to be known.
+pub struct ResolvedKey {
+    pub key: String,
+    /// The entry that leads the next compile to `key`, unless it is there already.
+    pub included_files: Option<(String, CacheWrite)>,
+}
+
 /// Result of generating a hash from a compiler command.
 pub struct HashResult<T>
 where
     T: CommandCreatorSync,
 {
-    /// The hash key of the inputs.
+    /// The hash key of the inputs. Empty if it takes the compile to know it.
     pub key: String,
+    /// The key to store the result under if it takes the compile to know that. To be
+    /// awaited once the compile has succeeded. An error if the result must not be cached.
+    pub deferred_key: Option<Pin<Box<dyn Future<Output = Result<ResolvedKey>> + Send>>>,
     /// An object to use for the actual compilation, if necessary.
     pub compilation: Box<dyn Compilation<T> + 'static>,
     /// A weak key that may be used to identify the toolchain
@@ -2081,6 +2132,8 @@ compiler_version=__CUDACC_VER_MAJOR__.__CUDACC_VER_MINOR__.__CUDACC_VER_BUILD__
 #elif defined(__NVCC__)
 compiler_id=nvcc
 compiler_version=__CUDACC_VER_MAJOR__.__CUDACC_VER_MINOR__.__CUDACC_VER_BUILD__
+#elif defined(_MSC_VER) && !defined(__clang__) && _MSC_VER >= 1927
+compiler_id=msvc-source-dependencies
 #elif defined(_MSC_VER) && !defined(__clang__)
 compiler_id=msvc
 #elif defined(_MSC_VER) && defined(_MT)
@@ -2204,7 +2257,7 @@ compiler_version=__VERSION__
                 .await
                 .map(|c| Box::new(c) as Box<dyn Compiler<T>>);
             }
-            "msvc" | "msvc-clang" => {
+            "msvc" | "msvc-source-dependencies" | "msvc-clang" => {
                 let is_clang = kind == "msvc-clang";
                 debug!("Found MSVC (is clang: {})", is_clang);
                 let prefix = msvc::detect_showincludes_prefix(
@@ -2222,6 +2275,7 @@ compiler_version=__VERSION__
                         includes_prefix: prefix,
                         is_clang,
                         version: version.clone(),
+                        has_source_dependencies: kind == "msvc-source-dependencies",
                     },
                     executable,
                     &pool,

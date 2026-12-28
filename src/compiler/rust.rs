@@ -2605,6 +2605,7 @@ where
             .collect();
 
         Ok(HashResult {
+            deferred_key: None,
             key: m.finish(),
             compilation: Box::new(RustCompilation {
                 executable: self.executable.clone(),
