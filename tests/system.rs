@@ -2993,6 +2993,39 @@ fn test_msvc_include_directories_next_to_the_basedirs() {
     stop_local_daemon();
 }
 
+/// A build system tracks the headers named there.
+#[test]
+#[cfg(target_env = "msvc")]
+fn test_msvc_show_includes_of_another_basedir() {
+    let _ = env_logger::try_init();
+    let tempdir = msvc_tempdir();
+    let trees = ["tree a", "tree b"].map(|name| tempdir.path().join(name));
+    let compiler = start_msvc_daemon(tempdir.path(), &trees);
+    let compile = |tree: &Path| {
+        let mut cmd = compiler.compile(tree, "a.c", "a.o");
+        let output = cmd.args(["/showIncludes", "/W4"]).output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    for tree in &trees {
+        write_backdated(&tree.join("a.h"), "static int unused(void) { return 1; }\n");
+        write_backdated(&tree.join("a.c"), "#include \"a.h\"\n");
+    }
+
+    let first = compile(&trees[0]);
+    assert!(
+        first.contains(trees[0].join("a.h").to_str().unwrap()),
+        "{first}"
+    );
+    let second = compile(&trees[1]);
+    assert_eq!(first.replace("tree a", "tree b"), second);
+    assert_eq!(first, compile(&trees[0]));
+    assert_hits_and_misses(2, 1);
+    get_stats(|info| assert_eq!(2, info.stats.direct_cache_hits.all()));
+
+    stop_local_daemon();
+}
+
 #[test]
 fn test_stats_no_server() {
     // Ensure there's no existing sccache server running.
