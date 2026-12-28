@@ -1966,7 +1966,9 @@ impl std::ops::AddAssign for ServerStats {
         self.requests_executed += rhs.requests_executed;
         self.cache_errors += rhs.cache_errors;
         self.cache_hits += rhs.cache_hits;
+        self.direct_cache_hits += rhs.direct_cache_hits;
         self.cache_misses += rhs.cache_misses;
+        self.direct_cache_misses += rhs.direct_cache_misses;
         self.cache_timeouts += rhs.cache_timeouts;
         self.cache_read_errors += rhs.cache_read_errors;
         self.non_cacheable_compilations += rhs.non_cacheable_compilations;
@@ -2817,6 +2819,20 @@ mod tests {
         let status = runtime.block_on(container.get_status());
 
         assert!(matches!(status, DistInfo::Disabled(_)));
+    }
+
+    #[test]
+    fn test_direct_cache_counts_of_clients_are_added_up() {
+        let kind = CompilerKind::C(crate::compiler::CCompilerKind::Gcc);
+        let mut delta = ServerStats::default();
+        delta.direct_cache_hits.increment(&kind, &Language::C);
+        delta.direct_cache_misses.increment(&kind, &Language::C);
+
+        let mut stats = delta.clone();
+        stats += delta;
+
+        assert_eq!(stats.direct_cache_hits.all(), 2);
+        assert_eq!(stats.direct_cache_misses.all(), 2);
     }
 
     #[test]
