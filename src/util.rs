@@ -1047,32 +1047,45 @@ impl MetadataCtimeExt for std::fs::Metadata {
     }
 }
 
-/// Returns the Unix `ctime` or, on Windows, NTFS `ChangeTime` when available
-/// (falling back to creation time if the filesystem does not report it).
-/// Uses `FILE_FLAG_OPEN_REPARSE_POINT` on Windows so symlinks are not followed,
-/// matching `std::fs::symlink_metadata`.
+/// Returns whether `meta` represents a symlink (or, on Windows, a reparse point).
+pub fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns the Unix `ctime` or, on Windows, NTFS `ChangeTime` when available.
+/// Returns `None` on Windows when `ChangeTime` cannot be queried so callers fall
+/// back to content hashing instead of comparing creation time.
 #[cfg(unix)]
-pub fn path_ctime_or_creation(
+pub fn path_change_time(
     _path: &Path,
     meta: &std::fs::Metadata,
-) -> std::io::Result<Timestamp> {
-    meta.ctime_or_creation()
+    _follow_symlinks: bool,
+) -> Option<Timestamp> {
+    meta.ctime_or_creation().ok()
 }
 
 #[cfg(windows)]
-pub fn path_ctime_or_creation(path: &Path, meta: &std::fs::Metadata) -> std::io::Result<Timestamp> {
-    windows_change_time(path)
-        .or_else(|| meta.created().ok().map(Into::into))
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "file has neither NTFS change time nor creation time",
-            )
-        })
+pub fn path_change_time(
+    path: &Path,
+    _meta: &std::fs::Metadata,
+    follow_symlinks: bool,
+) -> Option<Timestamp> {
+    windows_change_time(path, follow_symlinks)
 }
 
 #[cfg(windows)]
-fn windows_change_time(path: &Path) -> Option<Timestamp> {
+fn windows_change_time(path: &Path, follow_symlinks: bool) -> Option<Timestamp> {
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
@@ -1088,8 +1101,13 @@ fn windows_change_time(path: &Path) -> Option<Timestamp> {
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     wide.push(0);
 
+    let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+    if !follow_symlinks {
+        flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    }
+
     // SAFETY: `wide` is NUL-terminated for the duration of the call. We only
-    // request FILE_READ_ATTRIBUTES and do not follow reparse points.
+    // request FILE_READ_ATTRIBUTES.
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -1097,7 +1115,7 @@ fn windows_change_time(path: &Path) -> Option<Timestamp> {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             ptr::null(),
             OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            flags,
             0,
         )
     };
@@ -1119,7 +1137,7 @@ fn windows_change_time(path: &Path) -> Option<Timestamp> {
     unsafe {
         CloseHandle(handle);
     }
-    if ok == 0 || info.ChangeTime == 0 {
+    if ok == 0 || info.ChangeTime <= 0 {
         return None;
     }
 

@@ -30,7 +30,7 @@ use crate::dist::pkg;
 use crate::mock_command::CommandCreatorSync;
 use crate::util::{
     Digest, HashToDigest, MetadataCtimeExt, TimeMacroFinder, Timestamp, decode_path, encode_path,
-    hash_all, strip_basedirs, strip_basedirs_from_arg,
+    hash_all, path_change_time, strip_basedirs, strip_basedirs_from_arg,
 };
 use crate::{compiler::DirectCacheType, errors::*};
 use async_trait::async_trait;
@@ -1175,7 +1175,14 @@ impl From<std::fs::Metadata> for PreprocessorFileMetadata {
 /// being viable.
 trait PreprocessorFSAbstraction {
     fn metadata(&self, path: impl AsRef<Path>) -> io::Result<PreprocessorFileMetadata> {
-        std::fs::metadata(path).map(Into::into)
+        let path = path.as_ref();
+        let meta = std::fs::metadata(path)?;
+        Ok(PreprocessorFileMetadata {
+            is_dir: meta.is_dir(),
+            is_file: meta.is_file(),
+            modified: meta.modified().ok().map(Into::into),
+            ctime_or_creation: path_change_time(path, &meta, true),
+        })
     }
 
     fn open(&self, path: impl AsRef<Path>) -> io::Result<Box<dyn std::io::Read>> {
