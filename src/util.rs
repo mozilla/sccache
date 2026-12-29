@@ -547,54 +547,26 @@ fn rustc_metadata_section_hash(file: &mut File, file_len: u64) -> Result<Option<
         let Some(section) = obj.section_by_name(".rustc") else {
             return Ok(None);
         };
-        if let Some((offset, size)) = section.file_range()
-            && size > 0
-            && matches!(
-                section.compressed_file_range(),
-                Ok(object::CompressedFileRange {
-                    format: object::CompressionFormat::None,
-                    ..
-                })
-            )
-        {
-            if offset.checked_add(size).is_none_or(|end| end > file_len) {
-                return Ok(None);
-            }
-            (offset, size)
-        } else {
-            let Ok(data) = section.data() else {
-                return Ok(None);
-            };
-            if data.is_empty() {
-                return Ok(None);
-            }
-            let mut m = Digest::new();
-            m.update(data);
-            return Ok(Some(m.finish()));
+        let Some((offset, size)) = section.file_range() else {
+            return Ok(None);
+        };
+        if size == 0 || offset.checked_add(size).is_none_or(|end| end > file_len) {
+            return Ok(None);
         }
+        (offset, size)
     };
     let (offset, size) = range;
     file.seek(std::io::SeekFrom::Start(offset))?;
     let mut reader = (&*file).take(size);
-    let mut m = Digest::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        total += n as u64;
-        m.update(&buf[..n]);
-    }
-    if total != size {
+    let digest = Digest::reader_sync(&mut reader)?;
+    if reader.limit() != 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
             "file truncated while hashing .rustc metadata section",
         )
         .into());
     }
-    Ok(Some(m.finish()))
+    Ok(Some(digest))
 }
 
 fn hash_regular_archive(m: &mut Digest, data: &[u8]) -> Result<()> {
@@ -2075,11 +2047,39 @@ mod tests {
         let rlib = dir.path().join("libfoo.rlib");
         let not_an_object = dir.path().join(format!("libbar.{DLL_EXTENSION}"));
         let empty_rustc = dir.path().join(format!("libempty_rustc.{DLL_EXTENSION}"));
+        let oob_rustc = dir.path().join(format!("liboob_rustc.{DLL_EXTENSION}"));
         let empty = dir.path().join(format!("libempty.{DLL_EXTENSION}"));
         let missing = dir.path().join(format!("libmissing.{DLL_EXTENSION}"));
         std::fs::write(&rlib, b"an rlib").unwrap();
         std::fs::write(&not_an_object, b"not an object file").unwrap();
         std::fs::write(&empty_rustc, object_with(b"", b"code")).unwrap();
+        let mut oob_bytes = object_with(b"metadata", b"code");
+        let (rustc_off, rustc_size) = {
+            use object::{Object, ObjectSection};
+            let parsed = object::File::parse(oob_bytes.as_slice()).unwrap();
+            parsed
+                .section_by_name(".rustc")
+                .unwrap()
+                .file_range()
+                .unwrap()
+        };
+        let e_shoff = u64::from_le_bytes(oob_bytes[40..48].try_into().unwrap()) as usize;
+        let e_shentsize = u16::from_le_bytes(oob_bytes[58..60].try_into().unwrap()) as usize;
+        let e_shnum = u16::from_le_bytes(oob_bytes[60..62].try_into().unwrap()) as usize;
+        let mut patched = false;
+        for i in 0..e_shnum {
+            let sh = e_shoff + i * e_shentsize;
+            let sh_offset = u64::from_le_bytes(oob_bytes[sh + 24..sh + 32].try_into().unwrap());
+            let sh_size = u64::from_le_bytes(oob_bytes[sh + 32..sh + 40].try_into().unwrap());
+            if (sh_offset, sh_size) == (rustc_off, rustc_size) {
+                let past_eof = (oob_bytes.len() as u64) + 16;
+                oob_bytes[sh + 32..sh + 40].copy_from_slice(&past_eof.to_le_bytes());
+                patched = true;
+                break;
+            }
+        }
+        assert!(patched, "failed to locate .rustc section header");
+        std::fs::write(&oob_rustc, oob_bytes).unwrap();
         std::fs::write(&empty, b"").unwrap();
 
         let runtime = single_threaded_runtime();
@@ -2089,6 +2089,7 @@ mod tests {
             rlib.clone(),
             not_an_object.clone(),
             empty_rustc.clone(),
+            oob_rustc.clone(),
             empty.clone(),
         ];
         let hashes = runtime.block_on(hash_all_externs(&files, pool)).unwrap();
@@ -2098,6 +2099,7 @@ mod tests {
                 whole(&rlib),
                 whole(&not_an_object),
                 whole(&empty_rustc),
+                whole(&oob_rustc),
                 whole(&empty),
             ]
         );
