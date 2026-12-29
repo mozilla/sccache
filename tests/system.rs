@@ -2374,6 +2374,59 @@ fn test_unreadable_preprocessor_cache_entry_is_a_miss() {
     stop_local_daemon();
 }
 
+/// The same source file has other headers with a relative `-I` in another working
+/// directory, and another `__FILE__` when its path is written in another way.
+#[test]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn test_preprocessor_cache_working_directory_and_input_path() {
+    let _ = env_logger::try_init();
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache_system_test")
+        .tempdir()
+        .unwrap();
+
+    let Some(compiler) = find_gcc_or_clang() else {
+        return;
+    };
+
+    let dir = tempdir.path().join("src");
+    let source = dir.join("main.c");
+    write_backdated(
+        &source,
+        "#include <cfg.h>\nconst char *f = __FILE__;\nint value = VALUE;\n",
+    );
+    write_backdated(&dir.join("inc/cfg.h"), "#define VALUE 111\n");
+    write_backdated(&dir.join("sub/inc/cfg.h"), "#define VALUE 222\n");
+
+    let cfg = sccache_client_cfg(tempdir.path(), true);
+    restart_local_daemon_with(tempdir.path(), &cfg);
+    zero_stats();
+
+    let compile = |cwd: &Path, input: &str| {
+        compiler
+            .compile(cwd, input, "main.o")
+            .arg("-Iinc")
+            .assert()
+            .success();
+        fs::read(cwd.join("main.o")).unwrap()
+    };
+    let absolute = source.to_str().unwrap();
+    let object = compile(&dir, absolute);
+    assert!(object != compile(&dir.join("sub"), absolute));
+    assert!(object != compile(&dir, "main.c"));
+    get_stats(|info| {
+        assert_eq!(0, info.stats.cache_hits.all());
+        assert_eq!(3, info.stats.cache_misses.all());
+    });
+
+    assert!(object == compile(&dir, absolute));
+    get_stats(|info| {
+        assert_eq!(1, info.stats.direct_cache_hits.all());
+    });
+
+    stop_local_daemon();
+}
+
 /// Basedirs make every checkout listed share one preprocessor cache entry, so
 /// the include files the entry records have to be checked in the tree being
 /// compiled. Two checkouts whose headers disagree cannot have the same object.
