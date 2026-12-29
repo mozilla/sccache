@@ -516,22 +516,14 @@ pub async fn hash_all_externs(
         }
         let library = path.clone();
         pool.spawn_blocking(move || -> Result<String> {
-            let file = File::open(&library)
+            let mut file = File::open(&library)
                 .with_context(|| format!("Failed to open file for hashing: {:?}", library))?;
-            if file.metadata()?.len() == 0 {
-                return Ok(Digest::new().finish());
+            if file.metadata()?.is_file() {
+                if let Some(hash) = rustc_metadata_section_hash(&mut file)? {
+                    return Ok(hash);
+                }
+                file.seek(std::io::SeekFrom::Start(0))?;
             }
-            // SAFETY: the mapping is private and read-only, so we never see our
-            // own writes. Truncating the file while it is mapped would raise
-            // SIGBUS; these are toolchain dylibs, not files rewritten while
-            // a compile that uses them is hashing them.
-            let mmap = unsafe { memmap2::MmapOptions::new().map_copy_read_only(&file)? };
-            if let Some(metadata) = rustc_metadata_section(&mmap) {
-                let mut m = Digest::new();
-                m.update(metadata);
-                return Ok(m.finish());
-            }
-            drop(mmap);
             Digest::reader_sync(file)
         })
         .await?
@@ -545,10 +537,60 @@ pub async fn hash_all_externs(
     Ok(hashes)
 }
 
-fn rustc_metadata_section(data: &[u8]) -> Option<&[u8]> {
-    let file = object::File::parse(data).ok()?;
-    let section = file.section_by_name(".rustc")?;
-    section.data().ok().filter(|bytes| !bytes.is_empty())
+fn rustc_metadata_section_hash(file: &mut File) -> Result<Option<String>> {
+    let range = {
+        let cache = object::read::ReadCache::new(&*file);
+        let Ok(obj) = object::File::parse(&cache) else {
+            return Ok(None);
+        };
+        let Some(section) = obj.section_by_name(".rustc") else {
+            return Ok(None);
+        };
+        if let Some((offset, size)) = section.file_range()
+            && size > 0
+            && matches!(
+                section.compressed_file_range(),
+                Ok(object::CompressedFileRange {
+                    format: object::CompressionFormat::None,
+                    ..
+                })
+            )
+        {
+            (offset, size)
+        } else {
+            let Ok(data) = section.data() else {
+                return Ok(None);
+            };
+            if data.is_empty() {
+                return Ok(None);
+            }
+            let mut m = Digest::new();
+            m.update(data);
+            return Ok(Some(m.finish()));
+        }
+    };
+    let (offset, size) = range;
+    file.seek(std::io::SeekFrom::Start(offset))?;
+    let mut reader = (&*file).take(size);
+    let mut m = Digest::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        m.update(&buf[..n]);
+    }
+    if total != size {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "file truncated while hashing .rustc metadata section",
+        )
+        .into());
+    }
+    Ok(Some(m.finish()))
 }
 
 fn hash_regular_archive(m: &mut Digest, data: &[u8]) -> Result<()> {
@@ -2028,20 +2070,32 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rlib = dir.path().join("libfoo.rlib");
         let not_an_object = dir.path().join(format!("libbar.{DLL_EXTENSION}"));
+        let empty_rustc = dir.path().join(format!("libempty_rustc.{DLL_EXTENSION}"));
         let empty = dir.path().join(format!("libempty.{DLL_EXTENSION}"));
         let missing = dir.path().join(format!("libmissing.{DLL_EXTENSION}"));
         std::fs::write(&rlib, b"an rlib").unwrap();
         std::fs::write(&not_an_object, b"not an object file").unwrap();
+        std::fs::write(&empty_rustc, object_with(b"", b"code")).unwrap();
         std::fs::write(&empty, b"").unwrap();
 
         let runtime = single_threaded_runtime();
         let pool = runtime.handle();
         let whole = |path| runtime.block_on(Digest::file(path, pool)).unwrap();
-        let files = [rlib.clone(), not_an_object.clone(), empty.clone()];
+        let files = [
+            rlib.clone(),
+            not_an_object.clone(),
+            empty_rustc.clone(),
+            empty.clone(),
+        ];
         let hashes = runtime.block_on(hash_all_externs(&files, pool)).unwrap();
         assert_eq!(
             hashes,
-            vec![whole(&rlib), whole(&not_an_object), whole(&empty)]
+            vec![
+                whole(&rlib),
+                whole(&not_an_object),
+                whole(&empty_rustc),
+                whole(&empty),
+            ]
         );
 
         let missing_result = runtime.block_on(hash_all_externs(&[missing], pool));
