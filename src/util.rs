@@ -518,8 +518,9 @@ pub async fn hash_all_externs(
         pool.spawn_blocking(move || -> Result<String> {
             let mut file = File::open(&library)
                 .with_context(|| format!("Failed to open file for hashing: {:?}", library))?;
-            if file.metadata()?.is_file() {
-                if let Some(hash) = rustc_metadata_section_hash(&mut file)? {
+            let meta = file.metadata()?;
+            if meta.is_file() {
+                if let Some(hash) = rustc_metadata_section_hash(&mut file, meta.len())? {
                     return Ok(hash);
                 }
                 file.seek(std::io::SeekFrom::Start(0))?;
@@ -537,7 +538,7 @@ pub async fn hash_all_externs(
     Ok(hashes)
 }
 
-fn rustc_metadata_section_hash(file: &mut File) -> Result<Option<String>> {
+fn rustc_metadata_section_hash(file: &mut File, file_len: u64) -> Result<Option<String>> {
     let range = {
         let cache = object::read::ReadCache::new(&*file);
         let Ok(obj) = object::File::parse(&cache) else {
@@ -556,6 +557,9 @@ fn rustc_metadata_section_hash(file: &mut File) -> Result<Option<String>> {
                 })
             )
         {
+            if !offset.checked_add(size).is_some_and(|end| end <= file_len) {
+                return Ok(None);
+            }
             (offset, size)
         } else {
             let Ok(data) = section.data() else {
