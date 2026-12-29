@@ -868,7 +868,7 @@ fn relativize_include(
 }
 
 /// `dir` spelled so that two spellings of the same directory compare equal.
-pub fn comparable_dir(dir: &Path) -> std::io::Result<Vec<u8>> {
+fn comparable_dir(dir: &Path) -> std::io::Result<Vec<u8>> {
     Ok(normalize_dir(&encode_dir(dir)?).into_owned())
 }
 

@@ -40,6 +40,9 @@ The preprocessor cache may silently produce stale results in any of the followin
   found nothing, so it cannot tell the two apart and the second checkout can be handed the first one's object. Compiler search-path
   precedence is not modelled. With MSVC, sccache does notice when the include directories change, or when a missing one
   is created.
+- With GCC and Clang, the same source file is compiled with the same relative `-I` (or `CPATH`) from another working directory,
+  which has its own headers there. The headers of the first directory are checked, and its object is returned. With `basedirs`,
+  the same goes for an `-I` with `..` that leads out of the checkout.
 - A macro such as `__TIME__` (etc) is used in the source code and `ignore_time_macros` is enabled
 - There are other external factors influencing the preprocessing result that sccache does not know about
 

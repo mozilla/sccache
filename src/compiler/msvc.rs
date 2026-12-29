@@ -298,27 +298,45 @@ fn include_paths(parsed_args: &ParsedArguments, env_vars: &[(OsString, OsString)
         .preprocessor_args
         .iter()
         .chain(&parsed_args.common_args)
-        .map(|arg| arg.to_string_lossy());
+        .filter_map(|arg| arg.to_str())
+        .filter(|arg| *arg != "-Xclang")
+        .map(|arg| arg.strip_prefix("-clang:").unwrap_or(arg));
+    let flags = [
+        "external:I",
+        "imsvc",
+        "winsysroot",
+        "FI",
+        "I",
+        // Of clang-cl, most of them with `/clang:` or `-Xclang`.
+        "isystem",
+        "idirafter",
+        "iquote",
+        "include",
+        "-include-directory=",
+        "-include-directory",
+        "resource-dir=",
+    ];
     while let Some(arg) = args.next() {
         let Some(arg) = arg.strip_prefix(['-', '/']) else {
+            // The value of a flag that is not listed, which can be a path.
+            paths.push(arg.into());
             continue;
         };
-        if let Some(path) = ["external:I", "imsvc", "FI", "I"]
-            .iter()
-            .find_map(|flag| arg.strip_prefix(flag))
-        {
+        if let Some(path) = flags.iter().find_map(|flag| arg.strip_prefix(flag)) {
             if path.is_empty() {
-                paths.extend(args.next().map(|path| PathBuf::from(&*path)));
+                paths.extend(args.next().map(PathBuf::from));
             } else {
                 paths.push(path.into());
             }
         }
     }
     for (var, dirs) in env_vars {
-        if ["INCLUDE", "EXTERNAL_INCLUDE"]
-            .iter()
-            .any(|name| env_var_name_matches(var, name))
-        {
+        let is_one_of = |names: &[&str]| names.iter().any(|name| env_var_name_matches(var, name));
+        if is_one_of(&["INCLUDE", "EXTERNAL_INCLUDE"]) {
+            // Not split_paths(), as clang-cl does not split these on `:` on Linux either.
+            paths.extend(dirs.to_string_lossy().split(';').map(PathBuf::from));
+        } else if is_one_of(&["CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH"]) {
+            // Only clang-cl reads them.
             paths.extend(std::env::split_paths(dirs));
         }
     }
@@ -3393,23 +3411,71 @@ mod test {
 
     #[test]
     fn test_include_paths() {
-        let args = ovec![
-            "-c",
-            "-Ia",
-            "/I",
-            "b",
-            "-FIc.h",
-            "/external:Id",
-            "-Foa.obj",
-            "a.cpp"
-        ];
-        let CompilerArguments::Ok(parsed) = parse_arguments(args) else {
-            panic!("not cacheable");
+        let include_paths = |args: &[&str], env_vars: &[(&str, &str)]| {
+            let mut arguments = ovec!["-c", "-Foa.obj", "a.cpp"];
+            arguments.extend(args.iter().map(OsString::from));
+            let CompilerArguments::Ok(parsed) = parse_arguments_clang(arguments) else {
+                panic!("not cacheable: {args:?}");
+            };
+            let env_vars: Vec<_> = env_vars
+                .iter()
+                .map(|(name, value)| (name.into(), value.into()))
+                .collect();
+            let msvc = Msvc {
+                includes_prefix: String::new(),
+                is_clang: true,
+                version: None,
+            };
+            msvc.include_paths(&parsed, &env_vars)
         };
-        let env_vars = [("INCLUDE", "e"), ("EXTERNAL_INCLUDE", "f"), ("LIB", "g")]
-            .map(|(name, value)| (name.into(), value.into()));
-        let paths = ["a", "b", "c.h", "d", "e", "f"].map(PathBuf::from);
-        assert_eq!(include_paths(&parsed, &env_vars), paths);
+        let paths = ["a", "b", "c.h", "d"].map(PathBuf::from);
+        let args = ["-Ia", "/I", "b", "-FIc.h", "/external:Id"];
+        assert_eq!(include_paths(&args, &[]), paths);
+        for args in [
+            &["-imsvc", "dir"][..],
+            &["/winsysroot", "dir"],
+            &["/winsysrootdir"],
+            &["/clang:-Idir"],
+            &["/clang:-isystem", "/clang:dir"],
+            &["/clang:-isystemdir"],
+            &["/clang:-idirafterdir"],
+            &["/clang:-iquotedir"],
+            &["-Xclang", "-include", "-Xclang", "dir"],
+            &["-Xclang", "-ivfsoverlay", "-Xclang", "dir"],
+            &["/clang:-imacros", "/clang:dir"],
+            &["/clang:--include-directory=dir"],
+            &["/clang:--include-directory", "/clang:dir"],
+            &["-resource-dir=dir"],
+        ] {
+            assert_eq!(include_paths(args, &[]), [Path::new("dir")], "{args:?}");
+        }
+        let env_vars = [
+            ("INCLUDE", r"C:\a;;b"),
+            ("EXTERNAL_INCLUDE", "c"),
+            ("LIB", "d"),
+        ];
+        let paths = [r"C:\a", "b", "c"].map(PathBuf::from);
+        assert_eq!(include_paths(&[], &env_vars), paths);
+
+        // An absolute path looks like a flag on Linux.
+        let args = ["/clang:--include-directory", "/clang:/dir"];
+        assert_eq!(include_paths(&args, &[]), [Path::new("/dir")]);
+
+        let dirs = std::env::join_paths(["a", "b"]).unwrap();
+        for name in ["CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH"] {
+            let env_vars = [(name, dirs.to_str().unwrap())];
+            let paths = ["a", "b"].map(PathBuf::from);
+            assert_eq!(include_paths(&[], &env_vars), paths, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_external_env_is_not_cached() {
+        let args = ovec!["-c", "/external:env:SDK", "-Foa.obj", "a.cpp"];
+        assert!(matches!(
+            parse_arguments(args),
+            CompilerArguments::CannotCache(..)
+        ));
     }
 
     #[test]

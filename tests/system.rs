@@ -2917,6 +2917,34 @@ fn test_msvc_relative_include_directories() {
     stop_local_daemon();
 }
 
+/// Which directories they are does not depend on where the basedir is.
+#[test]
+#[cfg(target_env = "msvc")]
+fn test_msvc_include_directories_in_two_basedirs() {
+    let _ = env_logger::try_init();
+    let tempdir = msvc_tempdir();
+    let trees = ["a", "b"].map(|name| tempdir.path().join(name));
+    let compiler = start_msvc_daemon(tempdir.path(), &trees);
+    for tree in &trees {
+        write_backdated(&tree.join("inc").join("v.h"), "#define V 1\n");
+        write_backdated(&tree.join("a.c"), "#include <v.h>\nint v = V;\n");
+    }
+
+    for (tree, hits) in trees.iter().zip([0, 2]) {
+        let inc = tree.join("inc");
+        let compile = |arg: Option<String>, include: &Path| {
+            let mut cmd = compiler.compile(tree, "a.c", "a.o");
+            cmd.args(arg).env("INCLUDE", include);
+            assert!(cmd.status().unwrap().success());
+        };
+        compile(Some(format!("-I{}", inc.display())), Path::new(""));
+        compile(None, &inc);
+        get_stats(move |info| assert_eq!(hits, info.stats.direct_cache_hits.all()));
+    }
+
+    stop_local_daemon();
+}
+
 /// The directory next to one basedir is not the one next to another.
 #[test]
 #[cfg(target_env = "msvc")]
