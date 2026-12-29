@@ -1047,6 +1047,88 @@ impl MetadataCtimeExt for std::fs::Metadata {
     }
 }
 
+/// Returns the Unix `ctime` or, on Windows, NTFS `ChangeTime` when available
+/// (falling back to creation time if the filesystem does not report it).
+/// Uses `FILE_FLAG_OPEN_REPARSE_POINT` on Windows so symlinks are not followed,
+/// matching `std::fs::symlink_metadata`.
+#[cfg(unix)]
+pub fn path_ctime_or_creation(
+    _path: &Path,
+    meta: &std::fs::Metadata,
+) -> std::io::Result<Timestamp> {
+    meta.ctime_or_creation()
+}
+
+#[cfg(windows)]
+pub fn path_ctime_or_creation(path: &Path, meta: &std::fs::Metadata) -> std::io::Result<Timestamp> {
+    windows_change_time(path)
+        .or_else(|| meta.created().ok().map(Into::into))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "file has neither NTFS change time nor creation time",
+            )
+        })
+}
+
+#[cfg(windows)]
+fn windows_change_time(path: &Path) -> Option<Timestamp> {
+    use std::mem::size_of;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo,
+        GetFileInformationByHandleEx, OPEN_EXISTING,
+    };
+
+    const WINDOWS_TO_UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+
+    // SAFETY: `wide` is NUL-terminated for the duration of the call. We only
+    // request FILE_READ_ATTRIBUTES and do not follow reparse points.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+
+    let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle` is valid and `info` has exact size `FILE_BASIC_INFO`.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            (&mut info as *mut FILE_BASIC_INFO).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    // SAFETY: `handle` was opened by `CreateFileW` above and is closed once.
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok == 0 || info.ChangeTime == 0 {
+        return None;
+    }
+
+    let unix_ticks = info.ChangeTime.checked_sub(WINDOWS_TO_UNIX_EPOCH_TICKS)?;
+    let seconds = unix_ticks.div_euclid(10_000_000);
+    let nanoseconds = (unix_ticks.rem_euclid(10_000_000) * 100) as u32;
+    Some(Timestamp::new(seconds, nanoseconds))
+}
+
 pub struct HashToDigest<'a> {
     pub digest: &'a mut Digest,
 }
