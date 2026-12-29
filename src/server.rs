@@ -69,6 +69,7 @@ use tokio::{
 };
 use tokio_serde::Framed;
 use tokio_util::codec::{LengthDelimitedCodec, length_delimited};
+use tokio_util::sync::CancellationToken;
 use tower_service::Service;
 use unit_prefix::NumberPrefix;
 
@@ -772,6 +773,7 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
 
         // Create our "server future" which will simply handle all incoming
         // connections in separate tasks.
+        let listener_closed = service.listener_closed.clone();
         let server = async move {
             loop {
                 let socket = listener.accept().await?;
@@ -824,6 +826,10 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
                 _res = shutdown_idle.fuse() => Ok::<_, io::Error>(()),
             }
         })?;
+
+        // Dropping the accept future releases the address. Wake shutdown RPCs
+        // before waiting for clients, since those RPCs are themselves active.
+        listener_closed.cancel();
 
         const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
         info!(
@@ -918,6 +924,7 @@ where
     /// (reset the idle timer) and this channel can also be used to shut down
     /// the entire server immediately via a message.
     tx: mpsc::Sender<ServerMessage>,
+    listener_closed: CancellationToken,
 
     /// Information tracking how many services (connected clients) are active.
     /// This field causes [WaitUntilZero] to wait until this struct drops.
@@ -1003,6 +1010,7 @@ where
                     future::try_join(
                         async {
                             let _ = tx.send(ServerMessage::Shutdown).await;
+                            me.listener_closed.cancelled().await;
                             Ok(())
                         },
                         me.get_info(),
@@ -1123,6 +1131,7 @@ where
             rt,
             creator: C::new(client),
             tx,
+            listener_closed: CancellationToken::new(),
             info,
             notification_tx: None,
         }
@@ -1146,6 +1155,7 @@ where
             rt,
             creator: C::new(&client),
             tx,
+            listener_closed: CancellationToken::new(),
             info,
             notification_tx: None,
         }
@@ -1183,6 +1193,7 @@ where
             rt: rt.clone(),
             creator: C::new(&client),
             tx,
+            listener_closed: CancellationToken::new(),
             info,
             notification_tx: None,
         }
