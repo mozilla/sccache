@@ -1392,9 +1392,12 @@ pub fn replace_basedirs<'a>(
         preprocessor_output.len(),
     );
 
-    // Find all potential matches for each basedir using fast substring search
-    // Store as (position, length, basedir_idx) sorted by position
-    let mut matches: Vec<(usize, usize, usize)> = Vec::new();
+    struct Match {
+        pos: usize,
+        len: usize,
+    }
+
+    let mut matches = Vec::new();
     // We must return the original preprocessor output on all platforms,
     // so we only normalize a copy for searching.
     #[cfg(not(target_os = "windows"))]
@@ -1402,7 +1405,7 @@ pub fn replace_basedirs<'a>(
     #[cfg(target_os = "windows")]
     let normalized_output = &normalize_win_path(preprocessor_output);
 
-    for (idx, basedir_bytes) in basedirs.iter().enumerate() {
+    for basedir_bytes in basedirs {
         let basedir = basedir_bytes.as_slice();
 
         // On Windows, preprocessor output quotes paths as C string literals
@@ -1431,7 +1434,10 @@ pub fn replace_basedirs<'a>(
                     || normalized_output[pos - 1] == b'<';
 
                 if is_boundary {
-                    matches.push((pos, needle.len(), idx));
+                    matches.push(Match {
+                        pos,
+                        len: needle.len(),
+                    });
                 }
             }
         }
@@ -1442,17 +1448,17 @@ pub fn replace_basedirs<'a>(
     }
 
     // Sort matches by position, then by length descending (longest first for overlaps)
-    matches.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    matches.sort_by(|a, b| a.pos.cmp(&b.pos).then(b.len.cmp(&a.len)));
 
     let mut result = Vec::with_capacity(preprocessor_output.len());
     let mut current_pos = 0;
-    for (pos, len, idx) in matches {
+    for Match { pos, len } in matches {
         if pos < current_pos {
             continue;
         }
         trace!(
             "Matched basedir {} at position {} with length {}",
-            String::from_utf8_lossy(&basedirs[idx]),
+            String::from_utf8_lossy(&normalized_output[pos..pos + len]),
             pos,
             len
         );
