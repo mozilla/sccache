@@ -1562,9 +1562,11 @@ pub fn strip_basedirs_from_arg<'a>(arg: &'a [u8], basedirs: &[Vec<u8>]) -> Cow<'
             // separator such as the `=` of -ffile-prefix-map.
             let with_slash = basedirs[i].as_slice();
             let bare = &with_slash[..with_slash.len() - 1];
-            if rest.starts_with(with_slash) {
+            let is_end = |len: usize| matches!(rest.get(len), None | Some(b'='));
+            if rest.starts_with(with_slash) && !is_end(with_slash.len()) {
                 matched = with_slash.len();
-            } else if rest.starts_with(bare) && matches!(rest.get(bare.len()), None | Some(b'=')) {
+            } else if rest.starts_with(bare) && (is_end(bare.len()) || rest[bare.len()] == b'/') {
+                // A slash at the end is kept: a prefix map with it gives other paths.
                 matched = bare.len();
             }
             if matched > 0 {
@@ -2421,6 +2423,25 @@ mod tests {
             strip(b"-ic:/users/user/project-docs/include"),
             b"-ic:/users/user/project-docs/include"
         );
+    }
+
+    /// `/home/user/project/src/a.c` becomes `./src/a.c` with one and `.src/a.c` with the other.
+    #[test]
+    fn test_strip_basedirs_from_arg_keeps_trailing_slash() {
+        let basedir = b"/home/user/project/".to_vec();
+        let strip = |arg: &[u8]| {
+            super::strip_basedirs_from_arg(arg, std::slice::from_ref(&basedir)).into_owned()
+        };
+        assert_eq!(
+            strip(b"-ffile-prefix-map=/home/user/project=."),
+            b"-ffile-prefix-map==."
+        );
+        assert_eq!(
+            strip(b"-ffile-prefix-map=/home/user/project/=."),
+            b"-ffile-prefix-map=/=."
+        );
+        assert_eq!(strip(b"-I/home/user/project"), b"-I");
+        assert_eq!(strip(b"-I/home/user/project/"), b"-I/");
     }
 
     #[test]
