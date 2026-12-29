@@ -222,6 +222,14 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
     {
         None
     }
+    /// Digests of the `extra_hash_files`.
+    async fn extra_hashes(
+        &self,
+        parsed_args: &ParsedArguments,
+        pool: &tokio::runtime::Handle,
+    ) -> Result<Vec<String>> {
+        hash_all(&parsed_args.extra_hash_files, pool).await
+    }
     /// Adjust the stdout replayed from a cache hit.
     fn cached_stdout(
         &self,
@@ -460,7 +468,7 @@ where
         let start_of_compilation = std::time::SystemTime::now();
         let out_pretty: &str = &self.parsed_args.output_pretty();
 
-        let extra_hashes = hash_all(&self.parsed_args.extra_hash_files, &pool.clone()).await?;
+        let extra_hashes = self.compiler.extra_hashes(&self.parsed_args, pool).await?;
         // The assembler that turns the compiler's output into the object file is
         // as much a part of the result as the compiler itself.
         let assembler_digest = if self.parsed_args.uses_external_assembler {

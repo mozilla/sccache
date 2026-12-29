@@ -14,6 +14,7 @@
 
 use crate::compiler::args::*;
 use crate::compiler::c::{ArtifactDescriptor, CCompilerImpl, CCompilerKind, ParsedArguments};
+use crate::compiler::preprocessor_cache::file_digest;
 use crate::compiler::rust::{COMMAND_LINE_LIMIT, WithResponseFile, arguments_for_spawn_with};
 use crate::compiler::{
     CCompileCommand, Cacheable, ColorMode, CompileCommand, CompileCommandImpl, CompilerArguments,
@@ -21,7 +22,10 @@ use crate::compiler::{
 };
 use crate::config::{PreprocessorCacheModeConfig, parse_bool};
 use crate::mock_command::{CommandCreatorSync, RunCommand};
-use crate::util::{OsStrExt, TimeMacroFinder, encode_path, env_var_name_matches, run_input_output};
+use crate::util::{
+    Digest, OsStrExt, TimeMacroFinder, encode_path, env_var_name_matches, hash_all,
+    run_input_output,
+};
 use crate::{counted_array, dist, server};
 use async_trait::async_trait;
 use fs::File;
@@ -34,6 +38,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::{LazyLock, Mutex};
 
 use crate::errors::*;
 
@@ -121,6 +126,25 @@ impl CCompilerImpl for Msvc {
         .await
     }
 
+    async fn extra_hashes(
+        &self,
+        parsed_args: &ParsedArguments,
+        pool: &tokio::runtime::Handle,
+    ) -> Result<Vec<String>> {
+        let mut files = parsed_args.extra_hash_files.clone();
+        let Some(used_pch) = used_pch(parsed_args).map(Path::to_owned) else {
+            return hash_all(&files, pool).await;
+        };
+        files.retain(|file| *file != used_pch);
+        let mut hashes = hash_all(&files, pool).await?;
+        // The compiles of a target share one, which is often over 100 MiB.
+        let (digest, _) = pool
+            .spawn_blocking(move || file_digest(&used_pch, None))
+            .await??;
+        hashes.push(digest);
+        Ok(hashes)
+    }
+
     fn include_paths(
         &self,
         parsed_args: &ParsedArguments,
@@ -172,10 +196,7 @@ impl CCompilerImpl for Msvc {
         parsed_args: &ParsedArguments,
         config: PreprocessorCacheModeConfig,
     ) -> Result<Vec<PathBuf>> {
-        let used_pch = parsed_args
-            .msvc_pch
-            .as_deref()
-            .filter(|_| !parsed_args.outputs.contains_key("pch"));
+        let used_pch = used_pch(parsed_args);
         if !config.ignore_time_macros
             && let Some(pch) = used_pch
             && has_time_macro_in_pch(pch)?
@@ -523,15 +544,33 @@ fn has_time_macro(args: &[OsString]) -> bool {
 /// Whether a macro in a precompiled header expands to the time of the compile that
 /// uses it, which the source file does not show.
 fn has_time_macro_in_pch(path: &Path) -> Result<bool> {
+    /// The answers by the digest of the file, which takes long to search.
+    static KNOWN: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Default::default);
+    let (digest, _) = file_digest(path, None)?;
+    if let Some(known) = KNOWN.lock().unwrap().get(&digest) {
+        return Ok(*known);
+    }
     let file = fs::File::open(path)?;
     // SAFETY: the mapping is read-only, and Windows does not let anyone truncate a
     // mapped file.
     let pch = unsafe { memmap2::Mmap::map(&file)? };
     // cl.exe 14.42 to 14.51 writes the names once, among those of the predefined
     // macros, and keeps the macros that a header defines as text.
-    Ok(["__DATE__", "__TIME__", "__TIMESTAMP__"]
+    let found = ["__DATE__", "__TIME__", "__TIMESTAMP__"]
         .iter()
-        .any(|name| memchr::memmem::find_iter(&pch, name).nth(1).is_some()))
+        .any(|name| memchr::memmem::find_iter(&pch, name).nth(1).is_some());
+    // Not `digest`, as the file can have changed since.
+    let digest = Digest::reader_sync(&*pch)?;
+    KNOWN.lock().unwrap().insert(digest, found);
+    Ok(found)
+}
+
+/// The precompiled header that the compile reads.
+fn used_pch(parsed_args: &ParsedArguments) -> Option<&Path> {
+    parsed_args
+        .msvc_pch
+        .as_deref()
+        .filter(|_| !parsed_args.outputs.contains_key("pch"))
 }
 
 /// The headers named in what `/sourceDependencies` wrote. Those in the precompiled
@@ -4000,6 +4039,20 @@ mod test {
         assert!(includes(b"a.cpp\r\n").unwrap().is_empty());
         assert!(includes(b"a.cpp\r\nHinweis: Einlesen der Datei: C:\\b.h\r\n").is_err());
         assert!(includes(b"a.cpp\r\nNote: including file: C:\\a.tlh\r\n").is_err());
+    }
+
+    #[test]
+    fn test_has_time_macro_in_pch() {
+        let dir = tempfile::tempdir().unwrap();
+        let pch = dir.path().join("a.pch");
+        let predefined = "__DATE__ __TIME__ __TIMESTAMP__ ";
+        // Twice, as the answers are remembered.
+        for (macros, expected) in [("#define A 1", false), ("#define A __TIME__", true)].repeat(2) {
+            fs::write(&pch, format!("{predefined}{macros}")).unwrap();
+            for _ in 0..2 {
+                assert_eq!(has_time_macro_in_pch(&pch).unwrap(), expected, "{macros}");
+            }
+        }
     }
 
     #[test]
