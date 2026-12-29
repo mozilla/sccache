@@ -433,20 +433,26 @@ mod server {
                 key,
             )
             .unwrap();
-            let addr = server.server_addr();
+            let url = format!("https://{}/", server.server_addr());
             let (handle, stop) = server.stoppable();
-            let result = reqwest::blocking::Client::builder()
-                .no_proxy()
+            let client = || {
+                reqwest::blocking::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(5))
+            };
+            let untrusted = client().build().unwrap().get(&url).send();
+            let result = client()
                 .add_root_certificate(root)
-                .timeout(Duration::from_secs(5))
                 .build()
                 .unwrap()
-                .get(format!("https://{addr}/"))
+                .get(&url)
                 .send()
                 .and_then(|response| response.error_for_status())
                 .and_then(|response| response.text());
             stop.send(()).unwrap();
             handle.join().unwrap();
+            let err = anyhow::Error::new(untrusted.unwrap_err());
+            assert!(format!("{err:#}").contains("certificate"), "{err:#}");
             assert_eq!(result.unwrap(), "ok");
         }
     }
