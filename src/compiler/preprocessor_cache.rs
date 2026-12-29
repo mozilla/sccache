@@ -551,28 +551,25 @@ pub fn digest_with_time_macros(
 /// Digest of the contents of `path`, and the time macros found in it.
 /// `lstat` is the caller's `symlink_metadata` of `path`, if it has one: unless
 /// `path` is a symlink, it saves stat-ing the file again.
-#[cfg(unix)]
 fn file_digest(path: &Path, lstat: Option<&Metadata>) -> anyhow::Result<(String, TimeMacroFinder)> {
     digest_cache::file_digest_at(path, lstat, SystemTime::now())
 }
 
-// Not remembered on Windows: there is no inode number, and the creation time
-// that stands in for the ctime does not change when a file is rewritten.
-#[cfg(not(unix))]
-fn file_digest(
-    path: &Path,
-    _lstat: Option<&Metadata>,
-) -> anyhow::Result<(String, TimeMacroFinder)> {
-    Digest::reader_sync_time_macros(std::fs::File::open(path)?)
-}
-
-#[cfg(unix)]
 mod digest_cache {
     use super::*;
     use std::collections::HashMap;
+    use std::fs::File;
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
+    #[cfg(windows)]
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use std::sync::Mutex;
     use std::time::Duration;
+    #[cfg(windows)]
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_READ_ATTRIBUTES,
+        FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx,
+    };
 
     /// Digests of the files hashed for the preprocessor cache, so that a
     /// direct-mode hit does not re-read and re-hash every header.
@@ -589,14 +586,15 @@ mod digest_cache {
 
     /// What has to be unchanged for a remembered digest to be reused.
     #[derive(Debug, Clone, PartialEq, Eq)]
-    struct FileStat {
+    pub(super) struct FileStat {
         len: u64,
         mtime: Option<Timestamp>,
-        ctime: Option<Timestamp>,
+        pub(super) ctime: Option<Timestamp>,
         dev: u64,
-        ino: u64,
+        ino: u128,
     }
 
+    #[cfg(unix)]
     impl FileStat {
         fn new(meta: &Metadata) -> Self {
             FileStat {
@@ -604,10 +602,51 @@ mod digest_cache {
                 mtime: meta.modified().ok().map(Into::into),
                 ctime: meta.ctime_or_creation().ok(),
                 dev: meta.dev(),
-                ino: meta.ino(),
+                ino: meta.ino().into(),
             }
         }
 
+        pub(super) fn of_path(path: &Path, lstat: Option<&Metadata>) -> std::io::Result<Self> {
+            match lstat {
+                Some(meta) if !meta.file_type().is_symlink() => Ok(Self::new(meta)),
+                _ => std::fs::metadata(path).map(|meta| Self::new(&meta)),
+            }
+        }
+
+        fn of_file(file: &File) -> std::io::Result<Self> {
+            file.metadata().map(|meta| Self::new(&meta))
+        }
+    }
+
+    // The metadata has no inode number, and the creation time that stands in for the
+    // ctime does not change when a file is rewritten. NTFS has both, though.
+    #[cfg(windows)]
+    impl FileStat {
+        pub(super) fn of_path(path: &Path, _lstat: Option<&Metadata>) -> std::io::Result<Self> {
+            let mut options = File::options();
+            Self::of_file(&options.access_mode(FILE_READ_ATTRIBUTES).open(path)?)
+        }
+
+        fn of_file(file: &File) -> std::io::Result<Self> {
+            let meta = file.metadata()?;
+            // SAFETY: these are the structs that go with these classes.
+            let (basic, id): (FILE_BASIC_INFO, FILE_ID_INFO) = unsafe {
+                (
+                    file_information(file, FileBasicInfo)?,
+                    file_information(file, FileIdInfo)?,
+                )
+            };
+            Ok(FileStat {
+                len: meta.len(),
+                mtime: meta.modified().ok().map(Into::into),
+                ctime: filetime_to_timestamp(basic.ChangeTime),
+                dev: id.VolumeSerialNumber,
+                ino: u128::from_ne_bytes(id.FileId.Identifier),
+            })
+        }
+    }
+
+    impl FileStat {
         /// Whether the file was last changed long enough before `now` for its
         /// timestamps to tell any later change apart.
         fn is_settled(&self, now: SystemTime) -> bool {
@@ -616,6 +655,42 @@ mod digest_cache {
             };
             matches!((self.mtime, self.ctime), (Some(mtime), Some(ctime)) if mtime.max(ctime) < limit.into())
         }
+    }
+
+    /// # Safety
+    ///
+    /// `T` has to be the struct that goes with `class`.
+    #[cfg(windows)]
+    unsafe fn file_information<T>(
+        file: &File,
+        class: FILE_INFO_BY_HANDLE_CLASS,
+    ) -> std::io::Result<T> {
+        let mut information = std::mem::MaybeUninit::<T>::uninit();
+        // SAFETY: the handle is open, and the call fills the struct if it succeeds.
+        unsafe {
+            let ok = GetFileInformationByHandleEx(
+                file.as_raw_handle() as _,
+                class,
+                information.as_mut_ptr().cast(),
+                size_of::<T>() as u32,
+            );
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(information.assume_init())
+        }
+    }
+
+    /// `None` for the 0 of a file system that does not record that time.
+    #[cfg(windows)]
+    pub(super) fn filetime_to_timestamp(filetime: i64) -> Option<Timestamp> {
+        const TICKS_PER_SECOND: u64 = 10_000_000;
+        const FROM_1601_TO_1970: Duration = Duration::from_secs(11_644_473_600);
+        let ticks = u64::try_from(filetime).ok()?;
+        let nanos = (ticks % TICKS_PER_SECOND) as u32 * 100;
+        let since_1970 =
+            Duration::new(ticks / TICKS_PER_SECOND, nanos).checked_sub(FROM_1601_TO_1970)?;
+        Some((SystemTime::UNIX_EPOCH + since_1970).into())
     }
 
     #[derive(Debug)]
@@ -634,15 +709,7 @@ mod digest_cache {
     ) -> Option<(String, TimeMacroFinder)> {
         // A stat of the path is enough to reuse a digest: it describes the file as
         // it is now, which is what the digest has to match.
-        let target_meta;
-        let meta = match lstat {
-            Some(meta) if !meta.file_type().is_symlink() => meta,
-            _ => {
-                target_meta = std::fs::metadata(path).ok()?;
-                &target_meta
-            }
-        };
-        let stat = FileStat::new(meta);
+        let stat = FileStat::of_path(path, lstat).ok()?;
         let digests = FILE_DIGESTS.lock().unwrap_or_else(|e| e.into_inner());
         let cached = digests.get(path).filter(|cached| cached.stat == stat)?;
         let finder = TimeMacroFinder::with_found(
@@ -664,12 +731,15 @@ mod digest_cache {
             return Ok(cached);
         }
 
-        let file = std::fs::File::open(path)?;
+        let file = File::open(path)?;
         // From the open file rather than the path, so that it describes what is read.
-        let stat = FileStat::new(&file.metadata()?);
+        let stat = FileStat::of_file(&file).ok();
         let (digest, finder) = Digest::reader_sync_time_macros(&file)?;
         // Not remembered if it changed while being read.
-        if stat.is_settled(now) && FileStat::new(&file.metadata()?) == stat {
+        if let Some(stat) = stat
+            && stat.is_settled(now)
+            && FileStat::of_file(&file).is_ok_and(|after| after == stat)
+        {
             let mut digests = FILE_DIGESTS.lock().unwrap_or_else(|e| e.into_inner());
             if digests.len() >= MAX_CACHED_FILE_DIGESTS {
                 digests.clear();
@@ -979,10 +1049,8 @@ impl std::error::Error for Error {}
 mod test {
     use crate::util::{HASH_BUFFER_SIZE, MAX_TIME_MACRO_HAYSTACK_LEN};
 
-    #[cfg(unix)]
-    use super::digest_cache::{FILE_DIGESTS, file_digest_at};
+    use super::digest_cache::{FILE_DIGESTS, FileStat, file_digest_at};
     use super::*;
-    #[cfg(unix)]
     use std::time::Duration;
 
     #[test]
@@ -1776,21 +1844,14 @@ mod test {
         assert_ne!(key(Some("a")), key(Some("b")));
     }
 
-    #[cfg(unix)]
     fn is_digest_cached(path: &Path) -> bool {
         FILE_DIGESTS.lock().unwrap().contains_key(path)
     }
 
     /// Writes `contents` to `path` until its ctime changes: file timestamps come
     /// from a coarse clock, which ticks once a second on some filesystems.
-    #[cfg(unix)]
     fn rewrite_with_new_ctime(path: &Path, contents: &[u8]) {
-        let ctime = || {
-            std::fs::metadata(path)
-                .unwrap()
-                .ctime_or_creation()
-                .unwrap()
-        };
+        let ctime = || FileStat::of_path(path, None).unwrap().ctime.unwrap();
         let before = ctime();
         for _ in 0..300 {
             std::thread::sleep(Duration::from_millis(10));
@@ -1803,7 +1864,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(unix)]
     fn test_file_digest_cache() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("header.h");
@@ -1834,7 +1894,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(unix)]
     fn test_file_digest_recent_file_not_cached() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("header.h");
@@ -1843,6 +1902,16 @@ mod test {
         let (digest, _) = file_digest(&path, None).unwrap();
         assert_eq!(digest, Digest::reader_sync(&b"int x;\n"[..]).unwrap());
         assert!(!is_digest_cached(&path));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_filetime_to_timestamp() {
+        use super::digest_cache::filetime_to_timestamp;
+        let time = SystemTime::UNIX_EPOCH + Duration::new(1, 500_000_100);
+        let filetime = 116_444_736_000_000_000 + 15_000_001;
+        assert_eq!(filetime_to_timestamp(filetime), Some(time.into()));
+        assert_eq!(filetime_to_timestamp(0), None);
     }
 
     #[test]
