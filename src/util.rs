@@ -1123,6 +1123,7 @@ fn windows_change_time(path: &Path, follow_symlinks: bool) -> Option<Timestamp> 
         return None;
     }
 
+    // SAFETY: `FILE_BASIC_INFO` is a plain Win32 struct of integer fields where all-zeroes is valid.
     let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
     // SAFETY: `handle` is valid and `info` has exact size `FILE_BASIC_INFO`.
     let ok = unsafe {

@@ -1956,6 +1956,16 @@ mod test {
         assert_ne!(ctime_after, ctime_before);
 
         assert_eq!(entry.lookup_result_digest(config, None), None);
+
+        // With use_ctime_for_stat disabled, the unchanged mtime + size takes the stat shortcut.
+        let mtime_only = PreprocessorCacheModeConfig {
+            use_ctime_for_stat: false,
+            ..config
+        };
+        assert_eq!(
+            entry.lookup_result_digest(mtime_only, None).as_deref(),
+            Some(TEST_RESULT_KEY)
+        );
     }
 
     #[test]
