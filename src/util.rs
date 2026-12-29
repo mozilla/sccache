@@ -557,7 +557,7 @@ fn rustc_metadata_section_hash(file: &mut File, file_len: u64) -> Result<Option<
                 })
             )
         {
-            if !offset.checked_add(size).is_some_and(|end| end <= file_len) {
+            if offset.checked_add(size).is_none_or(|end| end > file_len) {
                 return Ok(None);
             }
             (offset, size)
