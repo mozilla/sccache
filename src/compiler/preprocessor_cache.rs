@@ -1905,7 +1905,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(windows)]
     fn test_file_stat_matches_detects_rewritten_header_with_same_size_and_mtime() {
         let dir = tempfile::tempdir().unwrap();
         let header = dir.path().join("v.h");

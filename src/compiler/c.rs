@@ -29,8 +29,8 @@ use crate::dist;
 use crate::dist::pkg;
 use crate::mock_command::CommandCreatorSync;
 use crate::util::{
-    Digest, HashToDigest, MetadataCtimeExt, TimeMacroFinder, Timestamp, decode_path, encode_path,
-    hash_all, path_change_time, strip_basedirs, strip_basedirs_from_arg,
+    Digest, HashToDigest, TimeMacroFinder, Timestamp, decode_path, encode_path, hash_all,
+    path_change_time, strip_basedirs, strip_basedirs_from_arg,
 };
 use crate::{compiler::DirectCacheType, errors::*};
 use async_trait::async_trait;
@@ -1155,17 +1155,6 @@ struct PreprocessorFileMetadata {
     is_file: bool,
     modified: Option<Timestamp>,
     ctime_or_creation: Option<Timestamp>,
-}
-
-impl From<std::fs::Metadata> for PreprocessorFileMetadata {
-    fn from(meta: std::fs::Metadata) -> Self {
-        Self {
-            is_dir: meta.is_dir(),
-            is_file: meta.is_file(),
-            modified: meta.modified().ok().map(Into::into),
-            ctime_or_creation: meta.ctime_or_creation().ok(),
-        }
-    }
 }
 
 /// An abstraction to filesystem access for use during the preprocessor
