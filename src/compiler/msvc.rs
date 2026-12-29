@@ -584,6 +584,7 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     msvc_take_arg!("clr:", OsString, Concatenated, PassThroughWithSuffix),
     msvc_take_arg!("constexpr:", OsString, Concatenated, PassThroughWithSuffix),
     msvc_flag!("d1nodatetime", PassThrough),
+    msvc_take_arg!("d1trimfile:", OsString, Concatenated, PassThroughWithSuffix),
     msvc_flag!("d20bforceinline", PassThrough),
     msvc_take_arg!("deps", PathBuf, Concatenated, DepFile),
     msvc_take_arg!("diagnostics:", OsString, Concatenated, PassThroughWithSuffix),
@@ -652,6 +653,7 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     msvc_flag!("openmp-", PassThrough),
     msvc_take_arg!("openmp:", OsString, Concatenated, PassThroughWithSuffix),
     msvc_flag!("options:strict", PassThrough),
+    msvc_take_arg!("pathmap:", OsString, Concatenated, PassThroughWithSuffix),
     msvc_flag!("permissive", PassThrough),
     msvc_flag!("permissive-", PassThrough),
     msvc_flag!("presetPadding", PassThrough),
@@ -3227,6 +3229,26 @@ mod test {
                 "-Fmdictionary-map"
             )
         );
+    }
+
+    /// They change the paths in the debug information, which the preprocessor does not
+    /// show, so the key needs them.
+    #[test]
+    fn test_parse_arguments_path_mapping() {
+        let flags = ovec![
+            "/experimental:deterministic",
+            r"/pathmap:C:\checkout=X:\src",
+            r"-pathmap:C:\other=X:\other",
+            r"/d1trimfile:C:\checkout\",
+            r"-d1trimfile:C:\other\"
+        ];
+        let mut args = ovec!["-c", "foo.c", "-Fofoo.obj"];
+        args.extend_from_slice(&flags);
+        let CompilerArguments::Ok(parsed) = parse_arguments(args) else {
+            panic!("not cacheable")
+        };
+        assert_eq!(parsed.common_args, flags);
+        assert!(parsed.preprocessor_args.is_empty());
     }
 
     #[test]
