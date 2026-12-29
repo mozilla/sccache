@@ -42,9 +42,10 @@ The preprocessor cache may silently produce stale results in any of the followin
 - A macro such as `__TIME__` (etc) is used in the source code and `ignore_time_macros` is enabled
 - There are other external factors influencing the preprocessing result that sccache does not know about
 
-On Linux and macOS, the server remembers the digest of each file it hashes for this mode and reuses it while the file's size,
+The server remembers the digest of each file it hashes for this mode and reuses it while the file's size,
 mtime, ctime, device and inode are unchanged, so a cache hit does not re-read unchanged headers. Files changed less than two
-seconds before being hashed are not remembered, as their timestamps may not tell a quick rewrite apart.
+seconds before being hashed are not remembered, as their timestamps may not tell a quick rewrite apart. On Windows, the ctime is
+the `ChangeTime` of NTFS. It does not change if a program writes to a file only through a memory mapping.
 
 With MSVC, this mode preprocesses with `-E` instead of `-EP`, so that the line markers name the included files. The absolute
 paths in them become part of the hash, so builds in different directories generally do not share cache entries unless
