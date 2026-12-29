@@ -2462,6 +2462,70 @@ fn test_basedirs_preprocessor_cache_checks_own_tree() {
     stop_local_daemon();
 }
 
+/// The same goes for a header next to the checkouts, which each of them can have
+/// its own of.
+#[test]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn test_basedirs_preprocessor_cache_checks_header_next_to_the_tree() {
+    let _ = env_logger::try_init();
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache_system_test")
+        .tempdir()
+        .unwrap();
+
+    let Some(compiler) = find_gcc_or_clang() else {
+        return;
+    };
+
+    let trees = ["a/tree", "b/tree"].map(|name| tempdir.path().join(name));
+    let source = "#include \"../next/next.h\"\nint value(void) { return VALUE; }\n";
+    let write_header = |tree: &Path, value: u32| {
+        let header = tree.parent().unwrap().join("next/next.h");
+        write_backdated(&header, &format!("#define VALUE {value}\n"));
+    };
+    for (tree, value) in trees.iter().zip([111, 222]) {
+        write_backdated(&tree.join("main.c"), source);
+        write_header(tree, value);
+    }
+
+    let mut sccache_cfg = sccache_client_cfg(tempdir.path(), true);
+    sccache_cfg.basedirs = trees
+        .iter()
+        .map(|tree| tree.to_str().unwrap().to_string())
+        .collect();
+    restart_local_daemon_with(tempdir.path(), &sccache_cfg);
+    zero_stats();
+
+    let compile = |tree: &Path| {
+        let source = tree.join("main.c");
+        compiler
+            .compile(tree, source.to_str().unwrap(), "main.o")
+            .assert()
+            .success();
+        fs::read(tree.join("main.o")).unwrap()
+    };
+
+    let object_a = compile(&trees[0]);
+    let object_b = compile(&trees[1]);
+    assert!(
+        object_a != object_b,
+        "b was handed the object file of a despite a different next.h"
+    );
+    get_stats(|info| {
+        assert_eq!(0, info.stats.cache_hits.all());
+        assert_eq!(2, info.stats.cache_misses.all());
+    });
+
+    // With the same header the entry is shared.
+    write_header(&trees[0], 222);
+    assert!(object_b == compile(&trees[0]));
+    get_stats(|info| {
+        assert_eq!(1, info.stats.direct_cache_hits.all());
+    });
+
+    stop_local_daemon();
+}
+
 const DEPFILE_SOURCE: &str =
     "#include \"cfg.h\"\nint size_of_s(void) { return sizeof(struct S); }\n";
 const DEPFILE_HEADER: &str = "struct S { int a; };\n";
