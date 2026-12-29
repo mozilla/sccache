@@ -2854,9 +2854,10 @@ fn assert_hits_and_misses(hits: u64, misses: u64) {
 }
 
 /// The arguments and the headers seen before stay the same.
-#[test]
+#[test_case("INCLUDE", &[] ; "include")]
+#[test_case("SDK", &["-external:env:SDK", "-external:W0"] ; "external env")]
 #[cfg(target_env = "msvc")]
-fn test_msvc_include_variable_names_another_directory() {
+fn test_msvc_include_variable_names_another_directory(var: &str, args: &[&str]) {
     let _ = env_logger::try_init();
     let tempdir = msvc_tempdir();
     let dir = tempdir.path().join("src");
@@ -2871,7 +2872,7 @@ fn test_msvc_include_variable_names_another_directory() {
     let compile = |include: &str| {
         let _ = fs::remove_file(dir.join("a.o"));
         let mut cmd = compiler.compile(&dir, "a.c", "a.o");
-        cmd.env("INCLUDE", dir.join(include));
+        cmd.args(args).env(var, dir.join(include));
         assert!(cmd.status().unwrap().success());
         fs::read(dir.join("a.o")).unwrap()
     };
