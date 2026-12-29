@@ -516,10 +516,23 @@ pub async fn hash_all_externs(
         }
         let library = path.clone();
         pool.spawn_blocking(move || -> Result<String> {
-            let data = fs::read(&library)?;
-            let mut m = Digest::new();
-            m.update(rustc_metadata_section(&data).unwrap_or(&data));
-            Ok(m.finish())
+            let file = File::open(&library)
+                .with_context(|| format!("Failed to open file for hashing: {:?}", library))?;
+            if file.metadata()?.len() == 0 {
+                return Ok(Digest::new().finish());
+            }
+            // SAFETY: the mapping is private and read-only, so we never see our
+            // own writes. Truncating the file while it is mapped would raise
+            // SIGBUS; these are toolchain dylibs, not files rewritten while
+            // a compile that uses them is hashing them.
+            let mmap = unsafe { memmap2::MmapOptions::new().map_copy_read_only(&file)? };
+            if let Some(metadata) = rustc_metadata_section(&mmap) {
+                let mut m = Digest::new();
+                m.update(metadata);
+                return Ok(m.finish());
+            }
+            drop(mmap);
+            Digest::reader_sync(file)
         })
         .await?
     });
@@ -2015,16 +2028,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rlib = dir.path().join("libfoo.rlib");
         let not_an_object = dir.path().join(format!("libbar.{DLL_EXTENSION}"));
+        let empty = dir.path().join(format!("libempty.{DLL_EXTENSION}"));
         let missing = dir.path().join(format!("libmissing.{DLL_EXTENSION}"));
         std::fs::write(&rlib, b"an rlib").unwrap();
         std::fs::write(&not_an_object, b"not an object file").unwrap();
+        std::fs::write(&empty, b"").unwrap();
 
         let runtime = single_threaded_runtime();
         let pool = runtime.handle();
         let whole = |path| runtime.block_on(Digest::file(path, pool)).unwrap();
-        let files = [rlib.clone(), not_an_object.clone()];
+        let files = [rlib.clone(), not_an_object.clone(), empty.clone()];
         let hashes = runtime.block_on(hash_all_externs(&files, pool)).unwrap();
-        assert_eq!(hashes, vec![whole(&rlib), whole(&not_an_object)]);
+        assert_eq!(
+            hashes,
+            vec![whole(&rlib), whole(&not_an_object), whole(&empty)]
+        );
 
         let missing_result = runtime.block_on(hash_all_externs(&[missing], pool));
         assert!(missing_result.is_err());
