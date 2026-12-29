@@ -427,7 +427,24 @@ where
         let start_of_compilation = std::time::SystemTime::now();
         let out_pretty: &str = &self.parsed_args.output_pretty();
 
-        let extra_hashes = hash_all(&self.parsed_args.extra_hash_files, &pool.clone()).await?;
+        let mut extra_hashes = hash_all(&self.parsed_args.extra_hash_files, &pool.clone()).await?;
+        if matches!(
+            self.compiler.kind(),
+            CCompilerKind::Gcc | CCompilerKind::Clang
+        ) && let Some(expansion) = super::gcc::native_cpu_expansion(
+            creator,
+            &self.executable,
+            &self.parsed_args,
+            &cwd,
+            &env_vars,
+        )
+        .await?
+        {
+            let mut m = Digest::new();
+            m.update(b"native-cpu");
+            m.update(&expansion);
+            extra_hashes.push(m.finish());
+        }
         // The assembler that turns the compiler's output into the object file is
         // as much a part of the result as the compiler itself.
         let assembler_digest = if self.parsed_args.uses_external_assembler {

@@ -43,6 +43,10 @@ We also take into account in the hash:
 * Commandline arguments for dependency generation
 * Commandline arguments for the preprocessor
 * Commandline arguments specifying the architecture to compile for
+* With `native` as the value of `-march`, `-mcpu` or `-mtune`, what GCC or clang
+  expands it to on this machine, so machines with different CPUs do not share
+  entries. Such compilations are not distributed, as the build server may have
+  another CPU
 * Extra files that need to have their contents hashed
 * Whether the compilation is generating profiling or coverage data
 * Color mode

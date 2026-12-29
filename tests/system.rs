@@ -1814,6 +1814,95 @@ fn test_assembler_affects_cache(preprocessor_cache_mode: bool) {
     stop_local_daemon();
 }
 
+#[test_case("gcc", true ; "gcc with preprocessor cache")]
+#[test_case("gcc", false ; "gcc without preprocessor cache")]
+#[test_case("clang", true ; "clang with preprocessor cache")]
+#[test_case("clang", false ; "clang without preprocessor cache")]
+#[cfg(unix)]
+fn test_native_cpu_affects_cache(compiler_name: &'static str, preprocessor_cache_mode: bool) {
+    use fs_err::os::unix::fs::OpenOptionsExt;
+
+    let _ = env_logger::try_init();
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache_system_test")
+        .tempdir()
+        .unwrap();
+
+    let Some(compiler) = find_compilers()
+        .into_iter()
+        .find(|c| c.name == compiler_name)
+    else {
+        warn!("No {compiler_name} found, skipping test");
+        return;
+    };
+    let (host_a, host_b) = if cfg!(target_arch = "x86_64") {
+        ("haswell", "skylake")
+    } else if cfg!(target_arch = "aarch64") {
+        ("cortex-a53", "cortex-a72")
+    } else {
+        warn!("No CPU names for this architecture, skipping test");
+        return;
+    };
+
+    // One compiler run on two hosts: only the CPU that `native` stands for,
+    // read from a file, differs. -mtune changes no feature macro, so the
+    // preprocessor output can't tell the hosts apart.
+    let host_cpu = tempdir.path().join("host-cpu");
+    let wrapper_path = tempdir.path().join(compiler_name);
+    let mut wrapper = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o777)
+        .open(&wrapper_path)
+        .unwrap();
+    writeln!(
+        wrapper,
+        "#!/bin/sh\nfor arg; do\nshift\n[ \"$arg\" = -mtune=native ] && arg=-mtune=$(cat '{}')\nset -- \"$@\" \"$arg\"\ndone\nexec '{}' \"$@\"",
+        host_cpu.display(),
+        Path::new(&compiler.exe).display()
+    )
+    .unwrap();
+    drop(wrapper);
+    let compiler = Compiler {
+        exe: wrapper_path.into(),
+        ..compiler
+    };
+
+    let checkouts = ["a", "b"].map(|name| tempdir.path().join(name));
+    for checkout in &checkouts {
+        write_backdated(&checkout.join("header.h"), "#define VALUE 1\n");
+        write_backdated(
+            &checkout.join(INPUT),
+            "#include \"header.h\"\nint value(void) { return VALUE; }\n",
+        );
+    }
+
+    let sccache_cfg = sccache_client_cfg(tempdir.path(), preprocessor_cache_mode);
+    restart_local_daemon_with(tempdir.path(), &sccache_cfg);
+    let compile = |checkout: &Path, cpu: &str, expected_hits: u64| {
+        fs::write(&host_cpu, cpu).unwrap();
+        zero_stats();
+        compiler
+            .compile(checkout, INPUT, OUTPUT)
+            .arg("-mtune=native")
+            .assert()
+            .success();
+        get_stats(move |info| {
+            assert_eq!(expected_hits, info.stats.cache_hits.all());
+            assert_eq!(1 - expected_hits, info.stats.cache_misses.all());
+        });
+    };
+    compile(&checkouts[0], host_a, 0);
+    compile(&checkouts[0], host_b, 0);
+    compile(&checkouts[0], host_a, 1);
+    if !preprocessor_cache_mode {
+        // The probe's output names the working directory, the key must not.
+        compile(&checkouts[1], host_b, 1);
+    }
+    stop_local_daemon();
+}
+
 #[test_case(true ; "with preprocessor cache")]
 #[test_case(false ; "without preprocessor cache")]
 #[cfg(all(unix, not(target_os = "macos")))]
