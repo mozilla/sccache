@@ -1620,11 +1620,11 @@ impl Iterator for ExpandResponseFile<'_> {
 
 /// Windows takes 32,767 characters with the nul (os error 206); this leaves some room.
 #[cfg(windows)]
-const COMMAND_LINE_LIMIT: Option<usize> = Some(32_000);
+pub(super) const COMMAND_LINE_LIMIT: Option<usize> = Some(32_000);
 
 /// Unix's `ARG_MAX` is megabytes, far above what a rustc command line reaches.
 #[cfg(not(windows))]
-const COMMAND_LINE_LIMIT: Option<usize> = None;
+pub(super) const COMMAND_LINE_LIMIT: Option<usize> = None;
 
 /// An upper bound: every `\` and `"` counts as escaped, which overcounts paths a lot.
 fn command_line_len(executable: &Path, arguments: &[OsString]) -> usize {
@@ -1657,14 +1657,27 @@ fn arguments_for_spawn(
     arguments: &[OsString],
     limit: Option<usize>,
 ) -> Result<(Vec<OsString>, Option<tempfile::NamedTempFile>)> {
+    arguments_for_spawn_with(executable, arguments, limit, |arguments| {
+        response_file_contents(arguments).map(String::into_bytes)
+    })
+}
+
+/// [`arguments_for_spawn`] for a compiler whose response files `contents` writes.
+pub(super) fn arguments_for_spawn_with(
+    executable: &Path,
+    arguments: &[OsString],
+    limit: Option<usize>,
+    contents: impl FnOnce(&[OsString]) -> Option<Vec<u8>>,
+) -> Result<(Vec<OsString>, Option<tempfile::NamedTempFile>)> {
     let len = command_line_len(executable, arguments);
     if !matches!(limit, Some(limit) if len > limit) {
         return Ok((arguments.to_vec(), None));
     }
-    let Some(contents) = response_file_contents(arguments) else {
+    let Some(contents) = contents(arguments) else {
         warn!(
             "a command line of {len} characters is too long for this platform, and holds an \
-             argument no response file can pass to rustc"
+             argument no response file can pass to {}",
+            executable.display()
         );
         return Ok((arguments.to_vec(), None));
     };
@@ -1674,12 +1687,13 @@ fn arguments_for_spawn(
         .suffix(".rsp")
         .tempfile()
         .context("Failed to create a response file")?;
-    file.write_all(contents.as_bytes())
+    file.write_all(&contents)
         .and_then(|()| file.flush())
         .context("Failed to write a response file")?;
     debug!(
-        "a command line of {len} characters is too long for this platform: rustc reads its \
+        "a command line of {len} characters is too long for this platform: {} reads its \
          {} arguments from {}",
+        executable.display(),
         arguments.len(),
         file.path().display()
     );
@@ -1689,9 +1703,9 @@ fn arguments_for_spawn(
 }
 
 /// Keeps the response file of [`arguments_for_spawn`] until the compile has run.
-struct WithResponseFile<C> {
-    inner: C,
-    _response_file: Option<tempfile::NamedTempFile>,
+pub(super) struct WithResponseFile<C> {
+    pub(super) inner: C,
+    pub(super) _response_file: Option<tempfile::NamedTempFile>,
 }
 
 #[async_trait]
