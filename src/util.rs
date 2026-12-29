@@ -1463,6 +1463,8 @@ pub fn replace_basedirs<'a>(
             len
         );
         result.extend_from_slice(&preprocessor_output[current_pos..pos]);
+        // The basedir is replaced including its trailing slash (it is expected, see
+        // Config::basedir)
         result.extend_from_slice(replacement);
         current_pos = pos + len;
     }
