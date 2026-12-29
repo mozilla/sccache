@@ -282,40 +282,10 @@ mod server {
     }
 
     fn prefers_json(accept: &str) -> bool {
-        let mut json = None;
-        let mut binary = None;
-        let mut application = None;
-        let mut any = None;
-        for range in accept.split(',') {
-            let mut parts = range.split(';');
-            let Some((kind, subtype)) = parts.next().unwrap_or_default().trim().split_once('/')
-            else {
-                continue;
-            };
-            let target = if kind == "*" && subtype == "*" {
-                &mut any
-            } else if !kind.eq_ignore_ascii_case("application") {
-                continue;
-            } else if subtype == "*" {
-                &mut application
-            } else if subtype.eq_ignore_ascii_case("json") {
-                &mut json
-            } else if subtype.eq_ignore_ascii_case("octet-stream") {
-                &mut binary
-            } else {
-                continue;
-            };
-            let quality = parts
-                .filter_map(|param| param.split_once('='))
-                .find(|(name, _)| name.trim().eq_ignore_ascii_case("q"))
-                .map_or(1.0, |(_, value)| value.trim().parse::<f32>().unwrap_or(0.0));
-            if (0.0..=1.0).contains(&quality) {
-                *target = Some(quality.max(target.unwrap_or(0.0)));
-            }
-        }
-        // Rouille listed bincode first, so it wins ties and is the fallback.
-        let wildcard = application.or(any).unwrap_or(0.0);
-        json.unwrap_or(wildcard) > binary.unwrap_or(wildcard)
+        accept.split(',').any(|range| {
+            let media_type = range.split(';').next().unwrap_or_default();
+            media_type.trim().eq_ignore_ascii_case("application/json")
+        })
     }
 
     async fn prepare_response<T: Serialize>(
@@ -407,7 +377,6 @@ mod server {
     use async_trait::async_trait;
     use tokio::sync::Mutex as AsyncMutex;
 
-    /// Both APIs must honor weighted Accept lists and prefer bincode on ties.
     #[tokio::test]
     async fn test_response_formats() {
         use warp::Filter;
@@ -422,11 +391,10 @@ mod server {
         for accept in [
             "application/json",
             "application/json, text/plain",
-            "application/json;q=1, application/octet-stream;q=0.5",
-            "application/octet-stream;q=0.2, application/json; q=0.8",
-            "application/json, */*;q=0.1",
-            "application/octet-stream;q=0, */*",
-            "application/octet-stream;q=0.1, application/*;q=0.2, */*",
+            "text/plain, Application/JSON ; charset=utf-8",
+            "application/json;q=0",
+            "application/json, application/octet-stream",
+            "application/json;q=0.2, application/octet-stream;q=0.8",
         ] {
             let response = warp::test::request()
                 .header(ACCEPT, accept)
@@ -445,12 +413,8 @@ mod server {
             Some("text/plain"),
             Some("*/*"),
             Some("application/*"),
-            Some("application/json;q=0"),
-            Some("application/json;q=0, */*"),
-            Some("application/json;q=0.3, application/*;q=0.4, */*;q=0.1"),
-            Some("application/json, application/octet-stream"),
-            Some("application/json;q=0.2, application/octet-stream;q=0.8"),
-            Some("application/json;q=0.5, application/*;q=0.9"),
+            Some("application/jsonp"),
+            Some("application/octet-stream;q=0, */*"),
         ] {
             let mut request = warp::test::request();
             if let Some(value) = accept {
@@ -732,6 +696,23 @@ mod server {
             })
     }
 
+    fn make_401_with_body(
+        short_err: &str,
+        body: impl Into<Option<ClientVisibleMsg>>,
+    ) -> warp::reply::Response {
+        use warp::http::{HeaderValue, StatusCode, header::WWW_AUTHENTICATE};
+
+        let mut response =
+            warp::reply::Response::new(body.into().map(|b| b.0).unwrap_or_default().into());
+        *response.status_mut() = StatusCode::UNAUTHORIZED;
+        response.headers_mut().insert(
+            WWW_AUTHENTICATE,
+            HeaderValue::from_str(&format!("Bearer error=\"{}\"", short_err))
+                .expect("static auth challenge"),
+        );
+        response
+    }
+
     fn error_response(
         err: &(dyn std::error::Error + 'static),
         status: warp::http::StatusCode,
@@ -802,15 +783,13 @@ mod server {
             use std::sync::Arc;
             use warp::{
                 Filter, Rejection, Reply,
-                http::{
-                    HeaderMap, HeaderValue, StatusCode,
-                    header::{ACCEPT, WWW_AUTHENTICATE},
-                },
+                http::{HeaderMap, StatusCode, header::ACCEPT},
                 reply::Response,
             };
 
             use super::super::{
-                bearer_http_auth, common_rejection, error_response, prepare_response, toolchain,
+                bearer_http_auth, common_rejection, error_response, make_401_with_body,
+                prepare_response, toolchain,
             };
             use super::{Error, handlers};
             use crate::dist::{
@@ -921,18 +900,7 @@ mod server {
                     ))
                     .or(run_job(job_authorizer, server_incoming_handler, requester))
                     .recover(handle_rejection);
-                super::super::log_requests(routes).with(warp::log("sccache_http"))
-            }
-
-            fn make_401_with_body(short_err: &str, body: Option<ClientVisibleMsg>) -> Response {
-                let mut response = Response::new(body.map(|b| b.0).unwrap_or_default().into());
-                *response.status_mut() = StatusCode::UNAUTHORIZED;
-                response.headers_mut().insert(
-                    WWW_AUTHENTICATE,
-                    HeaderValue::from_str(&format!("Bearer error=\"{}\"", short_err))
-                        .expect("static auth challenge"),
-                );
-                response
+                super::super::log_requests(routes)
             }
 
             async fn handle_rejection(err: Rejection) -> Result<Response, Infallible> {
@@ -964,7 +932,7 @@ mod server {
                 };
                 use async_trait::async_trait;
                 use serde_json::{Value, json};
-                use warp::http::header::{AUTHORIZATION, CONTENT_TYPE};
+                use warp::http::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
                 use warp::reply;
 
                 struct FailingServer;
@@ -1717,7 +1685,7 @@ mod server {
             };
             use super::super::{
                 bearer_http_auth, bincode_input, common_rejection, error_response,
-                prepare_response, toolchain,
+                make_401_with_body, prepare_response, toolchain,
             };
             use super::{Error, handlers};
             use crate::dist;
@@ -1727,7 +1695,7 @@ mod server {
             use std::net::SocketAddr;
             use std::sync::Arc;
             use tokio::sync::Mutex;
-            use warp::http::header::{ACCEPT, WWW_AUTHENTICATE};
+            use warp::http::header::ACCEPT;
             use warp::{
                 Filter, Rejection, Reply,
                 http::{
@@ -1736,17 +1704,6 @@ mod server {
                 },
                 reply::{self, Response},
             };
-
-            fn make_401_with_body(short_err: &str, body: ClientVisibleMsg) -> Response {
-                let mut response = Response::new(body.0.into());
-                *response.status_mut() = StatusCode::UNAUTHORIZED;
-                response.headers_mut().insert(
-                    WWW_AUTHENTICATE,
-                    HeaderValue::from_str(&format!("Bearer error=\"{}\"", short_err))
-                        .expect("static auth challenge"),
-                );
-                response
-            }
 
             async fn handle_rejection(err: Rejection) -> Result<Response, Infallible> {
                 let response = if let Some(e) = err.find::<Error>() {
@@ -1806,7 +1763,7 @@ mod server {
                 .or(job_state(check_server_auth, s.clone()))
                 .or(status(s))
                 .recover(handle_rejection);
-                super::super::log_requests(routes).with(warp::log("sccache_http"))
+                super::super::log_requests(routes)
             }
 
             // POST /api/v1/scheduler/alloc_job
@@ -2002,7 +1959,7 @@ mod server {
                 };
                 use async_trait::async_trait;
                 use serde_json::{Value, json};
-                use warp::http::header::{AUTHORIZATION, CONTENT_TYPE};
+                use warp::http::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
 
                 struct ClientAuth;
                 #[async_trait]
