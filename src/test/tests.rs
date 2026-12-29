@@ -117,7 +117,8 @@ fn test_server_shutdown() {
     let conn = connect_to_server(&addr).unwrap();
     // Ask it to shut down
     request_shutdown(conn).unwrap();
-    // Ensure that it shuts down.
+    // An immediate restart must not race the old listener, even before join.
+    assert!(connect_to_server(&addr).is_err());
     child.join().unwrap();
 }
 
