@@ -510,7 +510,27 @@ where
             Cow::Borrowed(&*direct_basedirs)
         };
 
+        // The checkout this compilation belongs to. Basedirs make every checkout
+        // listed share one cache entry, so the include files a preprocessor
+        // cache entry records have to be checked against this tree's copies and
+        // not against the ones that happened to write the entry, and the
+        // dependency file has to name this tree's files.
+        let tree_root = compilation_tree_root(&absolute_input_path, &cwd, &basedirs)?;
+        let entry_root = if uses_git_root {
+            compilation_tree_root(&absolute_input_path, &cwd, &direct_basedirs)?
+        } else {
+            tree_root.clone()
+        };
+
         let mut preprocessor_key = if use_preprocessor_cache_mode {
+            let mut extra_hashes = extra_hashes.clone();
+            extra_hashes.push(invocation_digest(
+                &self.parsed_args.input,
+                preprocessor_cache_mode_config
+                    .hash_working_directory
+                    .then_some(&*cwd),
+                entry_root.as_deref(),
+            ));
             preprocessor_cache_entry_hash_key(
                 &self.executable_digest,
                 self.parsed_args.language,
@@ -535,18 +555,6 @@ where
         }
 
         let direct_attempted = preprocessor_key.is_some() && cache_control == CacheControl::Default;
-
-        // The checkout this compilation belongs to. Basedirs make every checkout
-        // listed share one cache entry, so the include files a preprocessor
-        // cache entry records have to be checked against this tree's copies and
-        // not against the ones that happened to write the entry, and the
-        // dependency file has to name this tree's files.
-        let tree_root = compilation_tree_root(&absolute_input_path, &cwd, &basedirs)?;
-        let entry_root = if uses_git_root {
-            compilation_tree_root(&absolute_input_path, &cwd, &direct_basedirs)?
-        } else {
-            tree_root.clone()
-        };
 
         let (preprocessor_output, preprocessor_stderr, include_files) = if needs_preprocessing {
             if let Some(preprocessor_key) = &preprocessor_key
@@ -793,6 +801,21 @@ where
     fn language(&self) -> Language {
         self.parsed_args.language
     }
+}
+
+/// `__FILE__`, the debug information and relative include directories depend on how `input`
+/// is written and on `cwd`. Only `tree_root` is left out of them: a working directory in
+/// another basedir, like a build directory, has other headers.
+fn invocation_digest(input: &Path, cwd: Option<&Path>, tree_root: Option<&Path>) -> String {
+    let mut m = Digest::new();
+    for path in std::iter::once(input).chain(cwd) {
+        let path = tree_root
+            .and_then(|root| path.strip_prefix(root).ok())
+            .unwrap_or(path);
+        m.delimiter(b"path");
+        m.update(path.as_os_str().as_encoded_bytes());
+    }
+    m.finish()
 }
 
 const PRAGMA_GCC_PCH_PREPROCESS: &[u8] = b"pragma GCC pch_preprocess";
@@ -2177,6 +2200,30 @@ mod test {
         t("Hpp");
         t("Mm");
         t("Cu");
+    }
+
+    #[test]
+    fn test_invocation_digest() {
+        let [a, b] = ["a", "b"].map(|name| std::env::temp_dir().join(name));
+        let build = a.join("build");
+        let digest =
+            |input: &Path, cwd: &Path, root: &Path| invocation_digest(input, Some(cwd), Some(root));
+        // The same command in two checkouts.
+        assert_eq!(
+            digest(&a.join("x.c"), &a, &a),
+            digest(&b.join("x.c"), &b, &b)
+        );
+        let in_a = digest(&a.join("x.c"), &build, &a);
+        assert_eq!(in_a, digest(&b.join("x.c"), &b.join("build"), &b));
+
+        assert_ne!(in_a, digest(&a.join("x.c"), &a, &a));
+        assert_ne!(
+            digest(&a.join("x.c"), &b, &a),
+            digest(&a.join("x.c"), &a, &a)
+        );
+        assert_ne!(in_a, digest(Path::new("../x.c"), &build, &a));
+        let without_cwd = invocation_digest(Path::new("x.c"), None, None);
+        assert_ne!(without_cwd, invocation_digest(&a.join("x.c"), None, None));
     }
 
     #[test]
