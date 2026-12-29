@@ -2,6 +2,7 @@
 extern crate log;
 
 use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
 use base64::Engine;
 use rand::{RngCore, rngs::OsRng};
 use sccache::config::{
@@ -21,8 +22,10 @@ use std::env;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use tokio::runtime::Runtime;
+use tokio::sync::Mutex as AsyncMutex;
 
 #[cfg_attr(target_os = "freebsd", path = "build_freebsd.rs")]
 mod build;
@@ -143,6 +146,13 @@ fn check_jwt_server_token(
         .ok()
 }
 
+// The scheduler must fork before Tokio starts worker threads.
+fn run_service<T>(service: impl Future<Output = Result<T>>) -> Result<T> {
+    Runtime::new()
+        .context("Failed to create Tokio runtime")?
+        .block_on(service)
+}
+
 fn run(command: Command) -> Result<i32> {
     match command {
         Command::Auth(AuthSubcommand::Base64 { num_bytes }) => {
@@ -176,10 +186,10 @@ fn run(command: Command) -> Result<i32> {
                 let check_server_auth: dist::http::ServerAuthCheck = match server_auth {
                     scheduler_config::ServerAuth::Insecure => {
                         let token = INSECURE_DIST_SERVER_TOKEN;
-                        Box::new(move |server_token| check_server_token(server_token, token))
+                        Arc::new(move |server_token| check_server_token(server_token, token))
                     }
                     scheduler_config::ServerAuth::Token { token } => {
-                        Box::new(move |server_token| check_server_token(server_token, &token))
+                        Arc::new(move |server_token| check_server_token(server_token, &token))
                     }
                     scheduler_config::ServerAuth::JwtHS256 { secret_key } => {
                         let secret_key = BASE64_URL_SAFE_ENGINE
@@ -189,41 +199,45 @@ fn run(command: Command) -> Result<i32> {
                             bail!("Size of secret key incorrect")
                         }
                         let validation = jwt_server_token_validation();
-                        Box::new(move |server_token| {
+                        Arc::new(move |server_token| {
                             check_jwt_server_token(server_token, &secret_key, &validation)
                         })
                     }
                 };
 
-                let check_client_auth: Box<dyn dist::http::ClientAuthCheck> = match client_auth {
-                    scheduler_config::ClientAuth::Insecure => Box::new(token_check::EqCheck::new(
-                        INSECURE_DIST_CLIENT_TOKEN.to_owned(),
-                    )),
-                    scheduler_config::ClientAuth::Token { token } => {
-                        Box::new(token_check::EqCheck::new(token))
-                    }
-                    scheduler_config::ClientAuth::JwtValidate {
-                        audience,
-                        issuer,
-                        jwks_url,
-                    } => Box::new(
-                        token_check::ValidJWTCheck::new(audience, issuer, &jwks_url)
-                            .context("Failed to create a checker for valid JWTs")?,
-                    ),
-                    scheduler_config::ClientAuth::ProxyToken { url, cache_secs } => Box::new(
-                        token_check::ProxyTokenCheck::new(url, cache_secs)
-                            .context("failed to create proxy token checker")?,
-                    ),
-                };
+                run_service(async {
+                    let check_client_auth: Box<dyn dist::http::ClientAuthCheck> = match client_auth
+                    {
+                        scheduler_config::ClientAuth::Insecure => Box::new(
+                            token_check::EqCheck::new(INSECURE_DIST_CLIENT_TOKEN.to_owned()),
+                        ),
+                        scheduler_config::ClientAuth::Token { token } => {
+                            Box::new(token_check::EqCheck::new(token))
+                        }
+                        scheduler_config::ClientAuth::JwtValidate {
+                            audience,
+                            issuer,
+                            jwks_url,
+                        } => Box::new(
+                            token_check::ValidJWTCheck::new(audience, issuer, &jwks_url)
+                                .await
+                                .context("Failed to create a checker for valid JWTs")?,
+                        ),
+                        scheduler_config::ClientAuth::ProxyToken { url, cache_secs } => Box::new(
+                            token_check::ProxyTokenCheck::new(url, cache_secs)
+                                .context("failed to create proxy token checker")?,
+                        ),
+                    };
 
-                let scheduler = Scheduler::new();
-                let http_scheduler = dist::http::Scheduler::new(
-                    public_addr,
-                    scheduler,
-                    check_client_auth,
-                    check_server_auth,
-                );
-                http_scheduler.start_with_ready(|| notifier.ready())
+                    let scheduler = Scheduler::new();
+                    let http_scheduler = dist::http::Scheduler::new(
+                        public_addr,
+                        scheduler,
+                        check_client_auth,
+                        check_server_auth,
+                    );
+                    http_scheduler.start_with_ready(|| notifier.ready()).await
+                })
             })
         }
 
@@ -303,7 +317,7 @@ fn run(command: Command) -> Result<i32> {
                 server,
             )
             .context("Failed to create sccache HTTP server instance")?;
-            match http_server.start()? {}
+            match run_service(http_server.start())? {}
         }
     }
 }
@@ -353,8 +367,7 @@ pub struct Scheduler {
 
 struct ServerDetails {
     jobs_assigned: HashSet<JobId>,
-    // Jobs assigned that haven't seen a state change. Can only be pending
-    // or ready.
+    // When each unclaimed job entered its current state (pending or ready).
     jobs_unclaimed: HashMap<JobId, Instant>,
     last_seen: Instant,
     last_error: Option<Instant>,
@@ -443,8 +456,9 @@ fn load_weight(job_count: usize, core_count: usize) -> f64 {
     }
 }
 
+#[async_trait]
 impl SchedulerIncoming for Scheduler {
-    fn handle_alloc_job(
+    async fn handle_alloc_job(
         &self,
         requester: &dyn SchedulerOutgoing,
         tc: Toolchain,
@@ -543,6 +557,7 @@ impl SchedulerIncoming for Scheduler {
             need_toolchain,
         } = requester
             .do_assign_job(server_id, job_id, tc, auth.clone())
+            .await
             .with_context(|| {
                 // LOCKS
                 let mut servers = self.servers.lock().expect("servers lock poisoned");
@@ -731,7 +746,12 @@ impl SchedulerIncoming for Scheduler {
             }
 
             match (job_detail.state, job_state) {
-                (JobState::Pending, JobState::Ready) => entry.get_mut().state = job_state,
+                (JobState::Pending, JobState::Ready) => {
+                    if let Some(details) = server_details {
+                        details.jobs_unclaimed.insert(job_id, now);
+                    }
+                    entry.get_mut().state = job_state;
+                }
                 (JobState::Ready, JobState::Started) => {
                     if let Some(details) = server_details {
                         details.jobs_unclaimed.remove(&job_id);
@@ -773,9 +793,9 @@ impl SchedulerIncoming for Scheduler {
 }
 
 pub struct Server {
-    builder: Box<dyn BuilderIncoming>,
-    cache: Mutex<TcCache>,
-    job_toolchains: Mutex<HashMap<JobId, Toolchain>>,
+    builder: Arc<dyn BuilderIncoming>,
+    cache: Arc<Mutex<TcCache>>,
+    job_toolchains: AsyncMutex<HashMap<JobId, Toolchain>>,
 }
 
 impl Server {
@@ -787,24 +807,30 @@ impl Server {
         let cache = TcCache::new(&cache_dir.join("tc"), toolchain_cache_size)
             .context("Failed to create toolchain cache")?;
         Ok(Server {
-            builder,
-            cache: Mutex::new(cache),
-            job_toolchains: Mutex::new(HashMap::new()),
+            builder: Arc::from(builder),
+            cache: Arc::new(Mutex::new(cache)),
+            job_toolchains: AsyncMutex::new(HashMap::new()),
         })
     }
 }
 
+#[async_trait]
 impl ServerIncoming for Server {
-    fn handle_assign_job(&self, job_id: JobId, tc: Toolchain) -> Result<AssignJobResult> {
-        let need_toolchain = !self
-            .cache
-            .lock()
-            .expect("cache lock poisoned")
-            .contains_toolchain(&tc);
+    async fn handle_assign_job(&self, job_id: JobId, tc: Toolchain) -> Result<AssignJobResult> {
+        let cache = Arc::clone(&self.cache);
+        let toolchain = tc.clone();
+        let need_toolchain = tokio::task::spawn_blocking(move || {
+            !cache
+                .lock()
+                .expect("cache lock poisoned")
+                .contains_toolchain(&toolchain)
+        })
+        .await
+        .context("toolchain cache lookup task failed")?;
         assert!(
             self.job_toolchains
                 .lock()
-                .expect("job toolchains lock poisoned")
+                .await
                 .insert(job_id, tc)
                 .is_none()
         );
@@ -819,40 +845,27 @@ impl ServerIncoming for Server {
             need_toolchain,
         })
     }
-    fn handle_submit_toolchain(
+    async fn handle_submit_toolchain(
         &self,
         requester: &dyn ServerOutgoing,
         job_id: JobId,
-        tc_rdr: ToolchainReader,
+        tc_rdr: ToolchainReader<'_>,
     ) -> Result<SubmitToolchainResult> {
-        requester
-            .do_update_job_state(job_id, JobState::Ready)
-            .context("Updating job state failed")?;
-        // TODO: need to lock the toolchain until the container has started
-        // TODO: can start prepping container
-        let tc = match self
-            .job_toolchains
-            .lock()
-            .expect("job toolchains lock poisoned")
-            .get(&job_id)
-            .cloned()
-        {
+        let tc = match self.job_toolchains.lock().await.get(&job_id).cloned() {
             Some(tc) => tc,
             None => return Ok(SubmitToolchainResult::JobNotFound),
         };
-        let mut cache = self.cache.lock().expect("cache lock poisoned");
-        // TODO: this returns before reading all the data, is that valid?
-        if cache.contains_toolchain(&tc) {
-            return Ok(SubmitToolchainResult::Success);
+        if let Err(err) = TcCache::insert_stream(Arc::clone(&self.cache), tc, tc_rdr).await {
+            warn!("Failed to cache toolchain for {job_id:?}: {err:#}");
+            return Ok(SubmitToolchainResult::CannotCache);
         }
-        Ok(cache
-            .insert_with(&tc, |mut file| {
-                io::copy(&mut { tc_rdr }, &mut file).map(|_| ())
-            })
-            .map(|_| SubmitToolchainResult::Success)
-            .unwrap_or(SubmitToolchainResult::CannotCache))
+        requester
+            .do_update_job_state(job_id, JobState::Ready)
+            .await
+            .context("Updating job state failed")?;
+        Ok(SubmitToolchainResult::Success)
     }
-    fn handle_run_job(
+    async fn handle_run_job(
         &self,
         requester: &dyn ServerOutgoing,
         job_id: JobId,
@@ -862,29 +875,31 @@ impl ServerIncoming for Server {
     ) -> Result<RunJobResult> {
         requester
             .do_update_job_state(job_id, JobState::Started)
+            .await
             .context("Updating job state failed")?;
-        let tc = self
-            .job_toolchains
-            .lock()
-            .expect("job toolchains lock poisoned")
-            .remove(&job_id);
+        let tc = self.job_toolchains.lock().await.remove(&job_id);
         let res = match tc {
             None => Ok(RunJobResult::JobNotFound),
             Some(tc) => {
-                match self
-                    .builder
-                    .run_build(tc, command, outputs, inputs_rdr, &self.cache)
-                {
-                    Err(e) => Err(e.context("run build failed")),
-                    Ok(res) => Ok(RunJobResult::Complete(JobComplete {
+                let builder = Arc::clone(&self.builder);
+                let cache = Arc::clone(&self.cache);
+                tokio::task::spawn_blocking(move || {
+                    builder.run_build(tc, command, outputs, inputs_rdr, &cache)
+                })
+                .await
+                .context("build task failed")
+                .and_then(|res| res.context("run build failed"))
+                .map(|res| {
+                    RunJobResult::Complete(JobComplete {
                         output: res.output,
                         outputs: res.outputs,
-                    })),
-                }
+                    })
+                })
             }
         };
         requester
             .do_update_job_state(job_id, JobState::Complete)
+            .await
             .context("Updating job state failed")?;
         res
     }
@@ -1006,6 +1021,9 @@ fn private_cache_dir(dir: &Path) -> Result<PathBuf> {
 }
 
 #[cfg(test)]
+mod server_tests;
+
+#[cfg(test)]
 mod scheduler_tests {
     use super::*;
 
@@ -1036,14 +1054,59 @@ mod scheduler_tests {
         }
     }
 
+    #[test]
+    fn job_starts_after_slow_toolchain_upload_and_heartbeat() {
+        let scheduler = Scheduler::new();
+        let server_id: ServerId = "127.0.0.1:0".parse().unwrap();
+        let server_nonce = ServerNonce::new();
+        let heartbeat = || {
+            scheduler
+                .handle_heartbeat_server(
+                    server_id,
+                    server_nonce.clone(),
+                    1,
+                    Box::new(TestJobAuthorizer),
+                )
+                .unwrap()
+        };
+        assert!(heartbeat().is_new);
+
+        let job_id = scheduler.next_job_id();
+        let assigned_at = Instant::now()
+            .checked_sub(UNCLAIMED_READY_TIMEOUT + Duration::from_secs(1))
+            .unwrap();
+        scheduler.jobs.lock().unwrap().insert(
+            job_id,
+            JobDetail {
+                server_id,
+                state: JobState::Pending,
+            },
+        );
+        {
+            let mut servers = scheduler.servers.lock().unwrap();
+            let details = servers.get_mut(&server_id).unwrap();
+            details.jobs_assigned.insert(job_id);
+            details.jobs_unclaimed.insert(job_id, assigned_at);
+        }
+
+        scheduler
+            .handle_update_job_state(job_id, server_id, JobState::Ready)
+            .unwrap();
+        assert!(!heartbeat().is_new);
+        scheduler
+            .handle_update_job_state(job_id, server_id, JobState::Started)
+            .unwrap();
+    }
+
     struct ReapDuringAssign<'a> {
         scheduler: &'a Scheduler,
         server_id: ServerId,
         server_nonce: ServerNonce,
     }
 
+    #[async_trait]
     impl SchedulerOutgoing for ReapDuringAssign<'_> {
-        fn do_assign_job(
+        async fn do_assign_job(
             &self,
             server_id: ServerId,
             job_id: JobId,
@@ -1075,8 +1138,8 @@ mod scheduler_tests {
         }
     }
 
-    #[test]
-    fn allocation_fails_if_assignment_is_cleaned_up() {
+    #[tokio::test]
+    async fn allocation_fails_if_assignment_is_cleaned_up() {
         let scheduler = Scheduler::new();
         let server_id: ServerId = "127.0.0.1:10501".parse().unwrap();
         let server_nonce = ServerNonce::new();
@@ -1102,6 +1165,7 @@ mod scheduler_tests {
                     archive_id: "test-toolchain".to_owned(),
                 },
             )
+            .await
             .unwrap();
 
         assert!(matches!(allocation, AllocJobResult::Fail { .. }));

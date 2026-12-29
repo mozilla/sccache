@@ -135,6 +135,7 @@ zip = { version = "9", default-features = false }
 zstd = "0.13"
 
 # dist-server only
+axum-server = { version = "0.9.2", optional = true, features = ["tls-rustls"] }
 nix = { version = "0.30.0", optional = true, features = [
   "fs",
   "mount",
@@ -143,11 +144,11 @@ nix = { version = "0.30.0", optional = true, features = [
   "signal",
   "process",
 ] }
-rouille = { version = "3.6", optional = true, default-features = false, features = [
-  "ssl",
-] }
 syslog = { version = "7", optional = true }
+thiserror = { version = "2", optional = true }
+tower = { version = "0.5", optional = true, features = ["make"] }
 version-compare = { version = "0.1.1", optional = true }
+warp = { version = "0.4.4", optional = true, features = ["server"] }
 
 [build-dependencies]
 cfg_aliases = "0.2.2"
@@ -169,6 +170,7 @@ thirtyfour = { version = "0.38.1", default-features = false, features = [
   "rustls",
 ] }
 tokio = { version = "1", features = ["test-util"] }
+warp = { version = "0.4.4", features = ["test"] }
 
 [target.'cfg(unix)'.dependencies]
 daemonix = "0.1"
@@ -296,9 +298,13 @@ dist-server = [
   "nix",
   "openssl",
   "reqwest",
-  "rouille",
   "syslog",
   "version-compare",
+  "warp",
+  "thiserror",
+  "dep:axum-server",
+  "dep:tower",
+  "tokio-util/io-util",
 ]
 # Enables dist tests with external requirements
 dist-tests = ["dist-client", "dist-server"]

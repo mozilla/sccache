@@ -1250,6 +1250,20 @@ pub(crate) fn new_reqwest_client_builder() -> reqwest::Result<reqwest::ClientBui
     Ok(builder.tls_certs_merge(mozilla_root_certificates()?))
 }
 
+#[cfg(feature = "dist-server")]
+pub fn dist_server_client_builder() -> reqwest::Result<reqwest::ClientBuilder> {
+    Ok(new_reqwest_client_builder()?
+        // Preserve the blocking client's default request timeout.
+        .timeout(Duration::from_secs(30))
+        // Pooled connections can outlive the runtime that created them. See #1563.
+        .pool_max_idle_per_host(0))
+}
+
+#[cfg(feature = "dist-server")]
+pub fn new_reqwest_client() -> reqwest::Result<reqwest::Client> {
+    dist_server_client_builder()?.build()
+}
+
 /// Create a blocking reqwest client builder using the platform verifier, augmented with
 /// Mozilla roots when the verifier supports additional trust anchors.
 #[cfg(any_dist)]

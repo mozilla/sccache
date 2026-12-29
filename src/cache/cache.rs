@@ -35,7 +35,6 @@ use crate::cache::storage::RemoteStorage;
 use crate::cache::storage::Storage;
 #[cfg(feature = "webdav")]
 use crate::cache::webdav::WebdavCache;
-use crate::config::Config;
 use crate::config::{self, CacheType};
 
 use std::sync::Arc;
@@ -51,6 +50,9 @@ pub fn build_single_cache(
     basedirs: &[Vec<u8>],
     skip_cache_check: bool,
 ) -> Result<Arc<dyn Storage>> {
+    #[cfg(not(any_cache_remote))]
+    let _ = (basedirs, skip_cache_check);
+
     match cache_type {
         #[cfg(feature = "azure")]
         CacheType::Azure(config::AzureCacheConfig {
@@ -297,7 +299,7 @@ pub fn gcs_fallback_storage(
 /// Get a suitable `Storage` implementation from configuration.
 /// Supports both single-cache (backward compatible) and multi-level cache configurations.
 pub fn storage_from_config(
-    config: &Config,
+    config: &config::Config,
     pool: &tokio::runtime::Handle,
 ) -> Result<Arc<dyn Storage>> {
     // Check for multi-level cache configuration
@@ -337,10 +339,12 @@ pub fn storage_from_config(
 #[cfg(test)]
 mod test {
     use super::*;
+    #[cfg(any(feature = "gcs", feature = "s3", feature = "redis"))]
+    use crate::cache::CacheMode;
+    #[cfg(any(feature = "s3", feature = "redis"))]
     use crate::cache::CacheStorage;
-    use crate::{
-        PreprocessorCacheEntry, cache::CacheMode, cache::CacheWrite, config::CacheModeConfig,
-    };
+    use crate::config::{CacheModeConfig, Config};
+    use crate::{PreprocessorCacheEntry, cache::CacheWrite};
     use fs_err as fs;
 
     #[test]

@@ -19,7 +19,9 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-use crate::cache::cache_io::{Cache, CacheMode, CacheRead, CacheWrite};
+#[cfg(any_cache_remote)]
+use crate::cache::cache_io::CacheRead;
+use crate::cache::cache_io::{Cache, CacheMode, CacheWrite};
 use crate::cache::multilevel::MultiLevelStats;
 #[cfg(any_cache_remote)]
 use crate::cache::utils::normalize_key;
@@ -390,11 +392,10 @@ impl CacheStorage for RemoteStorage {
 #[async_trait]
 impl PreprocessorCacheStorage for RemoteStorage {}
 
-#[cfg(test)]
+#[cfg(all(test, any_cache_remote))]
 mod test {
     use super::*;
 
-    #[cfg(any_cache_remote)]
     mod remote_storage {
         use super::*;
         use opendal::{Error, ErrorKind};
