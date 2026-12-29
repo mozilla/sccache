@@ -1444,34 +1444,21 @@ pub fn replace_basedirs<'a>(
     // Sort matches by position, then by length descending (longest first for overlaps)
     matches.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
 
-    // Remove overlapping matches, keeping the longest match at each position
-    let mut filtered_matches: Vec<(usize, usize)> = Vec::with_capacity(matches.len());
-    let mut last_end = 0;
-
-    for (pos, len, idx) in matches {
-        if pos >= last_end {
-            filtered_matches.push((pos, len));
-            last_end = pos + len;
-            trace!(
-                "Matched basedir {} at position {} with length {}",
-                String::from_utf8_lossy(&basedirs[idx]),
-                pos,
-                len
-            );
-        }
-    }
-
-    // Build the result in a single pass
     let mut result = Vec::with_capacity(preprocessor_output.len());
     let mut current_pos = 0;
-
-    for (match_pos, match_len) in filtered_matches {
-        // Copy everything before the match
-        result.extend_from_slice(&preprocessor_output[current_pos..match_pos]);
-        // The basedir is replaced including its trailing slash (it is expected, see
-        // Config::basedir)
+    for (pos, len, idx) in matches {
+        if pos < current_pos {
+            continue;
+        }
+        trace!(
+            "Matched basedir {} at position {} with length {}",
+            String::from_utf8_lossy(&basedirs[idx]),
+            pos,
+            len
+        );
+        result.extend_from_slice(&preprocessor_output[current_pos..pos]);
         result.extend_from_slice(replacement);
-        current_pos = match_pos + match_len;
+        current_pos = pos + len;
     }
 
     // Copy remaining data
@@ -2520,6 +2507,54 @@ mod tests {
         let output = super::strip_basedirs(input, std::slice::from_ref(&basedir));
         let expected = b"# 1 \"src/main.c\"";
         assert_eq!(&*output, expected);
+    }
+
+    #[test]
+    fn test_replace_basedirs_skips_overlapping_matches() {
+        let mut basedirs = vec![
+            b"/work/".to_vec(),
+            b"/work/tree /src/".to_vec(),
+            b"/src/".to_vec(),
+            b"/src/sub/".to_vec(),
+        ];
+        // The inner match extends past the selected prefix. It must not consume `sub/`.
+        let input = b"\"/work/tree /src/sub/a.c\" \"/src/sub/b.c\" /work/c.c";
+        for _ in 0..2 {
+            let output = super::replace_basedirs(input, &basedirs, b"./");
+            assert_eq!(&*output, b"\"./sub/a.c\" \"./b.c\" ./c.c");
+            basedirs.reverse();
+        }
+    }
+
+    #[test]
+    fn test_replace_basedirs_preserves_unmatched_bytes() {
+        let basedirs = vec![b"/a/".to_vec(), b"/a/".to_vec()];
+        let input = b"/a/\xff.h\t</a/x>\r\n\"/a/y\" prefix/a/z /a/";
+        let output = super::replace_basedirs(input, &basedirs, b"\0ROOT\0");
+        assert_eq!(
+            &*output,
+            b"\0ROOT\0\xff.h\t<\0ROOT\0x>\r\n\"\0ROOT\0y\" prefix/a/z \0ROOT\0"
+        );
+    }
+
+    #[test]
+    fn test_strip_basedirs_many_interleaved_markers() {
+        use std::fmt::Write;
+
+        let basedirs = vec![
+            b"/build/".to_vec(),
+            b"/build/project/".to_vec(),
+            b"/sdk/".to_vec(),
+        ];
+        let mut input = String::new();
+        let mut expected = String::new();
+        for i in 0..4096 {
+            let root = ["/sdk/", "/build/project/", "/build/"][i % 3];
+            writeln!(input, "# {i} \"{root}include/file{i}.h\" 1").unwrap();
+            writeln!(expected, "# {i} \"include/file{i}.h\" 1").unwrap();
+        }
+        let output = super::strip_basedirs(input.as_bytes(), &basedirs);
+        assert_eq!(std::str::from_utf8(&output).unwrap(), expected);
     }
 
     #[test]
