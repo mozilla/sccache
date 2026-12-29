@@ -4,9 +4,11 @@ name: Benchmarks
 
 on:
   pull_request:
+  # Feature-branch pushes compare against the previous tip, which can be
+  # unrelated after a rebase and report a conflicting check on the PR's SHA.
   push:
-    branches:
-      - '*'
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read # to fetch code (actions/checkout)
