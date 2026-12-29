@@ -924,6 +924,7 @@ where
     /// (reset the idle timer) and this channel can also be used to shut down
     /// the entire server immediately via a message.
     tx: mpsc::Sender<ServerMessage>,
+    /// Cancelled once the listener is dropped, so that shutdown RPCs can reply.
     listener_closed: CancellationToken,
 
     /// Information tracking how many services (connected clients) are active.
