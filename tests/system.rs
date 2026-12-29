@@ -356,6 +356,40 @@ fn test_noncacheable_stats(compiler: Compiler, tempdir: &Path) {
     });
 }
 
+/// With `/pathmap` and basedirs, checkouts share an object that names none of them.
+fn test_msvc_pathmap(compiler: Compiler, tempdir: &Path) {
+    zero_stats();
+    let compile = |name: &str, target: &str| {
+        let dir = tempdir.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        write_source(&dir, "pathmap.c", "const char *file = __FILE__;\n");
+        let source = dir.join("pathmap.c");
+        compiler
+            .compile(&dir, source.to_str().unwrap(), OUTPUT)
+            .args(["/Z7", "/experimental:deterministic"])
+            .arg(format!("/pathmap:{}={target}", dir.display()))
+            .env("SCCACHE_BASEDIRS", &dir)
+            .assert()
+            .success();
+        let object = fs::read(dir.join(OUTPUT)).unwrap();
+        let object = String::from_utf8_lossy(&object).to_lowercase();
+        assert!(object.contains(&format!("{target}\\pathmap.c").to_lowercase()));
+        assert!(!object.contains(&dir.display().to_string().to_lowercase()));
+    };
+    let assert_stats = |hits, misses| {
+        get_stats(move |info| {
+            assert_eq!(hits, info.stats.cache_hits.all());
+            assert_eq!(misses, info.stats.cache_misses.all());
+        });
+    };
+
+    compile("pathmap_a", r"X:\src");
+    compile("pathmap_b", r"X:\src");
+    assert_stats(1, 1);
+    compile("pathmap_b", r"X:\other");
+    assert_stats(1, 2);
+}
+
 fn test_msvc_deps(compiler: Compiler, tempdir: &Path) {
     // Check that -deps works.
     trace!("compile with /sourceDependencies");
@@ -647,6 +681,7 @@ fn run_sccache_command_tests(compiler: Compiler, tempdir: &Path, preprocessor_ca
     }
     test_compile_with_define(compiler.clone(), tempdir);
     if compiler.name == "cl.exe" {
+        test_msvc_pathmap(compiler.clone(), tempdir);
         test_msvc_deps(compiler.clone(), tempdir);
         test_msvc_responsefile(compiler.clone(), tempdir);
         test_msvc_show_includes_cache_hit(compiler.clone(), tempdir, preprocessor_cache_mode);
