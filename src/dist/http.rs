@@ -1180,7 +1180,7 @@ mod server {
                 #[derive(Default)]
                 struct ReadingServer {
                     first_byte: tokio::sync::Notify,
-                    cached: Option<(Arc<std::sync::Mutex<dist::TcCache>>, Toolchain)>,
+                    cache: Option<(Arc<std::sync::Mutex<dist::TcCache>>, Toolchain)>,
                 }
                 #[async_trait]
                 impl ServerIncoming for ReadingServer {
@@ -1199,7 +1199,7 @@ mod server {
                         mut reader: ToolchainReader<'_>,
                     ) -> anyhow::Result<SubmitToolchainResult> {
                         use tokio::io::AsyncReadExt;
-                        if let Some((cache, tc)) = &self.cached {
+                        if let Some((cache, tc)) = &self.cache {
                             dist::TcCache::insert_stream(cache.clone(), tc.clone(), reader).await?;
                             return Ok(SubmitToolchainResult::Success);
                         }
@@ -1271,23 +1271,16 @@ mod server {
                     assert_eq!(response.unwrap().status(), StatusCode::OK);
                 }
 
-                #[tokio::test]
-                async fn cached_toolchain_returns_success_during_large_https_upload() {
+                async fn submit_toolchain_over_https(
+                    cache: Arc<std::sync::Mutex<dist::TcCache>>,
+                    tc: Toolchain,
+                    reader: impl tokio::io::AsyncRead + Send + 'static,
+                ) {
                     use crate::dist::http::common::bincode_req_fut;
                     use crate::dist::http::server::{bind_https, create_https_cert_and_privkey};
-                    use std::io::Read;
-                    use tokio::io::AsyncReadExt;
 
-                    const SIZE: u64 = 512 * 1024 * 1024;
-                    let dir = tempfile::tempdir().unwrap();
-                    let mut cache = dist::TcCache::new(dir.path(), SIZE).unwrap();
-                    let tc = Toolchain {
-                        archive_id: crate::util::Digest::reader_sync(std::io::repeat(0).take(SIZE))
-                            .unwrap(),
-                    };
-                    cache.insert_with(&tc, |file| file.set_len(SIZE)).unwrap();
                     let handler = ReadingServer {
-                        cached: Some((Arc::new(std::sync::Mutex::new(cache)), tc)),
+                        cache: Some((cache, tc)),
                         ..Default::default()
                     };
                     let route = api(
@@ -1304,7 +1297,7 @@ mod server {
                         .unwrap();
                     let (addr, server) = bind_https(addr, pem, key, route).await.unwrap();
                     let server = tokio::spawn(server);
-                    let stream = tokio_util::io::ReaderStream::new(tokio::io::repeat(0).take(SIZE));
+                    let stream = tokio_util::io::ReaderStream::new(reader);
                     let request = client
                         .post(format!(
                             "https://{addr}/api/v1/distserver/submit_toolchain/1"
@@ -1315,6 +1308,118 @@ mod server {
                     let result = bincode_req_fut::<SubmitToolchainResult>(request).await;
                     server.abort();
                     assert!(matches!(result.unwrap(), SubmitToolchainResult::Success));
+                }
+
+                fn archive_bytes(size: usize) -> Vec<u8> {
+                    Vec::from_iter((0u32..).flat_map(u32::to_le_bytes).take(size))
+                }
+
+                /// Preload the archive so the first cache lookup succeeds before taking the upload lock.
+                /// Stream the same archive over HTTPS, withholding the last byte and EOF.
+                /// The client must receive success without finishing the upload or seeing a reset.
+                #[tokio::test]
+                async fn cached_toolchain_returns_success_during_large_https_upload() {
+                    use std::io::Write;
+                    use tokio::io::AsyncReadExt;
+
+                    const SIZE: u64 = 512 * 1024 * 1024;
+                    let dir = tempfile::tempdir().unwrap();
+                    let mut cache = dist::TcCache::new(dir.path(), SIZE).unwrap();
+                    let chunk = archive_bytes(1024 * 1024);
+                    let chunks = 0..SIZE / chunk.len() as u64;
+                    let mut digest = crate::util::Digest::new();
+                    for _ in chunks.clone() {
+                        digest.update(&chunk);
+                    }
+                    let tc = Toolchain {
+                        archive_id: digest.finish(),
+                    };
+                    cache
+                        .insert_with(&tc, |mut file| {
+                            for _ in chunks {
+                                file.write_all(&chunk)?;
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                    let file = tokio::fs::File::from_std(cache.get_file(&tc).unwrap().into());
+                    // Keep the writer open so the client cannot send the last byte or EOF.
+                    let (_writer, tail) = tokio::io::duplex(1);
+                    let reader = file.take(SIZE - 1).chain(tail);
+                    submit_toolchain_over_https(Arc::new(std::sync::Mutex::new(cache)), tc, reader)
+                        .await;
+                }
+
+                /// Hold the first upload open until the HTTPS duplicate misses the cache and waits.
+                /// Finish the first upload so the duplicate finds the archive after acquiring the lock.
+                /// The HTTPS client must receive success even though it never sends EOF.
+                #[tokio::test]
+                async fn duplicate_https_upload_returns_success_after_waiting_for_cache() {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+                    let archive = archive_bytes(16 * 1024 * 1024);
+                    let size = archive.len() as u64;
+                    let dir = tempfile::tempdir().unwrap();
+                    let cache = dist::TcCache::new(dir.path(), size).unwrap();
+                    let cache = Arc::new(std::sync::Mutex::new(cache));
+                    let tc = Toolchain {
+                        archive_id: crate::util::Digest::reader_sync(archive.as_slice()).unwrap(),
+                    };
+                    let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+                    let first = dist::TcCache::insert_stream(
+                        cache.clone(),
+                        tc.clone(),
+                        ToolchainReader::new(reader),
+                    );
+                    let duplicate = async {
+                        // The archive exceeds the pipe capacity, so the first upload must be reading.
+                        writer.write_all(&archive).await.unwrap();
+                        let (_tail_writer, tail) = tokio::io::duplex(1);
+                        let body = std::io::Cursor::new(archive).take(size - 1).chain(tail);
+                        let request = submit_toolchain_over_https(cache.clone(), tc.clone(), body);
+                        let finish_first = async {
+                            // Don't publish until the HTTPS request has missed the initial lookup.
+                            while !cache.lock().unwrap().has_duplicate_upload(&tc) {
+                                tokio::task::yield_now().await;
+                            }
+                            drop(writer);
+                        };
+                        tokio::join!(request, finish_first);
+                    };
+                    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                        let (result, ()) = tokio::join!(first, duplicate);
+                        result.unwrap();
+                    })
+                    .await
+                    .unwrap();
+                }
+
+                /// A successful cache miss must store every chunk in order, including the short tail.
+                #[tokio::test]
+                async fn uncached_toolchain_is_received_in_full_over_https() {
+                    use std::io::Read;
+
+                    const PAYLOAD_SIZE: usize = 1024 * 1024;
+                    const SHORT_TAIL_SIZE: usize = 17;
+                    let archive = archive_bytes(PAYLOAD_SIZE + SHORT_TAIL_SIZE);
+                    let tc = Toolchain {
+                        archive_id: crate::util::Digest::reader_sync(archive.as_slice()).unwrap(),
+                    };
+                    let dir = tempfile::tempdir().unwrap();
+                    let cache = dist::TcCache::new(dir.path(), archive.len() as u64).unwrap();
+                    let cache = Arc::new(std::sync::Mutex::new(cache));
+                    submit_toolchain_over_https(
+                        cache.clone(),
+                        tc.clone(),
+                        std::io::Cursor::new(archive.clone()),
+                    )
+                    .await;
+
+                    let mut file = cache.lock().unwrap().get_file(&tc).unwrap();
+                    let mut received = Vec::new();
+                    file.read_to_end(&mut received).unwrap();
+                    assert_eq!(received.len(), archive.len());
+                    assert!(received == archive);
                 }
 
                 struct JobUpdates(tokio::sync::mpsc::UnboundedSender<dist::JobState>);

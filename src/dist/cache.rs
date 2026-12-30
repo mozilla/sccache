@@ -584,10 +584,8 @@ impl TcCache {
     pub async fn insert_stream(
         cache: Arc<Mutex<Self>>,
         tc: Toolchain,
-        mut reader: super::ToolchainReader<'_>,
+        reader: super::ToolchainReader<'_>,
     ) -> Result<()> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         // Wait without holding the disk cache lock. If the uploader fails or is
         // cancelled, the next waiter can stage its own copy instead.
         let upload = tokio::task::spawn_blocking({
@@ -626,32 +624,28 @@ impl TcCache {
             }
         })
         .await??;
-        let Some((tmp, mut remaining, guard)) = staging else {
+        let Some((tmp, remaining, guard)) = staging else {
             return Ok(());
         };
         let (file, path) = tmp.into_parts();
-        let mut file = tokio::fs::File::from_std(file);
-        let mut digest = Digest::new();
-        let mut buf = vec![0; 64 * 1024];
-        loop {
-            let n = reader.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            remaining = remaining
-                .checked_sub(n as u64)
-                .ok_or_else(|| anyhow!("toolchain exceeds cache capacity"))?;
-            digest.update(&buf[..n]);
-            file.write_all(&buf[..n]).await?;
-        }
-        file.flush().await?;
-        drop(file);
+
+        let digest = write_file_with_digest(reader, remaining, file).await?;
+
         tokio::task::spawn_blocking(move || {
+            // Move the lock into the blocking task so cancelling the upload
+            // cannot release it before the toolchain is added to the cache.
             let _guard = guard;
             let mut cache = cache.lock().expect("cache lock poisoned");
             cache.publish(&tc, path, digest.finish())
         })
         .await?
+    }
+
+    #[cfg(all(test, feature = "dist-server"))]
+    pub(super) fn has_duplicate_upload(&self, tc: &Toolchain) -> bool {
+        self.uploads
+            .get(tc)
+            .is_some_and(|lock| lock.strong_count() > 1)
     }
 
     pub fn insert_with<F: FnOnce(fs::File) -> io::Result<()>>(
@@ -711,6 +705,31 @@ impl TcCache {
             .insert_file(make_lru_key_path(&archive_id), path)?;
         Ok(Toolchain { archive_id })
     }
+}
+
+async fn write_file_with_digest(
+    mut reader: super::ToolchainReader<'_>,
+    mut remaining: u64,
+    file: std::fs::File,
+) -> anyhow::Result<Digest> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut file = tokio::fs::File::from_std(file);
+    let mut digest = Digest::new();
+    let mut buf = vec![0; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        remaining = remaining
+            .checked_sub(n as u64)
+            .ok_or_else(|| anyhow!("toolchain exceeds cache capacity"))?;
+        digest.update(&buf[..n]);
+        file.write_all(&buf[..n]).await?;
+    }
+    file.flush().await?;
+    Ok(digest)
 }
 
 #[cfg(feature = "dist-client")]
