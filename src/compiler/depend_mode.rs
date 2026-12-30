@@ -83,8 +83,8 @@ pub(super) struct DependMode {
     pub inputs: Vec<PathBuf>,
     /// Where the compiler writes what it includes.
     pub report: TempPath,
-    /// Covers everything but the included files. Empty if it cannot.
-    pub key: String,
+    /// Covers everything but the included files. `None` if it cannot.
+    pub key: Option<String>,
     /// The included files that led to `key`, and the key they were stored under.
     pub known: Option<(String, Vec<PathBuf>)>,
 }
@@ -92,13 +92,14 @@ pub(super) struct DependMode {
 impl DependMode {
     /// The key to look the result up with, if there can be one.
     pub async fn find_key(&mut self, pool: &tokio::runtime::Handle) -> Result<Option<String>> {
-        while let Cache::Hit(entry) = tokio::time::timeout(
-            cache_read_timeout(),
-            self.storage.get(&included_files_key(&self.key)),
-        )
-        .await??
+        while let Some(key) = self.key.clone()
+            && let Cache::Hit(entry) = tokio::time::timeout(
+                cache_read_timeout(),
+                self.storage.get(&included_files_key(&key)),
+            )
+            .await??
         {
-            let (key, checkout) = (self.key.clone(), self.checkout.clone());
+            let checkout = self.checkout.clone();
             let (config, start) = (self.config, self.start_of_compilation);
             let (files, next) = pool
                 .spawn_blocking(move || {
@@ -108,9 +109,9 @@ impl DependMode {
                     anyhow::Ok((files, next))
                 })
                 .await??;
-            self.known = Some((std::mem::replace(&mut self.key, next), files));
+            self.known = self.key.replace(next).map(|key| (key, files));
         }
-        Ok(self.known.is_some().then(|| self.key.clone()))
+        Ok(self.known.as_ref().and(self.key.clone()))
     }
 
     /// The key to store the result under, once the compile has succeeded.
@@ -120,9 +121,7 @@ impl DependMode {
         included_files: impl FnOnce(&Path) -> Result<Vec<PathBuf>> + Send + 'static,
         pool: tokio::runtime::Handle,
     ) -> Result<ResolvedKey> {
-        if self.key.is_empty() {
-            bail!("the input file uses a time macro");
-        }
+        let base_key = self.key.context("the input file uses a time macro")?;
         pool.spawn_blocking(move || {
             let files = included_files(&self.report)?;
             let checkout = self.checkout.as_ref();
@@ -154,9 +153,9 @@ impl DependMode {
                 });
             }
             Ok(ResolvedKey {
-                key: next_key(&self.key, checkout, &files, &digests),
+                key: next_key(&base_key, checkout, &files, &digests),
                 included_files: Some((
-                    included_files_key(&self.key),
+                    included_files_key(&base_key),
                     write_included_files(&files)?,
                 )),
             })
@@ -295,7 +294,7 @@ mod test {
                 checkout: None,
                 inputs: vec![path("a.c")],
                 report: TempPath::try_from_path(path("a.obj.sccache")).unwrap(),
-                key: "key".to_owned(),
+                key: Some("key".to_owned()),
                 known: None,
             }
         }

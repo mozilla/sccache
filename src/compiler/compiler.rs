@@ -642,7 +642,7 @@ where
                 direct_cache_type,
             ),
         };
-        if !key.is_empty() {
+        if let Some(key) = &key {
             debug!("[{}]: Hash key: {}", out_pretty, key);
         }
         // If `ForceRecache` is enabled, we won't check the cache.
@@ -652,10 +652,10 @@ where
                 Ok(Cache::None)
             } else if cache_control == CacheControl::ForceRecache {
                 Ok(Cache::Recache)
-            } else if key.is_empty() {
-                Ok(Cache::Miss)
+            } else if let Some(key) = &key {
+                storage.get(key).await
             } else {
-                storage.get(&key).await
+                Ok(Cache::Miss)
             }
         };
 
@@ -867,7 +867,7 @@ where
                     included_files,
                 } = match deferred_key {
                     None => ResolvedKey {
-                        key,
+                        key: key.context("the compile has no hash key")?,
                         included_files: None,
                     },
                     Some(deferred_key) => match deferred_key.await {
@@ -1386,8 +1386,8 @@ pub struct HashResult<T>
 where
     T: CommandCreatorSync,
 {
-    /// The hash key of the inputs. Empty if it takes the compile to know it.
-    pub key: String,
+    /// The hash key of the inputs. `None` if it takes the compile to know it.
+    pub key: Option<String>,
     /// The key to store the result under if it takes the compile to know that. To be
     /// awaited once the compile has succeeded. An error if the result must not be cached.
     pub deferred_key: Option<Pin<Box<dyn Future<Output = Result<ResolvedKey>> + Send>>>,

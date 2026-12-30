@@ -618,14 +618,14 @@ where
             .map(|root| Checkout::new(root, &include_paths, &cwd));
 
         if let Some((arg, report)) = depend_mode_arg
-            && let Some(key) = direct_key(
+            && let key = direct_key(
                 checkout_basedir.as_slice(),
                 Some(&*cwd),
                 checkout_root.as_deref(),
                 checkout_root.as_deref(),
             )?
-            // Not cached then.
-            .or_else(|| self.parsed_args.msvc_pch.is_some().then(String::new))
+            // Not cached without one.
+            && (key.is_some() || self.parsed_args.msvc_pch.is_some())
         {
             let mut depend_mode = DependMode {
                 storage,
@@ -660,7 +660,7 @@ where
                     (CacheControl::Default, None) => DirectCacheType::Miss,
                     _ => DirectCacheType::NotAttempted,
                 },
-                key: key.unwrap_or_default(),
+                key,
                 deferred_key: Some(Box::pin(depend_mode.resolve(
                     move |report| {
                         compiler.included_files(report, &args, preprocessor_cache_mode_config)
@@ -714,7 +714,7 @@ where
                 if let Some(key) = hit {
                     debug!("[{out_pretty}]: Preprocessor cache hit: {preprocessor_key}");
                     return Ok(HashResult {
-                        key,
+                        key: Some(key),
                         deferred_key: None,
                         compilation: Box::new(CCompilation {
                             parsed_args: self.parsed_args.clone(),
@@ -890,7 +890,7 @@ where
         }
 
         Ok(HashResult {
-            key,
+            key: Some(key),
             deferred_key: None,
             compilation: Box::new(CCompilation {
                 parsed_args: self.parsed_args.clone(),

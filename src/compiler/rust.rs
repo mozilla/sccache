@@ -2519,7 +2519,7 @@ where
 
         Ok(HashResult {
             deferred_key: None,
-            key: m.finish(),
+            key: Some(m.finish()),
             compilation: Box::new(RustCompilation {
                 executable: self.executable.clone(),
                 host: self.host.clone(),
@@ -5034,7 +5034,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
         f.tempdir.path().hash(&mut HashToDigest { digest: &mut m });
         TEST_RUSTC_VERSION.hash(&mut HashToDigest { digest: &mut m });
         let digest = m.finish();
-        assert_eq!(res.key, digest);
+        assert_eq!(res.key, Some(digest));
         let mut out = res.compilation.outputs().map(|k| k.key).collect::<Vec<_>>();
         out.sort();
         assert_eq!(out, vec!["foo.a", "foo.rlib", "foo.rmeta"]);
@@ -5099,6 +5099,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 .wait()
                 .unwrap()
                 .key
+                .unwrap()
         };
 
         let rustc_runs = |key: &dyn Fn() -> String| {
@@ -5318,7 +5319,9 @@ foo.rs:
         A: AsRef<OsStr>,
         F: Fn(&Path) -> Result<()>,
     {
-        hash_result_with(f, args, env_vars, env_deps, pre_func, storage).key
+        hash_result_with(f, args, env_vars, env_deps, pre_func, storage)
+            .key
+            .unwrap()
     }
 
     fn hash_result_with<A, F>(
