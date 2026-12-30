@@ -15,8 +15,7 @@
 use crate::cache::{FileObjectSource, Storage};
 use crate::compiler::basedirs::{compile_basedirs, compile_uses_git_root, with_worktree_roots};
 use crate::compiler::preprocessor_cache::{
-    compilation_tree_root, normalize_include_path, preprocessor_cache_entry_hash_key,
-    time_macro_adjusted_digest,
+    compilation_tree_root, preprocessor_cache_entry_hash_key, time_macro_adjusted_digest,
 };
 use crate::compiler::{
     Cacheable, ColorMode, Compilation, CompileCommand, Compiler, CompilerArguments, CompilerHasher,
@@ -43,7 +42,7 @@ use std::fmt;
 use std::hash::Hash;
 use std::io;
 use std::ops::ControlFlow;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process;
 use std::sync::{Arc, LazyLock};
 
@@ -673,7 +672,6 @@ where
                     &mut include_files,
                     preprocessor_cache_mode_config,
                     start_of_compilation,
-                    entry_root.as_deref(),
                     StandardFsAbstraction,
                 )? {
                     debug!("[{out_pretty}]: Disabling preprocessor cache mode");
@@ -826,7 +824,6 @@ fn read_preprocessor_cache_entry(
 
 /// Remember the include files in the preprocessor output if it can be cached.
 /// Returns `false` if preprocessor cache mode should be disabled.
-#[allow(clippy::too_many_arguments)]
 fn process_preprocessed_file(
     input_file: &Path,
     cwd: &Path,
@@ -834,7 +831,6 @@ fn process_preprocessed_file(
     included_files: &mut HashMap<PathBuf, String>,
     config: PreprocessorCacheModeConfig,
     time_of_compilation: std::time::SystemTime,
-    tree_root: Option<&Path>,
     fs_impl: impl PreprocessorFSAbstraction,
 ) -> Result<bool> {
     if bytes.starts_with(COMPRESSED_CLANG_OFFLOAD_BUNDLE_MAGIC) {
@@ -892,7 +888,6 @@ fn process_preprocessed_file(
                 &mut digest,
                 total_len,
                 &mut normalized_include_paths,
-                tree_root,
                 &fs_impl,
             )? {
                 ControlFlow::Continue((s, h)) => {
@@ -966,7 +961,6 @@ fn process_preprocessor_line(
     digest: &mut Digest,
     total_len: usize,
     normalized_include_paths: &mut HashMap<Vec<u8>, Option<Vec<u8>>>,
-    tree_root: Option<&Path>,
     fs_impl: &impl PreprocessorFSAbstraction,
 ) -> Result<PreprocessedLineAction> {
     let mut slice = &bytes[start..];
@@ -1055,7 +1049,12 @@ fn process_preprocessor_line(
                 return Ok(ControlFlow::Break((start, hash_start, false)));
             }
         };
-        let normalized = normalize_include_path(&path_buf, tree_root)?;
+        // `dir/..` stays: `dir` can be a symlink, and a `..` out of a basedir leads to
+        // another header in the next checkout.
+        let normalized: PathBuf = path_buf
+            .components()
+            .filter(|c| *c != Component::CurDir)
+            .collect();
         if normalized == path_buf && matches!(unescaped, Cow::Borrowed(_)) {
             // `None` is a marker that unescaping and normalization changed nothing
             normalized_include_paths.insert(include_path.to_owned(), None);
@@ -1117,40 +1116,6 @@ fn unescape_line_marker_path(path: &[u8]) -> Cow<'_, [u8]> {
         rest = &rest[used..];
     }
     Cow::Owned(out)
-}
-
-/// Copied from cargo.
-///
-/// Normalize a path, removing things like `.` and `..`.
-///
-/// CAUTION: This does not resolve symlinks (unlike
-/// [`std::fs::canonicalize`]).
-pub fn normalize_path(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut components = path.components().peekable();
-    let mut ret = if let Some(c @ Component::Prefix(..)) = components.peek().copied() {
-        components.next();
-        PathBuf::from(c.as_os_str())
-    } else {
-        PathBuf::new()
-    };
-
-    for component in components {
-        match component {
-            Component::Prefix(..) => unreachable!(),
-            Component::RootDir => {
-                ret.push(component.as_os_str());
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                ret.pop();
-            }
-            Component::Normal(c) => {
-                ret.push(c);
-            }
-        }
-    }
-    ret
 }
 
 /// Limited abstraction of `std::fs::Metadata`, allowing us to create fake
@@ -2295,7 +2260,6 @@ mod test {
             &mut include_files,
             config,
             std::time::SystemTime::now(),
-            None,
             StandardFsAbstraction,
         )
         .unwrap();
@@ -2322,7 +2286,6 @@ mod test {
             &mut include_files,
             config,
             std::time::SystemTime::now(),
-            None,
             PanicFs,
         )
         .unwrap();
@@ -2371,7 +2334,6 @@ int value;
             &mut include_files,
             PreprocessorCacheModeConfig::activated(),
             std::time::SystemTime::now(),
-            None,
             fs_impl,
         )
         .unwrap();
@@ -2420,7 +2382,6 @@ int value;
             include_files,
             PreprocessorCacheModeConfig::activated(),
             std::time::SystemTime::now(),
-            None,
             fs_impl,
         )
         .unwrap()
@@ -2613,7 +2574,6 @@ int bar;
             &mut include_files,
             PreprocessorCacheModeConfig::activated(),
             std::time::SystemTime::now(),
-            None,
             fs_impl,
         )
         .unwrap();
@@ -2696,7 +2656,6 @@ int bar;
             &mut Digest::new(),
             total_len,
             &mut HashMap::new(),
-            None,
             fs_impl,
         )
         .unwrap()

@@ -2464,10 +2464,11 @@ fn test_basedirs_preprocessor_cache_checks_own_tree() {
 
 /// The same goes for a header next to the checkouts, which each of them can have
 /// its own of.
-#[test_case(false ; "absolute source")]
-#[test_case(true ; "relative source")]
+#[test_case(false, ".." ; "absolute source")]
+#[test_case(true, ".." ; "relative source")]
+#[test_case(true, "link/.." ; "through a symlink")]
 #[cfg(all(unix, not(target_os = "macos")))]
-fn test_basedirs_preprocessor_cache_checks_header_next_to_the_tree(relative: bool) {
+fn test_basedirs_preprocessor_cache_checks_header_next_to_the_tree(relative: bool, parent: &str) {
     let _ = env_logger::try_init();
     let tempdir = tempfile::Builder::new()
         .prefix("sccache_system_test")
@@ -2479,13 +2480,15 @@ fn test_basedirs_preprocessor_cache_checks_header_next_to_the_tree(relative: boo
     };
 
     let trees = ["a/tree", "b/tree"].map(|name| tempdir.path().join(name));
-    let source = "#include \"../next/next.h\"\nint value(void) { return VALUE; }\n";
+    let source =
+        format!("#include \"{parent}/next/next.h\"\nint value(void) {{ return VALUE; }}\n");
     let write_header = |tree: &Path, value: u32| {
         let header = tree.parent().unwrap().join("next/next.h");
         write_backdated(&header, &format!("#define VALUE {value}\n"));
     };
     for (tree, value) in trees.iter().zip([111, 222]) {
-        write_backdated(&tree.join("main.c"), source);
+        write_backdated(&tree.join("main.c"), &source);
+        std::os::unix::fs::symlink("../next", tree.join("link")).unwrap();
         // Must not be taken for the header.
         write_backdated(&tree.join("next/next.h"), "#define VALUE 0\n");
         write_header(tree, value);
