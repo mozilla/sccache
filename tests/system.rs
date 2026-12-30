@@ -2443,7 +2443,9 @@ fn test_hash_working_directory(hash_working_directory: bool, direct_hits: u64) {
     };
 
     let source = tempdir.path().join("src/main.c");
-    write_backdated(&source, "int value = 1;\n");
+    // There is no direct mode without a header.
+    write_backdated(&source, "#include \"value.h\"\n");
+    write_backdated(&source.with_file_name("value.h"), "int value = 1;\n");
 
     let mut cfg = sccache_client_cfg(tempdir.path(), true);
     let disk = cfg.cache.disk.as_mut().unwrap();
