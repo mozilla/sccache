@@ -1848,6 +1848,7 @@ fn test_native_cpu_affects_cache(compiler_name: &'static str, preprocessor_cache
     // read from a file, differs. -mtune changes no feature macro, so the
     // preprocessor output can't tell the hosts apart.
     let host_cpu = tempdir.path().join("host-cpu");
+    let probes = tempdir.path().join("probes");
     let wrapper_path = tempdir.path().join(compiler_name);
     let mut wrapper = fs::OpenOptions::new()
         .write(true)
@@ -1858,7 +1859,8 @@ fn test_native_cpu_affects_cache(compiler_name: &'static str, preprocessor_cache
         .unwrap();
     writeln!(
         wrapper,
-        "#!/bin/sh\nfor arg; do\nshift\n[ \"$arg\" = -mtune=native ] && arg=-mtune=$(cat '{}')\nset -- \"$@\" \"$arg\"\ndone\nexec '{}' \"$@\"",
+        "#!/bin/sh\n[ \"$1\" = '-###' ] && echo >> '{}'\nfor arg; do\nshift\n[ \"$arg\" = -mtune=native ] && arg=-mtune=$(cat '{}')\nset -- \"$@\" \"$arg\"\ndone\nexec '{}' \"$@\"",
+        probes.display(),
         host_cpu.display(),
         Path::new(&compiler.exe).display()
     )
@@ -1879,9 +1881,12 @@ fn test_native_cpu_affects_cache(compiler_name: &'static str, preprocessor_cache
     }
 
     let sccache_cfg = sccache_client_cfg(tempdir.path(), preprocessor_cache_mode);
-    restart_local_daemon_with(tempdir.path(), &sccache_cfg);
-    let compile = |checkout: &Path, cpu: &str, expected_hits: u64| {
+    let start_host = |cpu: &str| {
         fs::write(&host_cpu, cpu).unwrap();
+        fs::write(&probes, "").unwrap();
+        restart_local_daemon_with(tempdir.path(), &sccache_cfg);
+    };
+    let compile = |checkout: &Path, expected_hits: u64| {
         zero_stats();
         compiler
             .compile(checkout, INPUT, OUTPUT)
@@ -1893,13 +1898,19 @@ fn test_native_cpu_affects_cache(compiler_name: &'static str, preprocessor_cache
             assert_eq!(1 - expected_hits, info.stats.cache_misses.all());
         });
     };
-    compile(&checkouts[0], host_a, 0);
-    compile(&checkouts[0], host_b, 0);
-    compile(&checkouts[0], host_a, 1);
+    start_host(host_a);
+    compile(&checkouts[0], 0);
+    start_host(host_b);
+    compile(&checkouts[0], 0);
+    start_host(host_a);
+    compile(&checkouts[0], 1);
+    compile(&checkouts[0], 1);
     if !preprocessor_cache_mode {
-        // The probe's output names the working directory, the key must not.
-        compile(&checkouts[1], host_b, 1);
+        // The probe's output names directories, the key must not.
+        compile(&checkouts[1], 1);
     }
+    // The server asks the compiler once.
+    assert_eq!(1, fs::read_to_string(&probes).unwrap().lines().count());
     stop_local_daemon();
 }
 

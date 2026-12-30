@@ -864,6 +864,18 @@ where
         },
     );
 
+    // The expansion of `native` covers the host, not a device it compiles for.
+    for (prefix, arg) in native_cpu_args(&common_args) {
+        if let Some(prefix) = prefix.and_then(|p| p.to_str())
+            && (prefix.starts_with("-Xopenmp-target") || prefix == "-Xarch_device")
+        {
+            cannot_cache!(
+                "native CPU of a device",
+                format!("{prefix} {}", arg.display())
+            );
+        }
+    }
+
     // Two declared outputs that are the same file overwrite each other, and the entry would
     // hold whichever was written last. Such a compile is not cached.
     let declared: Vec<(&str, &Path)> = outputs
@@ -1143,11 +1155,9 @@ fn without_output_files(args: &[OsString]) -> Vec<OsString> {
     kept
 }
 
-/// The arguments that ask for the host CPU, such as `-march=native`.
-///
-/// clang can limit an argument to one target with a preceding `-Xarch_arm64`
-/// or `-Xopenmp-target`, which has to stay with it.
-fn native_cpu_args(parsed_args: &ParsedArguments) -> Vec<OsString> {
+/// The arguments that ask for the host CPU, such as `-march=native`, each with
+/// the `-X` argument before it, which limits it to one target.
+fn native_cpu_args(common_args: &[OsString]) -> Vec<(Option<&OsString>, &OsString)> {
     let is_native = |arg: &OsString| {
         ["-march=", "-mcpu=", "-mtune="]
             .iter()
@@ -1155,50 +1165,40 @@ fn native_cpu_args(parsed_args: &ParsedArguments) -> Vec<OsString> {
             // Arm takes features after the CPU, as in `-mcpu=native+crypto`.
             .is_some_and(|cpu| cpu == "native" || cpu.starts_with("native+"))
     };
-    let args = &parsed_args.common_args;
+    let mut previous = None;
     let mut native_args = vec![];
-    for (i, arg) in args.iter().enumerate() {
+    for arg in common_args {
         if is_native(arg) {
-            if let Some(prefix) = i.checked_sub(1).map(|i| &args[i])
-                && prefix.starts_with("-X")
-            {
-                native_args.push(prefix.clone());
-            }
-            native_args.push(arg.clone());
+            native_args.push((previous.filter(|p: &&OsString| p.starts_with("-X")), arg));
         }
+        previous = Some(arg);
     }
     native_args
 }
 
-/// What the driver expands `-march=native` and the like to on this machine, or
-/// `None` when no argument asks for the host CPU.
-///
-/// The argument itself says nothing about the CPU, so without this machines
-/// with different CPUs would share cache entries.
-pub async fn native_cpu_expansion<T>(
-    creator: &T,
-    executable: &Path,
-    parsed_args: &ParsedArguments,
-    cwd: &Path,
-    env_vars: &[(OsString, OsString)],
-) -> Result<Option<Vec<u8>>>
-where
-    T: CommandCreatorSync,
-{
-    let native_args = native_cpu_args(parsed_args);
+/// The arguments for every command that shows what `-march=native` and the like
+/// mean on this machine. Empty when no argument asks for the host CPU.
+pub fn native_cpu_probes(parsed_args: &ParsedArguments) -> Vec<Vec<OsString>> {
+    let native_args = native_cpu_args(&parsed_args.common_args);
     if native_args.is_empty() {
-        return Ok(None);
+        return vec![];
     }
 
-    let mut target_args = vec![];
+    // `-###` prints the commands the driver would run. `-E` keeps the names of
+    // temporary files out of them.
+    let mut probe: Vec<OsString> = ["-###", "-E", "-x", "c"].map(OsString::from).to_vec();
     let mut args = parsed_args.common_args.iter();
     while let Some(arg) = args.next() {
         if arg.starts_with("--target=") {
-            target_args.push(arg);
+            probe.push(arg.clone());
         } else if arg == "--target" || arg == "-target" {
-            target_args.push(arg);
-            target_args.extend(args.next());
+            probe.push(arg.clone());
+            probe.extend(args.next().cloned());
         }
+    }
+    for (prefix, arg) in native_args {
+        probe.extend(prefix.cloned());
+        probe.push(arg.clone());
     }
 
     // clang refuses `-E` with several architectures.
@@ -1211,49 +1211,51 @@ where
     } else {
         vec![parsed_args.arch_args.clone()]
     };
+    arch_passes
+        .into_iter()
+        .map(|arch_args| [probe.clone(), arch_args, vec!["-".into()]].concat())
+        .collect()
+}
 
+/// What the driver expands `-march=native` and the like to on this machine.
+///
+/// The argument itself says nothing about the CPU, so without this machines
+/// with different CPUs would share cache entries.
+pub async fn native_cpu_expansion<T>(
+    creator: &T,
+    executable: &Path,
+    probes: &[Vec<OsString>],
+    env_vars: &[(OsString, OsString)],
+) -> Result<Vec<u8>>
+where
+    T: CommandCreatorSync,
+{
     let mut expansion = vec![];
-    for arch_args in arch_passes {
+    for args in probes {
         let mut cmd = creator
             .clone()
             .new_command_with_env(executable, env_vars.iter().cloned());
-        // `-###` prints the commands the driver would run. `-E` keeps the names
-        // of temporary files out of them.
-        cmd.args(&["-###", "-E", "-x", "c"])
-            .args(&target_args)
-            .args(&native_args)
-            .args(&arch_args)
-            .arg("-")
-            .current_dir(cwd);
+        cmd.args(args);
         trace!("expanding the native CPU: {:?}", cmd);
         let output = run_input_output(cmd, None).await?;
-        expansion.extend(without_compilation_dir(&output.stderr));
+        expansion.extend(without_paths(&output.stderr));
     }
-    Ok(Some(expansion))
+    Ok(expansion)
 }
 
-/// Drop the working directory clang passes to cc1, which would keep checkouts
-/// from sharing cache entries.
-fn without_compilation_dir(commands: &[u8]) -> Vec<u8> {
-    const FLAGS: [&str; 2] = ["-fdebug-compilation-dir", "-fcoverage-compilation-dir"];
+/// Drop the paths from the commands the driver printed, which would keep
+/// installs and checkouts from sharing entries.
+fn without_paths(commands: &[u8]) -> Vec<u8> {
     let mut kept = vec![];
     for line in String::from_utf8_lossy(commands).lines() {
         match shlex::split(line) {
             Some(args) => {
-                let mut args = args.into_iter();
-                while let Some(arg) = args.next() {
-                    if FLAGS.contains(&arg.as_str()) {
-                        // Older versions pass the directory separately.
-                        args.next();
-                    } else if !FLAGS
-                        .iter()
-                        .any(|flag| arg.strip_prefix(flag).is_some_and(|v| v.starts_with('=')))
-                    {
-                        kept.extend_from_slice(arg.as_bytes());
-                        kept.push(0);
-                    }
+                for arg in args.iter().filter(|arg| !arg.contains(['/', '\\'])) {
+                    kept.extend_from_slice(arg.as_bytes());
+                    kept.push(0);
                 }
             }
+            // It may name the CPU, so keep all of it.
             None => kept.extend_from_slice(line.as_bytes()),
         }
         kept.push(b'\n');
@@ -1360,7 +1362,7 @@ where
         || parsed_args.language == Language::Cuda
         || parsed_args.language == Language::LlvmIr
         || parsed_args.is_multiarch()
-        || !native_cpu_args(parsed_args).is_empty()
+        || !native_cpu_args(&parsed_args.common_args).is_empty()
     {
         None
     } else {
@@ -3405,10 +3407,10 @@ mod test {
     }
 
     /// The arguments of every command run to expand the native CPU.
-    fn native_cpu_commands(args: &[&str], expansion: &'static str) -> Vec<Vec<OsString>> {
+    fn native_cpu_commands(args: &[&str]) -> Vec<Vec<OsString>> {
         let mut all_args = stringvec!["-c", "foo.c", "-o", "foo.o"];
         all_args.extend(args.iter().map(|arg| arg.to_string()));
-        let parsed_args = with_var("SCCACHE_CACHE_MULTIARCH", Some("1"), || {
+        with_var("SCCACHE_CACHE_MULTIARCH", Some("1"), || {
             let args = all_args.iter().map(OsString::from).collect::<Vec<_>>();
             match parse_arguments(
                 &args,
@@ -3417,37 +3419,16 @@ mod test {
                 false,
                 CCompilerKind::Clang,
             ) {
-                CompilerArguments::Ok(args) => args,
+                CompilerArguments::Ok(args) => native_cpu_probes(&args),
                 o => panic!("Got unexpected parse result: {:?}", o),
             }
-        });
-        let creator = new_creator();
-        let seen = Arc::new(Mutex::new(vec![]));
-        for _ in 0..parsed_args.archs().len().max(1) {
-            let seen = seen.clone();
-            next_command_calls(&creator, move |args| {
-                seen.lock().unwrap().push(args.to_vec());
-                Ok(MockChild::new(exit_status(0), "", expansion))
-            });
-        }
-        let result = single_threaded_runtime()
-            .block_on(native_cpu_expansion(
-                &creator,
-                Path::new("clang"),
-                &parsed_args,
-                Path::new(""),
-                &[],
-            ))
-            .unwrap();
-        let seen = seen.lock().unwrap().clone();
-        assert_eq!(result.is_some(), !seen.is_empty());
-        seen
+        })
     }
 
     #[test]
     fn test_native_cpu_expansion_commands() {
         let command = |args: &[&str]| {
-            let mut commands = native_cpu_commands(args, "");
+            let mut commands = native_cpu_commands(args);
             assert_eq!(1, commands.len(), "{args:?}");
             commands.remove(0)
         };
@@ -3482,39 +3463,65 @@ mod test {
             &["-mcpu=nativeish"],
             &["-DCPU=native"],
         ] {
-            assert!(native_cpu_commands(args, "").is_empty(), "{args:?}");
+            assert!(native_cpu_commands(args).is_empty(), "{args:?}");
         }
         assert_eq!(
             vec![
                 expected(&["-mtune=native", "-arch", "arm64"]),
                 expected(&["-mtune=native", "-arch", "x86_64"]),
             ],
-            native_cpu_commands(&["-arch", "arm64", "-arch", "x86_64", "-mtune=native"], "")
+            native_cpu_commands(&["-arch", "arm64", "-arch", "x86_64", "-mtune=native"])
         );
     }
 
     #[test]
-    fn test_native_cpu_expansion_ignores_compilation_dir() {
+    fn test_native_cpu_of_a_device_is_not_cached() {
+        for prefix in [
+            "-Xopenmp-target",
+            "-Xopenmp-target=aarch64-linux-gnu",
+            "-Xarch_device",
+        ] {
+            let args = stringvec!["-c", "foo.c", "-o", "foo.o", prefix, "-march=native"];
+            assert_eq!(
+                CompilerArguments::CannotCache(
+                    "native CPU of a device",
+                    Some(format!("{prefix} -march=native"))
+                ),
+                parse_arguments_clang(args, false)
+            );
+        }
+    }
+
+    #[test]
+    fn test_native_cpu_expansion_ignores_paths() {
         let clang = |dir: &str, cpu: &str| {
-            without_compilation_dir(
+            without_paths(
                 format!(
-                    "Target: x86_64\n \"clang\" \"-cc1\" \"-target-cpu\" \"{cpu}\" \
-                     \"-fdebug-compilation-dir={dir}\" \"-fcoverage-compilation-dir={dir}\"\n"
+                    "InstalledDir: {dir}/bin\n \"{dir}/bin/clang\" \"-cc1\" \"-target-cpu\" \"{cpu}\" \
+                     \"-target-feature\" \"+avx2\" \"-fdebug-compilation-dir={dir}\" \
+                     \"-resource-dir\" \"{dir}/lib/clang/22\"\n"
                 )
                 .as_bytes(),
             )
         };
         assert_eq!(clang("/a", "haswell"), clang("/b c", "haswell"));
         assert_neq!(clang("/a", "haswell"), clang("/a", "znver4"));
-
-        let old_clang = |dir: &str, cpu: &str| {
-            without_compilation_dir(
-                format!("\"-fdebug-compilation-dir\" \"{dir}\" \"-target-cpu\" \"{cpu}\"")
-                    .as_bytes(),
+        let gcc = |dir: &str, cpu: &str, cache: u32| {
+            without_paths(
+                format!(
+                    "COLLECT_GCC={dir}/gcc\n {dir}/cc1 -E -quiet -iprefix {dir}/ - \"-march={cpu}\" \
+                     -mavx2 --param \"l1-cache-size={cache}\" -dumpbase -\n"
+                )
+                .as_bytes(),
             )
         };
-        assert_eq!(old_clang("/a", "haswell"), old_clang("/b", "haswell"));
-        assert_neq!(old_clang("/a", "haswell"), old_clang("/a", "znver4"));
+        assert_eq!(gcc("/a", "haswell", 32), gcc("/b", "haswell", 32));
+        assert_neq!(gcc("/a", "haswell", 32), gcc("/a", "znver4", 32));
+        assert_neq!(gcc("/a", "haswell", 32), gcc("/a", "haswell", 48));
+
+        // A line that can't be split is kept whole.
+        let unbalanced = |cpu: &str| without_paths(format!("/it's/cc1 -march={cpu}").as_bytes());
+        assert_neq!(unbalanced("haswell"), unbalanced("znver4"));
     }
 
     #[test]
