@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::result::Result as StdResult;
 use std::str;
 
+use crate::util::OsStrExt;
+
 pub type ArgParseResult<T> = StdResult<T, ArgParseError>;
 pub type ArgToStringResult = StdResult<String, ArgToStringError>;
 pub type PathTransformerFn<'a> = &'a mut dyn FnMut(&Path) -> Option<String>;
@@ -146,6 +148,12 @@ impl<T: ArgumentValue> Argument<T> {
             arg: self,
             emitted: 0,
         }
+    }
+
+    /// Whether a value emitted as its own argument starts with `@`. A compiler
+    /// would read it as a response file.
+    pub fn emits_at_file(&self) -> bool {
+        self.iter_os_strings().skip(1).any(|s| s.starts_with("@"))
     }
 
     /// Transforms a parsed argument into an iterator over strings, with transformed paths.

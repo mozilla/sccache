@@ -13,7 +13,7 @@
 use crate::config::{
     BASEDIRS_GIT_ROOT_VAR, basedirs_display, normalize_basedirs, parse_bool, split_basedirs,
 };
-use crate::git::worktree_root;
+use crate::git::{worktree_root, worktree_root_via};
 use crate::util::env_var_name_matches;
 use std::borrow::Cow;
 use std::ffi::OsString;
@@ -42,7 +42,13 @@ pub fn compile_uses_git_root(env_vars: &[(OsString, OsString)]) -> bool {
 /// `basedirs` and the roots of the git working trees holding `dirs`.
 pub fn with_worktree_roots<'a>(basedirs: &'a [Vec<u8>], dirs: &[&Path]) -> Cow<'a, [Vec<u8>]> {
     let mut basedirs = Cow::Borrowed(basedirs);
-    for root in dirs.iter().filter_map(|dir| worktree_root(dir)) {
+    for root in dirs.iter().flat_map(|dir| {
+        let root = worktree_root(dir);
+        let via = root
+            .as_deref()
+            .and_then(|root| worktree_root_via(dir, root));
+        root.into_iter().chain(via)
+    }) {
         if let Ok(Some(root)) = normalize_basedirs(vec![root]).map(|mut roots| roots.pop())
             && !basedirs.contains(&root)
         {
@@ -152,11 +158,12 @@ fn test_compile_uses_git_root() {
 #[test]
 fn test_with_worktree_roots() {
     let tempdir = tempfile::tempdir().unwrap();
+    let tmp = crate::git::real_path(tempdir.path()).unwrap();
     let roots = |dirs: &[&Path]| with_worktree_roots(&[], dirs).into_owned();
-    let checkout = tempdir.path().join("checkout");
+    let checkout = tmp.join("checkout");
     let nested = checkout.join("nested");
     let target = nested.join("target");
-    let other = tempdir.path().join("other");
+    let other = tmp.join("other");
     for dir in [&checkout, &nested, &other] {
         std::fs::create_dir_all(dir.join(".git")).unwrap();
     }
