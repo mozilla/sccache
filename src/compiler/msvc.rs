@@ -14,7 +14,9 @@
 
 use crate::compiler::args::*;
 use crate::compiler::c::{ArtifactDescriptor, CCompilerImpl, CCompilerKind, ParsedArguments};
-use crate::compiler::rust::{COMMAND_LINE_LIMIT, WithResponseFile, arguments_for_spawn_with};
+use crate::compiler::response_file::{
+    COMMAND_LINE_LIMIT, WithResponseFile, arguments_for_spawn_with,
+};
 use crate::compiler::{
     CCompileCommand, Cacheable, ColorMode, CompileCommand, CompilerArguments, Language,
     SingleCompileCommand, clang, gcc, write_temp_file,

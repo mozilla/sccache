@@ -29,6 +29,7 @@ mod nvcc;
 mod nvhpc;
 mod preprocessor_cache;
 mod ptxas;
+mod response_file;
 mod rust;
 mod tasking_vx;
 #[macro_use]
