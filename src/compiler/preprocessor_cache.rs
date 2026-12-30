@@ -534,8 +534,8 @@ pub fn preprocessor_cache_entry_hash_key(
 }
 
 /// Digest of the contents of `path`, and the time macros found in it.
-/// `lstat` is the caller's `symlink_metadata` of `path`, if it has one: unless
-/// `path` is a symlink, it saves stat-ing the file again.
+/// `lstat` is the caller's `symlink_metadata` of `path`, if it has one: on Unix,
+/// unless `path` is a symlink, it saves stat-ing the file again.
 fn file_digest(path: &Path, lstat: Option<&Metadata>) -> anyhow::Result<(String, TimeMacroFinder)> {
     digest_cache::file_digest_at(path, lstat, SystemTime::now())
 }
