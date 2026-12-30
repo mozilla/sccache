@@ -356,25 +356,38 @@ fn test_noncacheable_stats(compiler: Compiler, tempdir: &Path) {
     });
 }
 
-/// With `/pathmap` and basedirs, checkouts share an object that names none of them.
-fn test_msvc_pathmap(compiler: Compiler, tempdir: &Path) {
-    zero_stats();
-    let compile = |name: &str, target: &str| {
-        let dir = tempdir.join(name);
+/// With `/pathmap` or `/d1trimfile` and basedirs, checkouts share an object that does not
+/// name the source file of either one. The preprocessor output does not depend on the
+/// flags here, so only the key can tell them apart.
+fn test_msvc_path_mapping(compiler: Compiler, tempdir: &Path) {
+    // cl.exe maps long paths, and `TEMP` can have a short one like `RUNNER~1`.
+    let tempdir = tempdir.canonicalize().unwrap();
+    let tempdir = tempdir.to_str().unwrap().trim_start_matches(r"\\?\");
+    let compile = |checkout: &str, flag: &str, name: &str| {
+        let dir = Path::new(tempdir).join(checkout);
         fs::create_dir_all(&dir).unwrap();
-        write_source(&dir, "pathmap.c", "const char *file = __FILE__;\n");
-        let source = dir.join("pathmap.c");
+        write_source(&dir, "mapped.c", "int mapped(void) { return 1; }\n");
+        let source = dir.join("mapped.c");
+        let flag = flag
+            .replace("DIR", dir.to_str().unwrap())
+            .replace("PARENT", tempdir);
         compiler
             .compile(&dir, source.to_str().unwrap(), OUTPUT)
             .args(["/Z7", "/experimental:deterministic"])
-            .arg(format!("/pathmap:{}={target}", dir.display()))
+            .arg(&flag)
             .env("SCCACHE_BASEDIRS", &dir)
             .assert()
             .success();
         let object = fs::read(dir.join(OUTPUT)).unwrap();
         let object = String::from_utf8_lossy(&object).to_lowercase();
-        assert!(object.contains(&format!("{target}\\pathmap.c").to_lowercase()));
-        assert!(!object.contains(&dir.display().to_string().to_lowercase()));
+        assert!(object.contains(&format!("\0{name}\0").to_lowercase()));
+        // `/d1trimfile` keeps the path of the object file.
+        let gone = if flag.starts_with("/pathmap") {
+            dir
+        } else {
+            source
+        };
+        assert!(!object.contains(&gone.display().to_string().to_lowercase()));
     };
     let assert_stats = |hits, misses| {
         get_stats(move |info| {
@@ -383,11 +396,23 @@ fn test_msvc_pathmap(compiler: Compiler, tempdir: &Path) {
         });
     };
 
-    compile("pathmap_a", r"X:\src");
-    compile("pathmap_b", r"X:\src");
-    assert_stats(1, 1);
-    compile("pathmap_b", r"X:\other");
-    assert_stats(1, 2);
+    for [(flag, name), (other_flag, other_name)] in [
+        [
+            (r"/pathmap:DIR=X:\src", r"X:\src\mapped.c"),
+            (r"/pathmap:DIR=X:\other", r"X:\other\mapped.c"),
+        ],
+        [
+            (r"/d1trimfile:DIR\", "mapped.c"),
+            (r"/d1trimfile:PARENT\", r"mapped_b\mapped.c"),
+        ],
+    ] {
+        zero_stats();
+        compile("mapped_a", flag, name);
+        compile("mapped_b", flag, name);
+        assert_stats(1, 1);
+        compile("mapped_b", other_flag, other_name);
+        assert_stats(1, 2);
+    }
 }
 
 fn test_msvc_deps(compiler: Compiler, tempdir: &Path) {
@@ -681,7 +706,7 @@ fn run_sccache_command_tests(compiler: Compiler, tempdir: &Path, preprocessor_ca
     }
     test_compile_with_define(compiler.clone(), tempdir);
     if compiler.name == "cl.exe" {
-        test_msvc_pathmap(compiler.clone(), tempdir);
+        test_msvc_path_mapping(compiler.clone(), tempdir);
         test_msvc_deps(compiler.clone(), tempdir);
         test_msvc_responsefile(compiler.clone(), tempdir);
         test_msvc_show_includes_cache_hit(compiler.clone(), tempdir, preprocessor_cache_mode);
