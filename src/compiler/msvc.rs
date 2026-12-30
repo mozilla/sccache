@@ -556,7 +556,7 @@ fn has_time_macro_in_pch(path: &Path) -> Result<bool> {
     // SAFETY: the mapping is read-only, and Windows does not let anyone truncate a
     // mapped file.
     let pch = unsafe { memmap2::Mmap::map(&file)? };
-    // cl.exe 14.42 to 14.51 writes the names once, among those of the predefined
+    // cl.exe 14.0 to 14.51 writes the names once, among those of the predefined
     // macros, and keeps the macros that a header defines as text. If another version
     // does not, a single name can be the one in a header.
     let found = ["__DATE__", "__TIME__", "__TIMESTAMP__"]
