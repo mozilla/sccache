@@ -2809,6 +2809,59 @@ mod test {
         assert_eq!(CompilerKind::C(CCompilerKind::Msvc), c.kind());
     }
 
+    #[test_case("msvc", "-showIncludes"; "before 19.27")]
+    #[test_case("msvc-source-dependencies", "-sourceDependencies"; "since 19.27")]
+    fn test_detect_msvc_source_dependencies(compiler_id: &str, depend_mode_arg: &str) {
+        let creator = new_creator();
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle();
+        let f = TestFixture::new();
+        let cwd = f.tempdir.path();
+        let header = f.touch("test.h").unwrap();
+        std::fs::write(cwd.join("a.c"), "").unwrap();
+        let header = header.to_str().unwrap().trim_start_matches(r"\\?\");
+        for child in [
+            MockChild::new(exit_status(1), "", "unknown argument: '-vV'"),
+            MockChild::new(exit_status(0), format!("\ncompiler_id={compiler_id}\n"), ""),
+            MockChild::new(exit_status(0), "", format!("blah: {header}\r\n")),
+        ] {
+            next_command(&creator, Ok(child));
+        }
+        let (compiler, _) = detect_compiler(creator.clone(), &f.bins[0], cwd, &[], &[], pool, None)
+            .wait()
+            .unwrap();
+        assert_eq!(CompilerKind::C(CCompilerKind::Msvc), compiler.kind());
+
+        let env_vars = [("SCCACHE_DEPEND".into(), "1".into())];
+        let arguments = ovec!["-c", "a.c", "-Foa.obj"];
+        let mut hasher = match compiler.parse_arguments(&arguments, cwd, &env_vars) {
+            CompilerArguments::Ok(h) => h,
+            o => panic!("Bad result from parse_arguments: {:?}", o),
+        };
+        let (command, ..) = hasher
+            .generate_hash_key(
+                &creator,
+                cwd.to_owned(),
+                env_vars.to_vec(),
+                false,
+                pool,
+                false,
+                Arc::new(MockStorage::new(None, false)),
+                CacheControl::ForceNoCache,
+            )
+            .wait()
+            .unwrap()
+            .compilation
+            .generate_compile_commands(&mut dist::PathTransformer::new(), false)
+            .unwrap();
+        let args = command.get_arguments();
+        assert!(
+            args.iter()
+                .any(|arg| arg.to_string_lossy().starts_with(depend_mode_arg)),
+            "{args:?}"
+        );
+    }
+
     #[test]
     fn test_detect_compiler_kind_nvcc() {
         let f = TestFixture::new();
