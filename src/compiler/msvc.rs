@@ -203,7 +203,7 @@ impl CCompilerImpl for Msvc {
             && let Some(pch) = used_pch
             && has_time_macro_in_pch(pch)?
         {
-            bail!("a macro in {} uses a time macro", pch.display());
+            bail!("a macro in {} may use a time macro", pch.display());
         }
         let report = fs::read(report)?;
         if self.has_source_dependencies {
@@ -543,7 +543,7 @@ fn has_time_macro(args: &[OsString]) -> bool {
     })
 }
 
-/// Whether a macro in a precompiled header expands to the time of the compile that
+/// Whether a macro in a precompiled header can expand to the time of the compile that
 /// uses it, which the source file does not show.
 fn has_time_macro_in_pch(path: &Path) -> Result<bool> {
     /// The answers by the digest of the file, which takes long to search.
@@ -557,10 +557,11 @@ fn has_time_macro_in_pch(path: &Path) -> Result<bool> {
     // mapped file.
     let pch = unsafe { memmap2::Mmap::map(&file)? };
     // cl.exe 14.42 to 14.51 writes the names once, among those of the predefined
-    // macros, and keeps the macros that a header defines as text.
+    // macros, and keeps the macros that a header defines as text. If another version
+    // does not, a single name can be the one in a header.
     let found = ["__DATE__", "__TIME__", "__TIMESTAMP__"]
         .iter()
-        .any(|name| memchr::memmem::find_iter(&pch, name).nth(1).is_some());
+        .any(|name| memchr::memmem::find_iter(&pch, name).take(2).count() != 1);
     // Not `digest`, as the file can have changed since.
     let digest = Digest::reader_sync(&*pch)?;
     KNOWN.lock().unwrap().insert(digest, found);
@@ -4054,6 +4055,11 @@ mod test {
             for _ in 0..2 {
                 assert_eq!(has_time_macro_in_pch(&pch).unwrap(), expected, "{macros}");
             }
+        }
+        // Without the predefined macros, it cannot be known.
+        for contents in ["#define A 1", "__DATE__ __TIMESTAMP__ #define A 1"] {
+            fs::write(&pch, contents).unwrap();
+            assert!(has_time_macro_in_pch(&pch).unwrap(), "{contents}");
         }
     }
 
