@@ -22,6 +22,7 @@ mod clang;
 #[allow(clippy::module_inception)]
 mod compiler;
 mod cudafe;
+mod depend_mode;
 mod diab;
 mod gcc;
 mod msvc;
@@ -29,6 +30,7 @@ mod nvcc;
 mod nvhpc;
 mod preprocessor_cache;
 mod ptxas;
+mod response_file;
 mod rust;
 mod tasking_vx;
 #[macro_use]

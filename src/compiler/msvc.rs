@@ -14,22 +14,33 @@
 
 use crate::compiler::args::*;
 use crate::compiler::c::{ArtifactDescriptor, CCompilerImpl, CCompilerKind, ParsedArguments};
-use crate::compiler::{
-    CCompileCommand, Cacheable, ColorMode, CompileCommand, CompilerArguments, Language,
-    SingleCompileCommand, clang, gcc, write_temp_file,
+use crate::compiler::preprocessor_cache::file_digest;
+use crate::compiler::response_file::{
+    COMMAND_LINE_LIMIT, WithResponseFile, arguments_for_spawn_with,
 };
+use crate::compiler::{
+    CCompileCommand, Cacheable, ColorMode, CompileCommand, CompileCommandImpl, CompilerArguments,
+    Language, SingleCompileCommand, clang, gcc, write_temp_file,
+};
+use crate::config::{PreprocessorCacheModeConfig, parse_bool};
 use crate::mock_command::{CommandCreatorSync, RunCommand};
-use crate::util::{OsStrExt, encode_path, env_var_name_matches, run_input_output};
-use crate::{counted_array, dist};
+use crate::util::{
+    Digest, OsStrExt, TimeMacroFinder, encode_path, env_var_name_matches, hash_all,
+    run_input_output,
+};
+use crate::{counted_array, dist, server};
 use async_trait::async_trait;
 use fs::File;
 use fs_err as fs;
 use log::Level::Debug;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::{LazyLock, Mutex};
 
 use crate::errors::*;
 
@@ -42,6 +53,8 @@ pub struct Msvc {
     pub includes_prefix: String,
     pub is_clang: bool,
     pub version: Option<String>,
+    /// Whether it has `/sourceDependencies`, which came with Visual Studio 2019 16.7.
+    pub has_source_dependencies: bool,
 }
 
 #[async_trait]
@@ -67,13 +80,22 @@ impl CCompilerImpl for Msvc {
         let Ok(suffix) = cl_env_args(env_vars, "_CL_") else {
             return CompilerArguments::CannotCache("_CL_ environment variable value broken", None);
         };
-        if prefix.is_empty() && suffix.is_empty() {
-            return parse_arguments(arguments, cwd, self.is_clang);
-        }
         let mut combined = prefix;
         combined.extend_from_slice(arguments);
         combined.extend(suffix);
-        parse_arguments(&combined, cwd, self.is_clang)
+        let parsed = parse_arguments(&combined, cwd, self.is_clang);
+        if let CompilerArguments::Ok(parsed_args) = &parsed
+            && let Some(pch) = &parsed_args.msvc_pch
+        {
+            if self.depend_mode_arg(parsed_args, env_vars, cwd).is_none() {
+                cannot_cache!("precompiled header without depend mode");
+            }
+            // For cl.exe to report.
+            if !parsed_args.outputs.contains_key("pch") && !pch.exists() {
+                cannot_cache!("missing precompiled header");
+            }
+        }
+        parsed
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -104,6 +126,91 @@ impl CCompilerImpl for Msvc {
             self.is_clang,
         )
         .await
+    }
+
+    async fn extra_hashes(
+        &self,
+        parsed_args: &ParsedArguments,
+        pool: &tokio::runtime::Handle,
+    ) -> Result<Vec<String>> {
+        let mut files = parsed_args.extra_hash_files.clone();
+        let Some(used_pch) = used_pch(parsed_args).map(Path::to_owned) else {
+            return hash_all(&files, pool).await;
+        };
+        files.retain(|file| *file != used_pch);
+        let mut hashes = hash_all(&files, pool).await?;
+        // The compiles of a target share one, which is often over 100 MiB.
+        let (digest, _) = pool
+            .spawn_blocking(move || file_digest(&used_pch, None))
+            .await??;
+        hashes.push(digest);
+        Ok(hashes)
+    }
+
+    fn include_paths(
+        &self,
+        parsed_args: &ParsedArguments,
+        env_vars: &[(OsString, OsString)],
+    ) -> Vec<PathBuf> {
+        include_paths(parsed_args, env_vars)
+    }
+
+    fn depend_mode_arg(
+        &self,
+        parsed_args: &ParsedArguments,
+        env_vars: &[(OsString, OsString)],
+        cwd: &Path,
+    ) -> Option<(OsString, PathBuf)> {
+        let is_on = env_vars.iter().any(|(key, value)| {
+            key == "SCCACHE_DEPEND" && value.to_str().and_then(parse_bool) == Some(true)
+        });
+        // Managed code refers to more than headers.
+        let is_managed = parsed_args.common_args.iter().any(|arg| {
+            let arg = arg.to_string_lossy();
+            let arg = arg.trim_start_matches(['-', '/']);
+            arg == "ZW" || arg.starts_with("clr")
+        });
+        if !is_on
+            || self.is_clang
+            || is_managed
+            || parsed_args.too_hard_for_preprocessor_cache_mode.is_some()
+            || has_time_macro(&parsed_args.preprocessor_args)
+        {
+            return None;
+        }
+        let report = depend_mode_report(parsed_args)?;
+        // cl.exe fails if it cannot write it.
+        const MAX_PATH: usize = 260;
+        if cwd.join(&report).as_os_str().len() >= MAX_PATH {
+            return None;
+        }
+        if !self.has_source_dependencies {
+            return Some((SHOW_INCLUDES.into(), report));
+        }
+        let mut arg = OsString::from("-sourceDependencies");
+        arg.push(&report);
+        Some((arg, report))
+    }
+
+    fn included_files(
+        &self,
+        report: &Path,
+        parsed_args: &ParsedArguments,
+        config: PreprocessorCacheModeConfig,
+    ) -> Result<Vec<PathBuf>> {
+        let used_pch = used_pch(parsed_args);
+        if !config.ignore_time_macros
+            && let Some(pch) = used_pch
+            && has_time_macro_in_pch(pch)?
+        {
+            bail!("a macro in {} may use a time macro", pch.display());
+        }
+        let report = fs::read(report)?;
+        if self.has_source_dependencies {
+            included_files(&report, used_pch)
+        } else {
+            shown_includes(&report, &self.includes_prefix)
+        }
     }
 
     fn cached_stdout(
@@ -137,11 +244,95 @@ impl CCompilerImpl for Msvc {
     where
         T: CommandCreatorSync,
     {
-        generate_compile_commands(path_transformer, executable, parsed_args, cwd, env_vars).map(
-            |(command, dist_command, cacheable)| {
-                (CCompileCommand::new(command), dist_command, cacheable)
-            },
-        )
+        let (mut command, dist_command, cacheable) =
+            generate_compile_commands(path_transformer, executable, parsed_args, cwd, env_vars)?;
+        let (arguments, response_file) = arguments_for_spawn_with(
+            executable,
+            &command.arguments,
+            COMMAND_LINE_LIMIT,
+            response_file_contents,
+        )?;
+        command.arguments = arguments;
+        let command = WithResponseFile {
+            inner: command,
+            _response_file: response_file,
+        };
+        let command = match depend_mode_report(parsed_args) {
+            Some(report) if parsed_args.unhashed_args.iter().any(|a| a == SHOW_INCLUDES) => {
+                CCompileCommand::new(ShowIncludesCommand {
+                    command,
+                    includes_prefix: self.includes_prefix.clone(),
+                    report: cwd.join(report),
+                    is_shown: parsed_args.msvc_show_includes,
+                })
+            }
+            _ => CCompileCommand::new(command),
+        };
+        Ok((command, dist_command, cacheable))
+    }
+}
+
+const SHOW_INCLUDES: &str = "-showIncludes";
+
+/// Where depend mode has the included files written to. Not a temporary file, as /Z7
+/// puts the arguments in the object.
+fn depend_mode_report(parsed_args: &ParsedArguments) -> Option<PathBuf> {
+    let mut report = parsed_args
+        .outputs
+        .get("obj")?
+        .path
+        .clone()
+        .into_os_string();
+    report.push(".sccache");
+    Some(report.into())
+}
+
+/// A compile with [`SHOW_INCLUDES`], which writes what that prints to `report`.
+struct ShowIncludesCommand<C> {
+    command: C,
+    includes_prefix: String,
+    report: PathBuf,
+    /// Whether the user wants to see it too.
+    is_shown: bool,
+}
+
+#[async_trait]
+impl<C: CompileCommandImpl> CompileCommandImpl for ShowIncludesCommand<C> {
+    fn get_executable(&self) -> PathBuf {
+        self.command.get_executable()
+    }
+    fn get_arguments(&self) -> Vec<OsString> {
+        self.command.get_arguments()
+    }
+    fn get_env_vars(&self) -> Vec<(OsString, OsString)> {
+        self.command.get_env_vars()
+    }
+    fn get_cwd(&self) -> PathBuf {
+        self.command.get_cwd()
+    }
+
+    async fn execute<T>(
+        &self,
+        service: &server::SccacheService<T>,
+        creator: &T,
+    ) -> Result<process::Output>
+    where
+        T: CommandCreatorSync,
+    {
+        let (succeeded, mut output) = match self.command.execute(service, creator).await {
+            Ok(output) => {
+                fs::write(&self.report, &output.stdout)?;
+                (true, output)
+            }
+            Err(e) => (false, e.downcast::<ProcessError>()?.0),
+        };
+        if !self.is_shown {
+            output.stdout = replace_show_includes(&output.stdout, b"", &self.includes_prefix);
+        }
+        if !succeeded {
+            bail!(ProcessError(output));
+        }
+        Ok(output)
     }
 }
 
@@ -283,6 +474,179 @@ where
     bail!("Failed to detect showIncludes prefix")
 }
 
+/// Where headers are looked for, and the files that `/FI` includes.
+fn include_paths(parsed_args: &ParsedArguments, env_vars: &[(OsString, OsString)]) -> Vec<PathBuf> {
+    let mut paths = vec![];
+    let mut args = parsed_args
+        .preprocessor_args
+        .iter()
+        .chain(&parsed_args.common_args)
+        .filter_map(|arg| arg.to_str())
+        .filter(|arg| *arg != "-Xclang")
+        .map(|arg| arg.strip_prefix("-clang:").unwrap_or(arg));
+    let flags = [
+        "external:I",
+        "imsvc",
+        "winsysroot",
+        "winsdkdir",
+        "vctoolsdir",
+        "FI",
+        "I",
+        // Of clang-cl, most of them with `/clang:` or `-Xclang`.
+        "isystem",
+        "idirafter",
+        "iquote",
+        "include",
+        "-include-directory=",
+        "-include-directory",
+        "-sysroot=",
+        "resource-dir=",
+    ];
+    let mut vars = vec!["INCLUDE", "EXTERNAL_INCLUDE"];
+    while let Some(arg) = args.next() {
+        let Some(arg) = arg.strip_prefix(['-', '/']) else {
+            // The value of a flag that is not listed, which can be a path.
+            paths.push(arg.into());
+            continue;
+        };
+        if let Some(path) = flags.iter().find_map(|flag| arg.strip_prefix(flag)) {
+            if path.is_empty() {
+                paths.extend(args.next().map(PathBuf::from));
+            } else {
+                paths.push(path.into());
+            }
+        } else if let Some(var) = arg.strip_prefix("external:env:") {
+            vars.push(var);
+        }
+    }
+    for (var, dirs) in env_vars {
+        let is_one_of = |names: &[&str]| names.iter().any(|name| env_var_name_matches(var, name));
+        if is_one_of(&vars) {
+            // Not split_paths(), as clang-cl does not split these on `:` on Linux either.
+            paths.extend(dirs.to_string_lossy().split(';').map(PathBuf::from));
+        } else if is_one_of(&["CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH"]) {
+            // Only clang-cl reads them.
+            paths.extend(std::env::split_paths(dirs));
+        }
+    }
+    paths.retain(|path| !path.as_os_str().is_empty());
+    paths
+}
+
+/// Whether a macro defined in `args` expands to the time of the compile, which neither
+/// they nor the included files show.
+fn has_time_macro(args: &[OsString]) -> bool {
+    args.iter().any(|arg| {
+        let mut finder = TimeMacroFinder::new();
+        finder.find_time_macros(arg.as_encoded_bytes());
+        finder.found_time_macros()
+    })
+}
+
+/// Whether a macro in a precompiled header can expand to the time of the compile that
+/// uses it, which the source file does not show.
+fn has_time_macro_in_pch(path: &Path) -> Result<bool> {
+    /// The answers by the digest of the file, which takes long to search.
+    static KNOWN: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Default::default);
+    let (digest, _) = file_digest(path, None)?;
+    if let Some(known) = KNOWN.lock().unwrap().get(&digest) {
+        return Ok(*known);
+    }
+    let file = fs::File::open(path)?;
+    // SAFETY: the mapping is read-only, and Windows does not let anyone truncate a
+    // mapped file.
+    let pch = unsafe { memmap2::Mmap::map(&file)? };
+    // cl.exe 14.0 to 14.51 writes the names once, among those of the predefined
+    // macros, and keeps the macros that a header defines as text. If another version
+    // does not, a single name can be the one in a header.
+    let found = ["__DATE__", "__TIME__", "__TIMESTAMP__"]
+        .iter()
+        .any(|name| memchr::memmem::find_iter(&pch, name).take(2).count() != 1);
+    // Not `digest`, as the file can have changed since.
+    let digest = Digest::reader_sync(&*pch)?;
+    KNOWN.lock().unwrap().insert(digest, found);
+    Ok(found)
+}
+
+/// The precompiled header that the compile reads.
+fn used_pch(parsed_args: &ParsedArguments) -> Option<&Path> {
+    parsed_args
+        .msvc_pch
+        .as_deref()
+        .filter(|_| !parsed_args.outputs.contains_key("pch"))
+}
+
+/// The headers named in what `/sourceDependencies` wrote. Those in the precompiled
+/// header `used_pch` are not.
+fn included_files(report: &[u8], used_pch: Option<&Path>) -> Result<Vec<PathBuf>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Report {
+        data: Data,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Data {
+        includes: Vec<PathBuf>,
+        #[serde(default, rename = "PCH")]
+        pch: String,
+        /// Modules, for example. Not all versions have the same.
+        #[serde(flatten)]
+        others: HashMap<String, Value>,
+    }
+
+    let Data {
+        includes,
+        pch,
+        others,
+    } = serde_json::from_slice::<Report>(report)?.data;
+    let is_expected = match used_pch {
+        Some(used_pch) => used_pch.canonicalize()? == Path::new(&pch).canonicalize()?,
+        None => pch.is_empty(),
+    };
+    if !is_expected {
+        bail!("used the precompiled header {pch:?} instead of {used_pch:?}");
+    }
+    if let Some((name, value)) = others
+        .iter()
+        .find(|(name, value)| *name != "Source" && **value != json!("") && **value != json!([]))
+    {
+        bail!("cannot tell when {name} {value} changes");
+    }
+    check_type_libraries(&includes)?;
+    Ok(includes)
+}
+
+/// Fails if one of `includes` was generated from a type library, which `cl.exe` does
+/// not always name.
+fn check_type_libraries(includes: &[PathBuf]) -> Result<()> {
+    if let Some(header) = includes.iter().find(|path| {
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("tlh") || ext.eq_ignore_ascii_case("tli"))
+    }) {
+        bail!("{} comes from a type library", header.display());
+    }
+    Ok(())
+}
+
+/// The headers named in `stdout`, which `/showIncludes` printed.
+fn shown_includes(stdout: &[u8], includes_prefix: &str) -> Result<Vec<PathBuf>> {
+    let stdout = from_local_codepage(stdout)?;
+    let includes: Vec<_> = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix(includes_prefix))
+        // Indented by how deep the #include is.
+        .map(|path| PathBuf::from(path.trim()))
+        .collect();
+    // The prefix is translated, and the language can have changed since it was
+    // detected. The name of the source file is always there.
+    if includes.is_empty() && stdout.lines().count() > 1 {
+        bail!("cannot tell the included files from other output");
+    }
+    check_type_libraries(&includes)?;
+    Ok(includes)
+}
+
 fn replace_show_includes(
     stdout: &[u8],
     preprocessor_stderr: &[u8],
@@ -322,7 +686,12 @@ ArgData! {
     Output(PathBuf),
     DepFile(PathBuf),
     ProgramDatabase(PathBuf),
+    PchFile(PathBuf),
+    PchCreate(OsString),
+    PchUse(OsString),
+    PchDisable,
     DebugInfo,
+    DebugInfoInObject,
     PassThrough, // Miscellaneous flags that don't prevent caching.
     PassThroughWithPath(PathBuf), // As above, recognised by prefix.
     PassThroughWithSuffix(OsString), // As above, recognised by prefix.
@@ -380,7 +749,7 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     msvc_take_arg!("Fi", PathBuf, Concatenated, TooHardPath),
     msvc_take_arg!("Fm", PathBuf, Concatenated, PassThroughWithPath), // No effect if /c is specified.
     msvc_take_arg!("Fo", PathBuf, Concatenated, Output),
-    msvc_take_arg!("Fp", PathBuf, Concatenated, TooHardPath), // allows users to specify the name for a PCH (when using /Yu or /Yc), PCHs are not supported in sccache.
+    msvc_take_arg!("Fp", PathBuf, Concatenated, PchFile), // allows users to specify the name for a PCH (when using /Yu or /Yc)
     msvc_take_arg!("Fr", PathBuf, Concatenated, TooHardPath),
     msvc_take_arg!("Ft", PathBuf, Concatenated, TooHardPath), // #import include paths - not yet supported.
     msvc_flag!("Fx", TooHardFlag),
@@ -478,12 +847,13 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     msvc_take_arg!("Wv:", OsString, Concatenated, PassThroughWithSuffix),
     msvc_flag!("X", PassThrough),
     msvc_take_arg!("Xclang", OsString, Separated, XClang),
-    msvc_flag!("Y-", PassThrough), // Disable another PCH options
+    msvc_flag!("Y-", PchDisable), // Disable another PCH options
     msvc_take_arg!("YI", OsString, Concatenated, PassThroughWithSuffix), // Has no effect without /Yc
     msvc_flag!("YI-", PassThrough), // Has no effect without /Yc
-    msvc_take_arg!("Yc", PathBuf, Concatenated, TooHardPath), // Compile PCH - not yet supported.
+    msvc_take_arg!("Yc", OsString, Concatenated, PchCreate),
     msvc_flag!("Yd", PassThrough),
-    msvc_flag!("Z7", PassThrough), // Add debug info to .obj files.
+    msvc_take_arg!("Yu", OsString, Concatenated, PchUse),
+    msvc_flag!("Z7", DebugInfoInObject), // Add debug info to .obj files.
     msvc_take_arg!("ZH:", OsString, Concatenated, PassThroughWithSuffix),
     msvc_flag!("ZI", DebugInfo), // Implies /FC, which puts absolute paths in error messages -> TooHardFlag?
     msvc_flag!("ZW", PassThrough),
@@ -517,6 +887,7 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     msvc_take_arg!("clr:", OsString, Concatenated, PassThroughWithSuffix),
     msvc_take_arg!("constexpr:", OsString, Concatenated, PassThroughWithSuffix),
     msvc_flag!("d1nodatetime", PassThrough),
+    msvc_take_arg!("d1trimfile:", OsString, Concatenated, PassThroughWithSuffix),
     msvc_flag!("d20bforceinline", PassThrough),
     msvc_take_arg!("deps", PathBuf, Concatenated, DepFile),
     msvc_take_arg!("diagnostics:", OsString, Concatenated, PassThroughWithSuffix),
@@ -585,6 +956,7 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     msvc_flag!("openmp-", PassThrough),
     msvc_take_arg!("openmp:", OsString, Concatenated, PassThroughWithSuffix),
     msvc_flag!("options:strict", PassThrough),
+    msvc_take_arg!("pathmap:", OsString, Concatenated, PassThroughWithSuffix),
     msvc_flag!("permissive", PassThrough),
     msvc_flag!("permissive-", PassThrough),
     msvc_flag!("presetPadding", PassThrough),
@@ -626,8 +998,6 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     msvc_take_arg!("x", OsString, CanBeSeparated, ClangLanguage),
     take_arg!("@", PathBuf, Concatenated, TooHardPath),
 ]);
-
-// TODO: what to do with precompiled header flags? eg: /Yc, /YI, /Yu
 
 /// Options from `CL` are prepended and options from `_CL_` are appended.
 /// The first `#` in each token stands for `=`.
@@ -692,6 +1062,10 @@ pub fn parse_arguments(
     let mut compilation_flag = OsString::new();
     let mut debug_info = false;
     let mut pdb = None;
+    let mut pch_file = None;
+    let mut pch_create = false;
+    let mut pch_use = false;
+    let mut pch_disable = false;
     let mut depfile = None;
     let mut too_hard_for_preprocessor_cache_mode = None;
     let mut show_includes = false;
@@ -741,7 +1115,13 @@ pub fn parse_arguments(
                 too_hard_for_preprocessor_cache_mode = Some(arg.to_os_string());
             }
             Some(ProgramDatabase(p)) => pdb = Some(p.clone()),
+            // The last one counts.
             Some(DebugInfo) => debug_info = true,
+            Some(DebugInfoInObject) => debug_info = false,
+            Some(PchFile(p)) => pch_file = Some(p.clone()),
+            Some(PchCreate(_)) => pch_create = true,
+            Some(PchUse(_)) => pch_use = true,
+            Some(PchDisable) => pch_disable = true,
             Some(PreprocessorArgument(_))
             | Some(PreprocessorArgumentPath(_))
             | Some(ExtraHashFile(_))
@@ -806,12 +1186,17 @@ pub fn parse_arguments(
                         .iter_os_strings(),
                 ),
             Some(ProgramDatabase(_))
+            | Some(PchFile(_))
+            | Some(PchCreate(_))
+            | Some(PchUse(_))
+            | Some(PchDisable)
             | Some(ClangProfileGenerate(_))
             | Some(ClangProfileUse(_))
             | Some(ClangModuleFile(_))
             | Some(ClangModuleOutput(_))
             | Some(ClangLanguage(_))
             | Some(DebugInfo)
+            | Some(DebugInfoInObject)
             | Some(PassThrough)
             | Some(PassThroughWithPath(_))
             | Some(PassThroughWithSuffix(_)) => common_args.extend(
@@ -1093,6 +1478,37 @@ pub fn parse_arguments(
             },
         );
     }
+    let analyze: Vec<_> = common_args
+        .iter()
+        .filter_map(|arg| {
+            arg.to_str()?
+                .trim_start_matches(['-', '/'])
+                .strip_prefix("analyze")
+        })
+        .collect();
+    let is_analyzed = !is_clang && analyze.last().is_some_and(|option| *option != "-");
+    if is_analyzed {
+        // The report goes to another file, or there is no object.
+        if analyze.iter().any(|option| {
+            option.starts_with(":log")
+                || option.starts_with(":only")
+                || (option.starts_with(":autolog") && *option != ":autolog-")
+        }) {
+            cannot_cache!("-analyze");
+        }
+        if !analyze.contains(&":autolog-")
+            && let Some(obj) = outputs.get("obj")
+        {
+            let path = obj.path.with_extension("nativecodeanalysis.xml");
+            outputs.insert(
+                "analysis",
+                ArtifactDescriptor {
+                    path,
+                    optional: true,
+                },
+            );
+        }
+    }
     // -Fd is not taken into account unless -Zi or -ZI are given
     // Clang is currently unable to generate PDB files
     if debug_info && !is_clang {
@@ -1131,6 +1547,50 @@ pub fn parse_arguments(
         };
     }
 
+    let mut msvc_pch = None;
+    if pch_create || pch_use {
+        let flag = if pch_create { "-Yc" } else { "-Yu" };
+        // The default name depends on the compiler version and the project.
+        let path = pch_file.map(|path| {
+            // cl.exe takes `/Fp:name` too.
+            let name = path.as_os_str().to_string_lossy();
+            PathBuf::from(name.strip_prefix(':').unwrap_or(&name))
+        });
+        match path.filter(|path| !path.to_string_lossy().ends_with(['\\', '/'])) {
+            Some(mut path)
+                if pch_create != pch_use
+                    && !pch_disable
+                    // It checks the modification times of the headers.
+                    && !is_clang
+                    // All that share a precompiled header have to share the pdb too.
+                    && !debug_info
+                    // This makes another file next to the precompiled header.
+                    && !is_analyzed
+                    && language.needs_c_preprocessing()
+                    && !path.as_os_str().is_empty() =>
+            {
+                if path.extension().is_none() {
+                    path.set_extension("pch");
+                }
+                msvc_pch = Some(cwd.join(&path));
+                if pch_create {
+                    outputs.insert(
+                        "pch",
+                        ArtifactDescriptor {
+                            path,
+                            optional: false,
+                        },
+                    );
+                } else {
+                    extra_hash_files.push(cwd.join(path));
+                }
+            }
+            _ => cannot_cache!(flag),
+        }
+    } else if pch_file.is_some() {
+        cannot_cache!("-Fp");
+    }
+
     CompilerArguments::Ok(ParsedArguments {
         input: input.into(),
         double_dash_input,
@@ -1148,6 +1608,7 @@ pub fn parse_arguments(
         uses_external_assembler: false,
         msvc_show_includes: show_includes,
         msvc_explicit_language: explicit_language.is_some(),
+        msvc_pch,
         profile_generate,
         // FIXME: implement color_mode for msvc.
         color_mode: ColorMode::Auto,
@@ -1209,18 +1670,39 @@ fn msvc_input_arg(parsed_args: &ParsedArguments, input: &OsStr) -> OsString {
     arg
 }
 
-#[allow(clippy::too_many_arguments)]
-fn preprocess_cmd<T>(
-    cmd: &mut T,
+/// A response file cl.exe and clang-cl read `arguments` back from unchanged, if any. Both want
+/// an option and its value on one line, and cl.exe needs UTF-16 for what its code page lacks.
+fn response_file_contents(arguments: &[OsString]) -> Option<Vec<u8>> {
+    let mut contents = String::from("\u{feff}");
+    for arg in arguments {
+        let arg = arg.to_str()?;
+        if arg.starts_with('@') || arg.contains(['\r', '\n']) {
+            return None;
+        }
+        contents.push('"');
+        // Only the backslashes in front of a quote are escaped.
+        let mut backslashes = 0;
+        for c in arg.chars() {
+            if c == '"' {
+                contents.extend(std::iter::repeat_n('\\', backslashes + 1));
+            }
+            backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+            contents.push(c);
+        }
+        contents.extend(std::iter::repeat_n('\\', backslashes));
+        contents.push_str("\" ");
+    }
+    Some(contents.encode_utf16().flat_map(u16::to_le_bytes).collect())
+}
+
+fn preprocess_args(
     parsed_args: &ParsedArguments,
-    cwd: &Path,
     may_dist: bool,
     rewrite_includes_only: bool,
     preprocessor_cache_mode: bool,
     is_clang: bool,
-) where
-    T: RunCommand,
-{
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![];
     // When performing distributed compilation, line number info is important for error
     // reporting and to not cause spurious compilation failure (e.g. no exceptions build
     // fails due to exceptions transitively included in the stdlib).
@@ -1229,41 +1711,41 @@ fn preprocess_cmd<T>(
     // Otherwise, use -EP to maximize cache hits (because no absolute file paths are
     // emitted) and improve performance.
     if may_dist || parsed_args.profile_generate || preprocessor_cache_mode {
-        cmd.arg("-E");
+        args.push("-E".into());
     } else {
-        cmd.arg("-EP");
+        args.push("-EP".into());
     }
 
-    cmd.arg("-nologo")
-        .args(&parsed_args.preprocessor_args)
-        .args(&parsed_args.dependency_args)
-        .args(&parsed_args.common_args)
-        .current_dir(cwd);
+    args.push("-nologo".into());
+    args.extend_from_slice(&parsed_args.preprocessor_args);
+    args.extend_from_slice(&parsed_args.dependency_args);
+    args.extend_from_slice(&parsed_args.common_args);
 
     if is_clang {
         if parsed_args.depfile.is_some() && !parsed_args.msvc_show_includes {
-            cmd.arg("-showIncludes");
+            args.push("-showIncludes".into());
         }
     } else {
         // cl.exe can product the dep list itself, in a JSON format that some tools will be expecting.
         if let Some(ref depfile) = parsed_args.depfile {
-            cmd.arg("/sourceDependencies");
-            cmd.arg(depfile);
+            args.push("/sourceDependencies".into());
+            args.push(depfile.into());
         }
         // Windows SDK generates C4668 during preprocessing, but compiles fine.
         // Read for more info: https://github.com/mozilla/sccache/issues/1725
         // And here: https://github.com/mozilla/sccache/issues/2250
-        cmd.arg("/WX-");
+        args.push("/WX-".into());
     }
 
     if rewrite_includes_only && is_clang {
-        cmd.arg("-clang:-frewrite-includes");
+        args.push("-clang:-frewrite-includes".into());
     }
 
     if parsed_args.double_dash_input {
-        cmd.arg("--");
+        args.push("--".into());
     }
-    cmd.arg(msvc_input_arg(parsed_args, parsed_args.input.as_os_str()));
+    args.push(msvc_input_arg(parsed_args, parsed_args.input.as_os_str()));
+    args
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1282,18 +1764,24 @@ pub async fn preprocess<T>(
 where
     T: CommandCreatorSync,
 {
-    let mut cmd = creator
-        .clone()
-        .new_command_with_env(executable, without_cl_env_vars(env_vars));
-    preprocess_cmd(
-        &mut cmd,
+    let args = preprocess_args(
         parsed_args,
-        cwd,
         may_dist,
         rewrite_includes_only,
         preprocessor_cache_mode,
         is_clang,
     );
+    // The response file lives until the preprocessor has run.
+    let (args, _response_file) = arguments_for_spawn_with(
+        executable,
+        &args,
+        COMMAND_LINE_LIMIT,
+        response_file_contents,
+    )?;
+    let mut cmd = creator
+        .clone()
+        .new_command_with_env(executable, without_cl_env_vars(env_vars));
+    cmd.args(&args).current_dir(cwd);
 
     if log_enabled!(Debug) {
         debug!("preprocess: {:?}", cmd);
@@ -1427,6 +1915,10 @@ fn generate_compile_commands(
     let dist_command = None;
     #[cfg(feature = "dist-client")]
     let dist_command = (|| {
+        // The build server neither has nor returns a precompiled header.
+        if parsed_args.msvc_pch.is_some() {
+            return None;
+        }
         // http://releases.llvm.org/6.0.0/tools/clang/docs/UsersManual.html#clang-cl
         // TODO: Use /T... for language?
         let mut fo = String::from("-Fo");
@@ -1744,9 +2236,29 @@ mod test {
     use crate::server;
     use crate::test::mock_storage::MockStorage;
     use crate::test::utils::*;
+    use test_case::test_case;
 
     fn parse_arguments(arguments: Vec<OsString>) -> CompilerArguments<ParsedArguments> {
         super::parse_arguments(&arguments, &std::env::current_dir().unwrap(), false)
+    }
+
+    fn preprocess_cmd(
+        cmd: &mut MockCommand,
+        parsed_args: &ParsedArguments,
+        cwd: &Path,
+        may_dist: bool,
+        rewrite_includes_only: bool,
+        preprocessor_cache_mode: bool,
+        is_clang: bool,
+    ) {
+        cmd.args(&preprocess_args(
+            parsed_args,
+            may_dist,
+            rewrite_includes_only,
+            preprocessor_cache_mode,
+            is_clang,
+        ))
+        .current_dir(cwd);
     }
 
     fn parse_arguments_clang(arguments: Vec<OsString>) -> CompilerArguments<ParsedArguments> {
@@ -1837,6 +2349,7 @@ mod test {
             includes_prefix: String::new(),
             is_clang: false,
             version: None,
+            has_source_dependencies: true,
         };
         let cwd = std::env::current_dir().unwrap();
         let args = ovec!["-c", "foo.c", "-Fofoo.obj"];
@@ -1874,6 +2387,7 @@ mod test {
             includes_prefix: String::new(),
             is_clang: false,
             version: None,
+            has_source_dependencies: true,
         };
         let cwd = std::env::current_dir().unwrap();
         let args = ovec!["-c", "foo.c", "-Fofoo.obj"];
@@ -3162,6 +3676,26 @@ mod test {
         );
     }
 
+    /// They change the paths in the debug information, which the preprocessor does not
+    /// show, so the key needs them.
+    #[test]
+    fn test_parse_arguments_path_mapping() {
+        let flags = ovec![
+            "/experimental:deterministic",
+            r"/pathmap:C:\checkout=X:\src",
+            r"-pathmap:C:\other=X:\other",
+            r"/d1trimfile:C:\checkout\",
+            r"-d1trimfile:C:\other\"
+        ];
+        let mut args = ovec!["-c", "foo.c", "-Fofoo.obj"];
+        args.extend_from_slice(&flags);
+        let CompilerArguments::Ok(parsed) = parse_arguments(args) else {
+            panic!("not cacheable")
+        };
+        assert_eq!(parsed.common_args, flags);
+        assert!(parsed.preprocessor_args.is_empty());
+    }
+
     #[test]
     fn test_parse_arguments_passthrough_additional() {
         let args = ovec![
@@ -3349,6 +3883,293 @@ mod test {
     }
 
     #[test]
+    fn test_include_paths() {
+        let include_paths = |args: &[&str], env_vars: &[(&str, &str)]| {
+            let mut arguments = ovec!["-c", "-Foa.obj", "a.cpp"];
+            arguments.extend(args.iter().map(OsString::from));
+            let CompilerArguments::Ok(parsed) = parse_arguments_clang(arguments) else {
+                panic!("not cacheable: {args:?}");
+            };
+            let env_vars: Vec<_> = env_vars
+                .iter()
+                .map(|(name, value)| (name.into(), value.into()))
+                .collect();
+            let msvc = Msvc {
+                includes_prefix: String::new(),
+                is_clang: true,
+                version: None,
+                has_source_dependencies: false,
+            };
+            msvc.include_paths(&parsed, &env_vars)
+        };
+        let paths = ["a", "b", "c.h", "d"].map(PathBuf::from);
+        let args = ["-Ia", "/I", "b", "-FIc.h", "/external:Id"];
+        assert_eq!(include_paths(&args, &[]), paths);
+        for args in [
+            &["-imsvc", "dir"][..],
+            &["/winsysroot", "dir"],
+            &["/winsysrootdir"],
+            &["/clang:-Idir"],
+            &["/clang:-isystem", "/clang:dir"],
+            &["/clang:-isystemdir"],
+            &["/clang:-idirafterdir"],
+            &["/clang:-iquotedir"],
+            &["-Xclang", "-include", "-Xclang", "dir"],
+            &["-Xclang", "-ivfsoverlay", "-Xclang", "dir"],
+            &["/clang:-imacros", "/clang:dir"],
+            &["/clang:--include-directory=dir"],
+            &["/clang:--include-directory", "/clang:dir"],
+            &["-resource-dir=dir"],
+            &["-vctoolsdirdir"],
+            &["-winsdkdirdir"],
+            &["--sysroot=dir"],
+        ] {
+            assert_eq!(include_paths(args, &[]), [Path::new("dir")], "{args:?}");
+        }
+        let env_vars = [
+            ("INCLUDE", r"C:\a;;b"),
+            ("EXTERNAL_INCLUDE", "c"),
+            ("LIB", "d"),
+        ];
+        let paths = [r"C:\a", "b", "c"].map(PathBuf::from);
+        assert_eq!(include_paths(&[], &env_vars), paths);
+        assert_eq!(
+            include_paths(&["-external:env:LIB"], &env_vars[2..]),
+            ["d"].map(PathBuf::from)
+        );
+
+        // An absolute path looks like a flag on Linux.
+        let args = ["/clang:--include-directory", "/clang:/dir"];
+        assert_eq!(include_paths(&args, &[]), [Path::new("/dir")]);
+
+        let dirs = std::env::join_paths(["a", "b"]).unwrap();
+        for name in ["CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH"] {
+            let env_vars = [(name, dirs.to_str().unwrap())];
+            let paths = ["a", "b"].map(PathBuf::from);
+            assert_eq!(include_paths(&[], &env_vars), paths, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_depend_mode_arg() {
+        let depend_mode_arg = |has_source_dependencies, value: &str, extra: &[&str]| {
+            let msvc = Msvc {
+                includes_prefix: String::new(),
+                is_clang: false,
+                version: None,
+                has_source_dependencies,
+            };
+            let mut args = ovec!["-c", "a.cpp", "-Foout/a.obj"];
+            args.extend(extra.iter().map(OsString::from));
+            let CompilerArguments::Ok(parsed) = parse_arguments(args) else {
+                panic!("not cacheable: {extra:?}");
+            };
+            let env_vars = [("SCCACHE_DEPEND".into(), value.into())];
+            msvc.depend_mode_arg(&parsed, &env_vars, Path::new("cwd"))
+        };
+        assert_eq!(
+            depend_mode_arg(true, "1", &["-DA"]),
+            Some((
+                "-sourceDependenciesout/a.obj.sccache".into(),
+                "out/a.obj.sccache".into()
+            ))
+        );
+        assert_eq!(
+            depend_mode_arg(false, "1", &["-DA"]),
+            Some(("-showIncludes".into(), "out/a.obj.sccache".into()))
+        );
+        assert_eq!(depend_mode_arg(true, "0", &[]), None);
+        let long_path = format!("-Fo{}.obj", "a".repeat(250));
+        for extra in [
+            &["-DNOW=__TIME__"][..],
+            &["/sourceDependencies", "a.json"],
+            &["/clr"],
+            &["-clr:pure"],
+            &["/ZW"],
+            &[&long_path],
+        ] {
+            assert_eq!(depend_mode_arg(true, "1", extra), None, "{extra:?}");
+        }
+    }
+
+    #[test_case(true, 0 ; "asked for")]
+    #[test_case(false, 0 ; "not asked for")]
+    #[test_case(false, 2 ; "failed")]
+    fn test_show_includes_command(is_shown: bool, status: ExitStatusValue) {
+        let f = TestFixture::new();
+        let creator = new_creator();
+        let stdout = "a.cpp\nNote: including file: b.h\na.cpp(1): warning\n";
+        next_command(
+            &creator,
+            Ok(MockChild::new(exit_status(status), stdout, "")),
+        );
+        let runtime = single_threaded_runtime();
+        let storage = std::sync::Arc::new(MockStorage::new(None, false));
+        let service = server::SccacheService::mock_with_storage(storage, runtime.handle().clone());
+        let command = ShowIncludesCommand {
+            command: SingleCompileCommand {
+                executable: f.bins[0].clone(),
+                arguments: vec![],
+                env_vars: vec![],
+                cwd: f.tempdir.path().to_owned(),
+                share_jobserver: false,
+            },
+            includes_prefix: "Note: including file: ".to_owned(),
+            report: f.tempdir.path().join("a.obj.sccache"),
+            is_shown,
+        };
+        let output = match command.execute(&service, &creator).wait() {
+            Ok(output) => output,
+            Err(e) => e.downcast::<ProcessError>().unwrap().0,
+        };
+        let hidden = "a.cpp\na.cpp(1): warning\n";
+        let expected = if is_shown { stdout } else { hidden };
+        assert_eq!(output.stdout, expected.as_bytes());
+        let report = fs::read(&command.report).ok();
+        assert_eq!(report, (status == 0).then(|| stdout.into()));
+    }
+
+    #[test]
+    fn test_shown_includes() {
+        let includes = |stdout: &[u8]| shown_includes(stdout, "Note: including file: ");
+        let stdout =
+            b"a.cpp\r\nNote: including file: C:\\b.h\r\nNote: including file:  C:\\c d.h\r\n\
+            a.cpp(3): warning C4189: 'i'\r\n";
+        assert_eq!(
+            includes(stdout).unwrap(),
+            ["C:\\b.h", "C:\\c d.h"].map(PathBuf::from)
+        );
+        assert!(includes(b"a.cpp\r\n").unwrap().is_empty());
+        assert!(includes(b"a.cpp\r\nHinweis: Einlesen der Datei: C:\\b.h\r\n").is_err());
+        assert!(includes(b"a.cpp\r\nNote: including file: C:\\a.tlh\r\n").is_err());
+    }
+
+    #[test]
+    fn test_has_time_macro_in_pch() {
+        let dir = tempfile::tempdir().unwrap();
+        let pch = dir.path().join("a.pch");
+        let predefined = "__DATE__ __TIME__ __TIMESTAMP__ ";
+        // Twice, as the answers are remembered.
+        for (macros, expected) in [("#define A 1", false), ("#define A __TIME__", true)].repeat(2) {
+            fs::write(&pch, format!("{predefined}{macros}")).unwrap();
+            for _ in 0..2 {
+                assert_eq!(has_time_macro_in_pch(&pch).unwrap(), expected, "{macros}");
+            }
+        }
+        // Without the predefined macros, it cannot be known.
+        for contents in ["#define A 1", "__DATE__ __TIMESTAMP__ #define A 1"] {
+            fs::write(&pch, contents).unwrap();
+            assert!(has_time_macro_in_pch(&pch).unwrap(), "{contents}");
+        }
+    }
+
+    #[test]
+    fn test_included_files() {
+        let files = |data: Value| {
+            let report = json!({ "Version": "1.2", "Data": data }).to_string();
+            included_files(report.as_bytes(), None)
+        };
+        assert_eq!(
+            files(json!({
+                "Source": "a.cpp",
+                "ProvidedModule": "",
+                "Includes": ["b.h", "\u{e9}.h"],
+                "ImportedModules": []
+            }))
+            .unwrap(),
+            ["b.h", "\u{e9}.h"].map(PathBuf::from)
+        );
+        for unsupported in [
+            json!({ "Includes": [], "ImportedModules": [{ "Name": "std" }] }),
+            json!({ "Includes": [], "PCH": "a.pch" }),
+            json!({ "Includes": ["a.TLH"] }),
+            json!({}),
+        ] {
+            assert!(files(unsupported.clone()).is_err(), "{unsupported}");
+        }
+    }
+
+    #[test]
+    fn test_included_files_with_a_pch() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b] = ["a.pch", "b.pch"].map(|name| dir.path().join(name));
+        for pch in [&a, &b] {
+            std::fs::write(pch, "").unwrap();
+        }
+        let report = json!({ "Data": { "Includes": ["a.h"], "PCH": a } }).to_string();
+        let files = |used_pch| included_files(report.as_bytes(), used_pch);
+        assert_eq!(files(Some(&a)).unwrap(), [Path::new("a.h")]);
+        assert!(files(Some(&b)).is_err());
+        assert!(files(None).is_err());
+    }
+
+    #[test]
+    fn test_parse_arguments_pch() {
+        let cwd = std::env::current_dir().unwrap();
+        for (fp, name) in [
+            ("-Fpout/a.pch", "out/a.pch"),
+            // cl.exe adds the extension, and takes a colon.
+            ("/Fpout/a", "out/a.pch"),
+            ("-Fp:a.pch", "a.pch"),
+        ] {
+            let parse = |flag: &str| {
+                let args = ovec!["-c", "-Z7", flag, fp, "-Foa.obj", "a.cpp"];
+                let CompilerArguments::Ok(parsed) = parse_arguments(args) else {
+                    panic!("not cacheable: {flag} {fp}");
+                };
+                assert_eq!(parsed.msvc_pch, Some(cwd.join(name)));
+                assert_eq!(parsed.common_args, ovec!["-Z7", flag, fp]);
+                parsed
+            };
+            let create = parse("-Ycpch.h");
+            assert_eq!(create.outputs["pch"].path, Path::new(name));
+            assert!(create.extra_hash_files.is_empty());
+            let using = parse("/Yupch.h");
+            assert!(!using.outputs.contains_key("pch"));
+            assert_eq!(using.extra_hash_files, [cwd.join(name)]);
+        }
+    }
+
+    #[test_case(&["-Yupch.h"], "-Yu" ; "the default name")]
+    #[test_case(&["-Yupch.h", "-Fpout/"], "-Yu" ; "the default name in a directory")]
+    #[test_case(&["-Yupch.h", "-Fpa.pch", "-Ycpch.h"], "-Yc" ; "both flags")]
+    #[test_case(&["-Yupch.h", "-Fpa.pch", "/Y-"], "-Yu" ; "turned off")]
+    #[test_case(&["-Yupch.h", "-Fpa.pch", "-Zi", "-Fda.pdb"], "-Yu" ; "a pdb")]
+    #[test_case(&["-Yupch.h", "-Fpa.pch", "/analyze:WX-"], "-Yu" ; "code analysis")]
+    fn test_parse_arguments_pch_unsupported(args: &[&str], why: &'static str) {
+        let mut all = ovec!["-c", "-Foa.obj", "a.cpp"];
+        all.extend(args.iter().map(OsString::from));
+        assert_eq!(
+            parse_arguments(all),
+            CompilerArguments::CannotCache(why, None)
+        );
+    }
+
+    #[test]
+    fn test_pch_needs_depend_mode() {
+        let msvc = Msvc {
+            includes_prefix: String::new(),
+            is_clang: false,
+            version: None,
+            has_source_dependencies: true,
+        };
+        let cwd = std::env::current_dir().unwrap();
+        let args = ovec!["-c", "-Ycpch.h", "-Fpa.pch", "-Foa.obj", "a.cpp"];
+        let on = [("SCCACHE_DEPEND".into(), "1".into())];
+        let parsed = CCompilerImpl::parse_arguments(&msvc, &args, &cwd, &on);
+        assert!(matches!(parsed, CompilerArguments::Ok(_)));
+        assert_eq!(
+            CCompilerImpl::parse_arguments(&msvc, &args, &cwd, &[]),
+            CompilerArguments::CannotCache("precompiled header without depend mode", None)
+        );
+        let args = ovec!["-c", "-Yupch.h", "-Fpmissing.pch", "-Foa.obj", "a.cpp"];
+        assert_eq!(
+            CCompilerImpl::parse_arguments(&msvc, &args, &cwd, &on),
+            CompilerArguments::CannotCache("missing precompiled header", None)
+        );
+    }
+
+    #[test]
     fn test_parse_arguments_cxx20_modules_unsupported() {
         // C++20 modules are not yet supported in MSVC mode
 
@@ -3479,6 +4300,100 @@ mod test {
         assert!(preprocessor_args.is_empty());
         assert!(common_args.is_empty());
         assert!(!msvc_show_includes);
+    }
+
+    #[test]
+    fn test_response_file_contents() {
+        let args = ovec![
+            "/I",
+            r"C:\with space\",
+            r#"/DA="b\\c""#,
+            r#"/DD=e\""#,
+            "",
+            "tab\tand/slash",
+            "/Iкаталог"
+        ];
+        let contents = response_file_contents(&args).unwrap();
+        let mut contents = contents.as_slice();
+        let contents = read_text(&mut contents, false).unwrap();
+        assert!(contents.starts_with(r#""/I" "C:\with space\\" "/DA=\"b\\c\"" "/DD=e\\\"" "" "#));
+        let read_back: Vec<_> = SplitMsvcResponseFileArgs::from(&contents)
+            .map(OsString::from)
+            .collect();
+        assert_eq!(read_back, args);
+
+        // An option ends at the end of the line, and clang-cl expands a nested `@file`.
+        assert!(response_file_contents(&["/DA=b\nc".into()]).is_none());
+        assert!(response_file_contents(&["/I".into(), "@dir".into()]).is_none());
+    }
+
+    /// Both commands get the same arguments as without the limit of the platform.
+    #[test]
+    fn test_long_command_line() {
+        let mut args = ovec!["-c", "foo.c", "-Fofoo.obj"];
+        args.extend((0..3000).map(|i| format!("-Imissing/{i:05}").into()));
+        let CompilerArguments::Ok(parsed_args) = parse_arguments(args) else {
+            panic!("not cacheable")
+        };
+        let f = TestFixture::new();
+        let (executable, cwd) = (&f.bins[0], f.tempdir.path());
+        // The arguments in `CL` are among the parsed ones already.
+        let env_vars = [("CL", "/DA"), ("INCLUDE", "inc")].map(|(k, v)| (k.into(), v.into()));
+        let creator = new_creator();
+        let next_command_gets = |expected: Vec<OsString>| {
+            creator.lock().unwrap().next_command_inspects(move |cmd| {
+                assert_eq!(cmd.env, [("INCLUDE".into(), "inc".into())]);
+                if cfg!(windows) {
+                    let [arg] = &*cmd.args else {
+                        panic!("{} arguments", cmd.args.len())
+                    };
+                    let mut file = File::open(arg.to_str().unwrap().strip_prefix('@').unwrap())?;
+                    let contents = read_text(&mut file, false)?;
+                    let args = SplitMsvcResponseFileArgs::from(&contents).map(OsString::from);
+                    assert!(args.eq(expected.iter().cloned()));
+                } else {
+                    assert_eq!(cmd.args, expected);
+                }
+                Ok(MockChild::new(exit_status(0), "", ""))
+            });
+        };
+
+        next_command_gets(preprocess_args(&parsed_args, false, false, false, false));
+        preprocess(
+            &creator,
+            executable,
+            &parsed_args,
+            cwd,
+            &env_vars,
+            false,
+            "",
+            false,
+            false,
+            false,
+        )
+        .wait()
+        .unwrap();
+
+        let transformer = &mut dist::PathTransformer::new();
+        let (command, ..) =
+            generate_compile_commands(transformer, executable, &parsed_args, cwd, &env_vars)
+                .unwrap();
+        next_command_gets(command.arguments);
+        let msvc = Msvc {
+            includes_prefix: String::new(),
+            is_clang: false,
+            version: None,
+            has_source_dependencies: true,
+        };
+        let (command, ..) = msvc
+            .generate_compile_commands(transformer, executable, &parsed_args, cwd, &env_vars, false)
+            .unwrap();
+        assert_eq!(command.get_cwd(), cwd);
+        assert_eq!(command.get_env_vars(), [("INCLUDE".into(), "inc".into())]);
+        let runtime = single_threaded_runtime();
+        let storage = std::sync::Arc::new(MockStorage::new(None, false));
+        let service = server::SccacheService::mock_with_storage(storage, runtime.handle().clone());
+        command.execute(&service, &creator).wait().unwrap();
     }
 
     #[test]
@@ -3796,6 +4711,51 @@ mod test {
     }
 
     #[test]
+    fn test_the_last_debug_information_format_counts() {
+        for (args, has_pdb) in [
+            (["-Zi", "-Z7"], false),
+            (["-ZI", "-Z7"], false),
+            (["-Z7", "-Zi"], true),
+        ] {
+            let mut arguments = ovec!["-c", "foo.c", "-Fdfoo.pdb", "-Fofoo.obj"];
+            arguments.extend(args.map(OsString::from));
+            let CompilerArguments::Ok(parsed) = parse_arguments(arguments) else {
+                panic!("not cacheable: {args:?}");
+            };
+            assert_eq!(parsed.outputs.contains_key("pdb"), has_pdb, "{args:?}");
+            assert_eq!(parsed.common_args[1..], args.map(OsString::from));
+        }
+    }
+
+    #[test]
+    fn test_analysis_report() {
+        let report = |extra: &[&str]| {
+            let mut args = ovec!["-c", "foo.c", "-Foout/foo.obj"];
+            args.extend(extra.iter().map(OsString::from));
+            match parse_arguments(args) {
+                CompilerArguments::Ok(parsed) => {
+                    Some(parsed.outputs.get("analysis").map(|a| a.path.clone()))
+                }
+                _ => None,
+            }
+        };
+        let path = PathBuf::from("out/foo.nativecodeanalysis.xml");
+        for (extra, expected) in [
+            (&["/analyze"][..], Some(Some(path.clone()))),
+            (&["-analyze:WX-"], Some(Some(path.clone()))),
+            (&["/analyze-", "/analyze"], Some(Some(path))),
+            (&[], Some(None)),
+            (&["/analyze", "/analyze-"], Some(None)),
+            (&["/analyze", "/analyze:autolog-"], Some(None)),
+            (&["/analyze", "/analyze:logfoo.xml"], None),
+            (&["/analyze:autolog"], None),
+            (&["/analyze:only"], None),
+        ] {
+            assert_eq!(report(extra), expected, "{extra:?}");
+        }
+    }
+
+    #[test]
     fn test_parse_arguments_pdb_directory() {
         // A trailing separator makes cl.exe write a shared vc<NNN>.pdb in that
         // directory, which cannot be cached as part of this compilation.
@@ -3844,6 +4804,60 @@ mod test {
         );
         let expected_args = ovec!["-E", "-nologo", "-clang:-frewrite-includes", "--", "foo.c"];
         assert_eq!(cmd.args, expected_args);
+    }
+
+    #[test]
+    fn test_preprocess_with_a_depfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let preprocess_with = |arg: &str, is_clang, expected: Vec<OsString>| {
+            let args = ovec!["-c", "foo.c", "-Fofoo.obj", arg];
+            let CompilerArguments::Ok(parsed_args) =
+                super::parse_arguments(&args, dir.path(), is_clang)
+            else {
+                panic!("not cacheable: {arg}")
+            };
+            let creator = new_creator();
+            creator.lock().unwrap().next_command_inspects(move |cmd| {
+                assert_eq!(cmd.args, expected);
+                let includes = "Note: including file: a.h\n";
+                Ok(MockChild::new(exit_status(0), "int foo;", includes))
+            });
+            let prefix = "Note: including file: ";
+            preprocess(
+                &creator,
+                Path::new("cl"),
+                &parsed_args,
+                dir.path(),
+                &[],
+                false,
+                prefix,
+                false,
+                false,
+                is_clang,
+            )
+            .wait()
+            .unwrap()
+        };
+
+        let expected = ovec![
+            "-EP",
+            "-nologo",
+            "/sourceDependencies",
+            "foo.json",
+            "/WX-",
+            "foo.c"
+        ];
+        let output = preprocess_with("-sourceDependenciesfoo.json", false, expected);
+        assert_eq!(output.stdout, b"int foo;");
+
+        // clang-cl cannot write it itself.
+        let expected = ovec!["-EP", "-nologo", "-showIncludes", "foo.c"];
+        let output = preprocess_with("-depsfoo.d", true, expected);
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("foo.d")).unwrap(),
+            "foo.obj: foo.c a.h \nfoo.c:\na.h:\n"
+        );
     }
 
     #[test]
@@ -3898,6 +4912,7 @@ mod test {
             uses_external_assembler: false,
             msvc_show_includes: false,
             msvc_explicit_language: false,
+            msvc_pch: None,
             profile_generate: false,
             color_mode: ColorMode::Auto,
             suppress_rewrite_includes_only: false,
@@ -4012,6 +5027,7 @@ mod test {
             includes_prefix: String::new(),
             is_clang: false,
             version: None,
+            has_source_dependencies: true,
         };
         let cwd = std::env::current_dir().unwrap();
         let args = ovec!["-c", "foo.c", "-Fofoo.obj"];
@@ -4075,6 +5091,7 @@ mod test {
             includes_prefix: String::new(),
             is_clang: false,
             version: None,
+            has_source_dependencies: true,
         };
         let cwd = std::env::current_dir().unwrap();
         let args = ovec!["-c", "foo.c", "-Fofoo.obj"];
@@ -4164,6 +5181,7 @@ mod test {
             uses_external_assembler: false,
             msvc_show_includes: false,
             msvc_explicit_language: false,
+            msvc_pch: None,
             profile_generate: false,
             color_mode: ColorMode::Auto,
             suppress_rewrite_includes_only: false,

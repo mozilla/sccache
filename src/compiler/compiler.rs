@@ -29,7 +29,7 @@ use crate::compiler::msvc::Msvc;
 use crate::compiler::nvcc::Nvcc;
 use crate::compiler::nvcc::NvccHostCompiler;
 use crate::compiler::nvhpc::Nvhpc;
-use crate::compiler::preprocessor_cache::{mangle_depfile, unmangle_depfile};
+use crate::compiler::preprocessor_cache::{mangle_depfile, unmangle_depfile, unmangle_stdout};
 use crate::compiler::ptxas::Ptxas;
 use crate::compiler::rust::{Rust, RustupProxy};
 use crate::compiler::tasking_vx::TaskingVX;
@@ -256,7 +256,7 @@ const DEFAULT_CACHE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long a cache lookup may take before the compilation runs locally
 /// instead, from `SCCACHE_CACHE_READ_TIMEOUT_SECS`.
-fn cache_read_timeout() -> Duration {
+pub(super) fn cache_read_timeout() -> Duration {
     static TIMEOUT: LazyLock<Duration> = LazyLock::new(|| {
         parse_cache_read_timeout(env::var("SCCACHE_CACHE_READ_TIMEOUT_SECS").ok().as_deref())
     });
@@ -618,7 +618,7 @@ where
             out_pretty,
             fmt_duration_as_secs(&start.elapsed())
         );
-        let (key, compilation, weak_toolchain_key, direct_cache_type) = match result {
+        let (key, deferred_key, compilation, weak_toolchain_key, direct_cache_type) = match result {
             Err(e) => {
                 return match e.downcast::<ProcessError>() {
                     Ok(ProcessError(output)) => {
@@ -630,12 +630,21 @@ where
             }
             Ok(HashResult {
                 key,
+                deferred_key,
                 compilation,
                 weak_toolchain_key,
                 direct_cache_type,
-            }) => (key, compilation, weak_toolchain_key, direct_cache_type),
+            }) => (
+                key,
+                deferred_key,
+                compilation,
+                weak_toolchain_key,
+                direct_cache_type,
+            ),
         };
-        debug!("[{}]: Hash key: {}", out_pretty, key);
+        if let Some(key) = &key {
+            debug!("[{}]: Hash key: {}", out_pretty, key);
+        }
         // If `ForceRecache` is enabled, we won't check the cache.
         let start = Instant::now();
         let cache_status = async {
@@ -643,8 +652,10 @@ where
                 Ok(Cache::None)
             } else if cache_control == CacheControl::ForceRecache {
                 Ok(Cache::Recache)
+            } else if let Some(key) = &key {
+                storage.get(key).await
             } else {
-                storage.get(&key).await
+                Ok(Cache::Miss)
             }
         };
 
@@ -676,7 +687,10 @@ where
                 );
                 let output = process::Output {
                     status: exit_status(0),
-                    stdout: compilation.cached_stdout(entry.get_stdout()),
+                    stdout: compilation.cached_stdout(unmangle_stdout(
+                        entry.get_stdout(),
+                        depfile_root.as_deref(),
+                    )?),
                     stderr: entry.get_stderr(),
                 };
 
@@ -776,6 +790,8 @@ where
                 #[cfg(feature = "dist-client")]
                 if may_dist
                     && !compilation.is_locally_preprocessed()
+                    // Always compiled locally.
+                    && deferred_key.is_none()
                     && cache_control == CacheControl::Default
                 {
                     // This compilation only had enough information to find and use a cache entry (or to
@@ -846,17 +862,48 @@ where
                         compiler_result,
                     ));
                 }
+                let ResolvedKey {
+                    key,
+                    included_files,
+                } = match deferred_key {
+                    None => ResolvedKey {
+                        key: key.context("the compile has no hash key")?,
+                        included_files: None,
+                    },
+                    Some(deferred_key) => match deferred_key.await {
+                        Ok(resolved) => {
+                            debug!("[{}]: Hash key: {}", out_pretty, resolved.key);
+                            resolved
+                        }
+                        Err(e) => {
+                            debug!(
+                                "[{}]: Compiled in {}, but not cacheable: {:#}",
+                                out_pretty,
+                                fmt_duration_as_secs(&duration_compilation),
+                                e
+                            );
+                            return Ok((
+                                CompileResult::NotCacheable(dist_type, duration_compilation),
+                                compiler_result,
+                            ));
+                        }
+                    },
+                };
                 debug!(
                     "[{}]: Compiled in {}, storing in cache",
                     out_pretty,
                     fmt_duration_as_secs(&duration_compilation)
                 );
                 let start_create_artifact = Instant::now();
+                let stdout = match &depfile_root {
+                    Some(root) => mangle_depfile(&compiler_result.stdout, root)?,
+                    None => Cow::Borrowed(&*compiler_result.stdout),
+                };
                 let mut entry = outputs_to_cache_entry(outputs, depfile_root, &pool)
                     .await
                     .context("failed to zip up compiler outputs")?;
 
-                entry.put_stdout(&compiler_result.stdout)?;
+                entry.put_stdout(&stdout)?;
                 entry.put_stderr(&compiler_result.stderr)?;
                 debug!(
                     "[{}]: Created cache artifact in {}",
@@ -869,6 +916,9 @@ where
                 // entry. We'll get the result back elsewhere.
                 let future = async move {
                     let start = Instant::now();
+                    if let Some((key, included_files)) = included_files {
+                        storage.put(&key, included_files).await?;
+                    }
                     match storage.put(&key, entry).await {
                         Ok(_) => {
                             debug!("[{}]: Stored in cache successfully!", out_pretty2);
@@ -1208,8 +1258,8 @@ where
         true
     }
 
-    /// The basedir the dependency file is relative to: stored in the cache
-    /// without it and restored with it, so another checkout can use it.
+    /// The basedir the dependency file and the output are relative to: stored in
+    /// the cache without it and restored with it, so another checkout can use them.
     fn depfile_root(&self) -> Option<&Path> {
         None
     }
@@ -1324,13 +1374,23 @@ async fn extract_outputs(
     Ok(true)
 }
 
+/// Where to store the result of a compile that had to run for its key to be known.
+pub struct ResolvedKey {
+    pub key: String,
+    /// The entry that leads the next compile to `key`, unless it is there already.
+    pub included_files: Option<(String, CacheWrite)>,
+}
+
 /// Result of generating a hash from a compiler command.
 pub struct HashResult<T>
 where
     T: CommandCreatorSync,
 {
-    /// The hash key of the inputs.
-    pub key: String,
+    /// The hash key of the inputs. `None` if it takes the compile to know it.
+    pub key: Option<String>,
+    /// The key to store the result under if it takes the compile to know that. To be
+    /// awaited once the compile has succeeded. An error if the result must not be cached.
+    pub deferred_key: Option<Pin<Box<dyn Future<Output = Result<ResolvedKey>> + Send>>>,
     /// An object to use for the actual compilation, if necessary.
     pub compilation: Box<dyn Compilation<T> + 'static>,
     /// A weak key that may be used to identify the toolchain
@@ -2074,6 +2134,8 @@ compiler_version=__CUDACC_VER_MAJOR__.__CUDACC_VER_MINOR__.__CUDACC_VER_BUILD__
 #elif defined(__NVCC__)
 compiler_id=nvcc
 compiler_version=__CUDACC_VER_MAJOR__.__CUDACC_VER_MINOR__.__CUDACC_VER_BUILD__
+#elif defined(_MSC_VER) && !defined(__clang__) && _MSC_VER >= 1927
+compiler_id=msvc-source-dependencies
 #elif defined(_MSC_VER) && !defined(__clang__)
 compiler_id=msvc
 #elif defined(_MSC_VER) && defined(_MT)
@@ -2197,7 +2259,7 @@ compiler_version=__VERSION__
                 .await
                 .map(|c| Box::new(c) as Box<dyn Compiler<T>>);
             }
-            "msvc" | "msvc-clang" => {
+            "msvc" | "msvc-source-dependencies" | "msvc-clang" => {
                 let is_clang = kind == "msvc-clang";
                 debug!("Found MSVC (is clang: {})", is_clang);
                 let prefix = msvc::detect_showincludes_prefix(
@@ -2215,6 +2277,7 @@ compiler_version=__VERSION__
                         includes_prefix: prefix,
                         is_clang,
                         version: version.clone(),
+                        has_source_dependencies: kind == "msvc-source-dependencies",
                     },
                     executable,
                     &pool,
@@ -2300,6 +2363,7 @@ mod test {
     use super::*;
     use crate::cache::disk::DiskCache;
     use crate::cache::{CacheMode, CacheRead};
+    use crate::compiler::preprocessor_cache::comparable_dir;
     use crate::config::PreprocessorCacheModeConfig;
     use crate::mock_command::*;
     use crate::test::mock_storage::MockStorage;
@@ -2744,6 +2808,59 @@ mod test {
             .unwrap()
             .0;
         assert_eq!(CompilerKind::C(CCompilerKind::Msvc), c.kind());
+    }
+
+    #[test_case("msvc", "-showIncludes"; "before 19.27")]
+    #[test_case("msvc-source-dependencies", "-sourceDependencies"; "since 19.27")]
+    fn test_detect_msvc_source_dependencies(compiler_id: &str, depend_mode_arg: &str) {
+        let creator = new_creator();
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle();
+        let f = TestFixture::new();
+        let cwd = f.tempdir.path();
+        let header = f.touch("test.h").unwrap();
+        std::fs::write(cwd.join("a.c"), "").unwrap();
+        let header = header.to_str().unwrap().trim_start_matches(r"\\?\");
+        for child in [
+            MockChild::new(exit_status(1), "", "unknown argument: '-vV'"),
+            MockChild::new(exit_status(0), format!("\ncompiler_id={compiler_id}\n"), ""),
+            MockChild::new(exit_status(0), "", format!("blah: {header}\r\n")),
+        ] {
+            next_command(&creator, Ok(child));
+        }
+        let (compiler, _) = detect_compiler(creator.clone(), &f.bins[0], cwd, &[], &[], pool, None)
+            .wait()
+            .unwrap();
+        assert_eq!(CompilerKind::C(CCompilerKind::Msvc), compiler.kind());
+
+        let env_vars = [("SCCACHE_DEPEND".into(), "1".into())];
+        let arguments = ovec!["-c", "a.c", "-Foa.obj"];
+        let mut hasher = match compiler.parse_arguments(&arguments, cwd, &env_vars) {
+            CompilerArguments::Ok(h) => h,
+            o => panic!("Bad result from parse_arguments: {:?}", o),
+        };
+        let (command, ..) = hasher
+            .generate_hash_key(
+                &creator,
+                cwd.to_owned(),
+                env_vars.to_vec(),
+                false,
+                pool,
+                false,
+                Arc::new(MockStorage::new(None, false)),
+                CacheControl::ForceNoCache,
+            )
+            .wait()
+            .unwrap()
+            .compilation
+            .generate_compile_commands(&mut dist::PathTransformer::new(), false)
+            .unwrap();
+        let args = command.get_arguments();
+        assert!(
+            args.iter()
+                .any(|arg| arg.to_string_lossy().starts_with(depend_mode_arg)),
+            "{args:?}"
+        );
     }
 
     #[test]
@@ -4139,6 +4256,192 @@ LLVM version: 6.0",
                 ))
                 .unwrap()
         }
+    }
+
+    /// The build server has no .pch. It must not start over to preprocess for it either.
+    #[test]
+    #[cfg(feature = "dist-client")]
+    fn test_msvc_pch_is_compiled_locally() {
+        let creator = new_creator();
+        let f = TestFixture::new();
+        let runtime = Runtime::new().unwrap();
+        let pool = runtime.handle().clone();
+        let storage = Arc::new(MockStorage::new(None, false));
+        let dist_client = test_dist::ErrorPutToolchainClient::new();
+        let service = server::SccacheService::mock_with_dist_client(
+            dist_client.clone(),
+            storage.clone(),
+            pool.clone(),
+        );
+        let msvc = Msvc {
+            includes_prefix: String::new(),
+            is_clang: false,
+            version: None,
+            has_source_dependencies: true,
+        };
+        let compiler = runtime
+            .block_on(CCompiler::new(msvc, f.bins[0].clone(), &pool))
+            .unwrap();
+        let cwd = f.tempdir.path().to_owned();
+        std::fs::write(cwd.join("a.c"), "").unwrap();
+        // Otherwise it could have changed during the compile.
+        let backdated = std::time::SystemTime::now() - Duration::from_secs(10);
+        filetime::set_file_mtime(cwd.join("a.c"), backdated.into()).unwrap();
+        let arguments = ovec!["-c", "a.c", "-Yca.h", "-Fpa.pch", "-Foa.obj"];
+        let env_vars = vec![("SCCACHE_DEPEND".into(), "1".into())];
+        let mut hasher = match compiler.parse_arguments(&arguments, &cwd, &env_vars) {
+            CompilerArguments::Ok(h) => h,
+            o => panic!("Bad result from parse_arguments: {:?}", o),
+        };
+        let dir = cwd.clone();
+        next_command_calls(&creator, move |_| {
+            std::fs::write(dir.join("a.obj"), "obj")?;
+            std::fs::write(dir.join("a.pch"), "pch")?;
+            let report = r#"{"Data": {"Includes": []}}"#;
+            std::fs::write(dir.join("a.obj.sccache"), report)?;
+            Ok(MockChild::new(exit_status(0), "", ""))
+        });
+        // Looks up the headers, and finds none.
+        storage.next_get(Ok(Cache::Miss));
+        let (result, _) = runtime
+            .block_on(hasher.get_cached_or_compile(
+                &service,
+                Some(dist_client),
+                creator,
+                storage,
+                arguments,
+                cwd,
+                env_vars,
+                CacheControl::Default,
+                pool,
+            ))
+            .unwrap();
+        assert!(
+            matches!(
+                result,
+                CompileResult::CacheMiss(MissType::Normal, DistType::NoDist, ..)
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// Two checkouts that share their results, and a compiler that only writes what
+    /// `cl.exe` would.
+    #[test_case(true ; "with source dependencies")]
+    #[test_case(false ; "with show includes")]
+    fn test_msvc_depend_mode_with_a_used_pch(has_source_dependencies: bool) {
+        let f = TestFixture::new();
+        let runtime = Runtime::new().unwrap();
+        let pool = runtime.handle().clone();
+        let [one, two] = ["one", "two"].map(|name| f.tempdir.path().join(name));
+        let storage = Arc::new(DiskCache::new(
+            f.tempdir.path().join("cache"),
+            u64::MAX,
+            &pool,
+            PreprocessorCacheModeConfig::default(),
+            CacheMode::ReadWrite,
+            [&one, &two].map(|dir| comparable_dir(dir).unwrap()).into(),
+        ));
+        let service = server::SccacheService::mock_with_storage(storage.clone(), pool.clone());
+        const PREFIX: &str = "Note: including file: ";
+        let msvc = Msvc {
+            includes_prefix: PREFIX.to_owned(),
+            is_clang: false,
+            version: None,
+            has_source_dependencies,
+        };
+        let compiler = runtime
+            .block_on(CCompiler::new(msvc, f.bins[0].clone(), &pool))
+            .unwrap();
+        let write = |path: PathBuf, contents: &str| {
+            std::fs::write(&path, contents).unwrap();
+            let backdated = std::time::SystemTime::now() - Duration::from_secs(10);
+            filetime::set_file_mtime(&path, backdated.into()).unwrap();
+        };
+        let predefined = "__DATE__ __TIME__ __TIMESTAMP__";
+        for dir in [&one, &two] {
+            std::fs::create_dir_all(dir.join("inc")).unwrap();
+            write(dir.join("a.c"), "#include <a.h>");
+            write(dir.join("inc/a.h"), "");
+            write(dir.join("a.pch"), predefined);
+        }
+
+        let compile = |dir: &Path, runs: Option<&'static str>| {
+            let creator = new_creator();
+            let cwd = dir.to_owned();
+            if let Some(object) = runs {
+                next_command_calls(&creator, move |_| {
+                    let header = cwd.join("inc").join("a.h");
+                    std::fs::write(cwd.join("a.obj"), object)?;
+                    if !has_source_dependencies {
+                        let stdout = format!("a.c\n{PREFIX}{}\n", header.display());
+                        return Ok(MockChild::new(exit_status(0), stdout, ""));
+                    }
+                    let data =
+                        serde_json::json!({ "Includes": [header], "PCH": cwd.join("a.pch") });
+                    let report = serde_json::json!({ "Data": data }).to_string();
+                    std::fs::write(cwd.join("a.obj.sccache"), report)?;
+                    Ok(MockChild::new(exit_status(0), "a.c\n", ""))
+                });
+            }
+            let arguments = ovec!["-c", "a.c", "-Iinc", "-Yup.h", "-Fpa.pch", "-Foa.obj"];
+            let env_vars = vec![("SCCACHE_DEPEND".into(), "1".into())];
+            let mut hasher = match compiler.parse_arguments(&arguments, dir, &env_vars) {
+                CompilerArguments::Ok(h) => h,
+                o => panic!("Bad result from parse_arguments: {:?}", o),
+            };
+            let result = runtime.block_on(async {
+                let (result, output) = hasher
+                    .get_cached_or_compile(
+                        &service,
+                        None,
+                        creator,
+                        storage.clone(),
+                        arguments,
+                        dir.to_owned(),
+                        env_vars,
+                        CacheControl::Default,
+                        pool.clone(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(output.stdout, b"a.c\n");
+                match result {
+                    CompileResult::CacheHit(..) => "hit",
+                    CompileResult::CacheMiss(.., stored) => {
+                        stored.await.unwrap();
+                        "miss"
+                    }
+                    CompileResult::NotCacheable(..) => "not cacheable",
+                    o => panic!("Unexpected compile result: {:?}", o),
+                }
+            });
+            let object = std::fs::read_to_string(dir.join("a.obj")).unwrap();
+            std::fs::remove_file(dir.join("a.obj")).unwrap();
+            (result, object)
+        };
+
+        assert_eq!(compile(&one, Some("first")), ("miss", "first".into()));
+        assert_eq!(compile(&two, None), ("hit", "first".into()));
+        write(two.join("inc/a.h"), "int i;");
+        assert_eq!(compile(&two, Some("second")), ("miss", "second".into()));
+        assert_eq!(compile(&one, None), ("hit", "first".into()));
+        assert_eq!(compile(&two, None), ("hit", "second".into()));
+
+        // What uses the time of the compile.
+        let pch = format!("{predefined} #define NOW __TIME__");
+        for (name, contents) in [
+            ("a.c", "__TIME__"),
+            ("inc/a.h", "__TIME__"),
+            ("a.pch", &pch),
+        ] {
+            let before = std::fs::read_to_string(one.join(name)).unwrap();
+            write(one.join(name), contents);
+            let expected = ("not cacheable", "now".into());
+            assert_eq!(compile(&one, Some("now")), expected, "{name}");
+            write(one.join(name), &before);
+        }
+        assert_eq!(compile(&one, None), ("hit", "first".into()));
     }
 
     // A compile that fails on the build server has to reach the client with its exit code; it used

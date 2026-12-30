@@ -15,7 +15,8 @@
 use crate::cache::{FileObjectSource, Storage};
 use crate::compiler::basedirs::{compile_basedirs, compile_uses_git_root, with_worktree_roots};
 use crate::compiler::preprocessor_cache::{
-    compilation_tree_root, preprocessor_cache_entry_hash_key, time_macro_adjusted_digest,
+    comparable_dir, compilation_tree_root, preprocessor_cache_entry_hash_key,
+    time_macro_adjusted_digest,
 };
 use crate::compiler::{
     Cacheable, ColorMode, Compilation, CompileCommand, Compiler, CompilerArguments, CompilerHasher,
@@ -42,11 +43,12 @@ use std::fmt;
 use std::hash::Hash;
 use std::io;
 use std::ops::ControlFlow;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process;
 use std::sync::{Arc, LazyLock};
 
 use super::CacheControl;
+use super::depend_mode::{Checkout, DependMode};
 use super::preprocessor_cache::PreprocessorCacheEntry;
 
 /// A generic implementation of the `Compiler` trait for C/C++ compilers.
@@ -117,6 +119,10 @@ pub struct ParsedArguments {
     pub msvc_show_includes: bool,
     /// Whether the MSVC input was given with `/Tc` or `/Tp`
     pub msvc_explicit_language: bool,
+    /// The precompiled header that an MSVC compilation uses or, if it is one of the
+    /// outputs, creates. Only depend mode can cache either: what the preprocessor
+    /// prints shows neither the macros in it nor that it is used.
+    pub msvc_pch: Option<PathBuf>,
     /// Whether the compilation is generating profiling or coverage data.
     pub profile_generate: bool,
     /// The color mode.
@@ -216,6 +222,14 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
     {
         None
     }
+    /// Digests of the `extra_hash_files`.
+    async fn extra_hashes(
+        &self,
+        parsed_args: &ParsedArguments,
+        pool: &tokio::runtime::Handle,
+    ) -> Result<Vec<String>> {
+        hash_all(&parsed_args.extra_hash_files, pool).await
+    }
     /// Adjust the stdout replayed from a cache hit.
     fn cached_stdout(
         &self,
@@ -224,6 +238,33 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
         _preprocessor_stderr: &[u8],
     ) -> Vec<u8> {
         stdout
+    }
+    /// Where the compiler looks for headers, if the arguments alone do not show it.
+    fn include_paths(
+        &self,
+        _parsed_args: &ParsedArguments,
+        _env_vars: &[(OsString, OsString)],
+    ) -> Vec<PathBuf> {
+        vec![]
+    }
+    /// If depend mode is on for this compile, the argument that makes it report what
+    /// it includes, and the file it writes that to.
+    fn depend_mode_arg(
+        &self,
+        _parsed_args: &ParsedArguments,
+        _env_vars: &[(OsString, OsString)],
+        _cwd: &Path,
+    ) -> Option<(OsString, PathBuf)> {
+        None
+    }
+    /// The files named in the `report` of a compile. An error if it depends on more.
+    fn included_files(
+        &self,
+        _report: &Path,
+        _parsed_args: &ParsedArguments,
+        _config: PreprocessorCacheModeConfig,
+    ) -> Result<Vec<PathBuf>> {
+        bail!("depend mode is not supported")
     }
     /// Determine whether `arguments` are supported by this compiler.
     fn parse_arguments(
@@ -427,7 +468,7 @@ where
         let start_of_compilation = std::time::SystemTime::now();
         let out_pretty: &str = &self.parsed_args.output_pretty();
 
-        let extra_hashes = hash_all(&self.parsed_args.extra_hash_files, &pool.clone()).await?;
+        let extra_hashes = self.compiler.extra_hashes(&self.parsed_args, pool).await?;
         // The assembler that turns the compiler's output into the object file is
         // as much a part of the result as the compiler itself.
         let assembler_digest = if self.parsed_args.uses_external_assembler {
@@ -510,32 +551,6 @@ where
             Cow::Borrowed(&*direct_basedirs)
         };
 
-        let mut preprocessor_key = if use_preprocessor_cache_mode {
-            preprocessor_cache_entry_hash_key(
-                &self.executable_digest,
-                self.parsed_args.language,
-                &preprocessor_and_arch_args,
-                &extra_hashes,
-                assembler_digest.as_deref(),
-                &env_vars,
-                &absolute_input_path,
-                self.compiler.plusplus(),
-                self.parsed_args.is_multiarch(),
-                preprocessor_cache_mode_config,
-                &direct_basedirs,
-                uses_git_root,
-            )?
-        } else {
-            None
-        };
-        if use_preprocessor_cache_mode && preprocessor_key.is_none() {
-            debug!(
-                "[{out_pretty}]: Disabling preprocessor cache because of a time macro in the input file"
-            );
-        }
-
-        let direct_attempted = preprocessor_key.is_some() && cache_control == CacheControl::Default;
-
         // The checkout this compilation belongs to. Basedirs make every checkout
         // listed share one cache entry, so the include files a preprocessor
         // cache entry records have to be checked against this tree's copies and
@@ -547,6 +562,142 @@ where
         } else {
             tree_root.clone()
         };
+
+        let include_paths = self.compiler.include_paths(&self.parsed_args, &env_vars);
+        let direct_key = |basedirs: &[Vec<u8>], hashed_cwd, root: Option<&Path>, contents_root| {
+            let mut extra_hashes = extra_hashes.clone();
+            if !include_paths.is_empty() {
+                extra_hashes.push(include_paths_digest(&include_paths, &cwd, root));
+            }
+            extra_hashes.push(invocation_digest(&self.parsed_args.input, hashed_cwd, root));
+            preprocessor_cache_entry_hash_key(
+                &self.executable_digest,
+                self.parsed_args.language,
+                &preprocessor_and_arch_args,
+                &extra_hashes,
+                assembler_digest.as_deref(),
+                &env_vars,
+                &absolute_input_path,
+                self.compiler.plusplus(),
+                self.parsed_args.is_multiarch(),
+                preprocessor_cache_mode_config,
+                basedirs,
+                uses_git_root,
+                contents_root,
+            )
+        };
+
+        // A compiler binary may be a symlink to another and so has the same digest, but that means
+        // the toolchain will not contain the correct path to invoke the compiler! Add the compiler
+        // executable path to try and prevent this
+        let weak_toolchain_key = format!(
+            "{}-{}",
+            self.executable.to_string_lossy(),
+            self.executable_digest
+        );
+
+        let depend_mode_arg = if needs_preprocessing
+            // The build server is sent preprocessed source.
+            && (!may_dist || self.parsed_args.msvc_pch.is_some())
+        {
+            self.compiler
+                .depend_mode_arg(&self.parsed_args, &env_vars, &cwd)
+        } else {
+            None
+        };
+        // `#pragma once` in a .pch is about the headers of the checkout that made it.
+        let checkout_root =
+            if depend_mode_arg.is_none() || self.parsed_args.outputs.contains_key("pch") {
+                None
+            } else {
+                entry_root.clone()
+            };
+        let checkout_basedir = checkout_root.as_deref().map(comparable_dir).transpose()?;
+        let checkout = checkout_root
+            .clone()
+            .map(|root| Checkout::new(root, &include_paths, &cwd));
+
+        if let Some((arg, report)) = depend_mode_arg
+            && let key = direct_key(
+                checkout_basedir.as_slice(),
+                Some(&*cwd),
+                checkout_root.as_deref(),
+                checkout_root.as_deref(),
+            )?
+            // Not cached without one.
+            && (key.is_some() || self.parsed_args.msvc_pch.is_some())
+        {
+            let mut depend_mode = DependMode {
+                storage,
+                config: preprocessor_cache_mode_config,
+                start_of_compilation,
+                cwd: cwd.clone(),
+                inputs: [
+                    &[absolute_input_path.clone().into_owned()],
+                    &*self.parsed_args.extra_hash_files,
+                ]
+                .concat(),
+                checkout,
+                report: tempfile::TempPath::try_from_path(cwd.join(report))?,
+                key,
+                known: None,
+            };
+            let key = if cache_control == CacheControl::ForceNoCache {
+                None
+            } else {
+                // A recache needs it too, to store its result where lookups now end.
+                depend_mode.find_key(pool).await.unwrap_or_else(|e| {
+                    debug!("[{out_pretty}]: Failed to look up the included files: {e:#}");
+                    None
+                })
+            };
+            let mut parsed_args = self.parsed_args.clone();
+            parsed_args.unhashed_args.push(arg);
+            let (compiler, args) = (self.compiler.clone(), self.parsed_args.clone());
+            return Ok(HashResult {
+                direct_cache_type: match (cache_control, &key) {
+                    (CacheControl::Default, Some(_)) => DirectCacheType::Hit,
+                    (CacheControl::Default, None) => DirectCacheType::Miss,
+                    _ => DirectCacheType::NotAttempted,
+                },
+                key,
+                deferred_key: Some(Box::pin(depend_mode.resolve(
+                    move |report| {
+                        compiler.included_files(report, &args, preprocessor_cache_mode_config)
+                    },
+                    pool.clone(),
+                ))),
+                compilation: Box::new(CCompilation {
+                    parsed_args,
+                    is_locally_preprocessed: false,
+                    preprocessor_stderr: Vec::new(),
+                    #[cfg(feature = "dist-client")]
+                    preprocessed_input: PREPROCESSING_SKIPPED_COMPILE_POISON.to_vec(),
+                    executable: self.executable.clone(),
+                    compiler: self.compiler.clone(),
+                    cwd,
+                    env_vars,
+                    tree_root: checkout_root,
+                }),
+                weak_toolchain_key,
+            });
+        }
+
+        let mut preprocessor_key = if use_preprocessor_cache_mode {
+            let hashed_cwd = preprocessor_cache_mode_config
+                .hash_working_directory
+                .then_some(&*cwd);
+            direct_key(&direct_basedirs, hashed_cwd, entry_root.as_deref(), None)?
+        } else {
+            None
+        };
+        if use_preprocessor_cache_mode && preprocessor_key.is_none() {
+            debug!(
+                "[{out_pretty}]: Disabling preprocessor cache because of a time macro in the input file"
+            );
+        }
+
+        let direct_attempted = preprocessor_key.is_some() && cache_control == CacheControl::Default;
 
         let (preprocessor_output, preprocessor_stderr, include_files) = if needs_preprocessing {
             if let Some(preprocessor_key) = &preprocessor_key
@@ -562,18 +713,9 @@ where
 
                 if let Some(key) = hit {
                     debug!("[{out_pretty}]: Preprocessor cache hit: {preprocessor_key}");
-                    // A compiler binary may be a symlink to another and
-                    // so has the same digest, but that means
-                    // the toolchain will not contain the correct path
-                    // to invoke the compiler! Add the compiler
-                    // executable path to try and prevent this
-                    let weak_toolchain_key = format!(
-                        "{}-{}",
-                        self.executable.to_string_lossy(),
-                        self.executable_digest
-                    );
                     return Ok(HashResult {
-                        key,
+                        key: Some(key),
+                        deferred_key: None,
                         compilation: Box::new(CCompilation {
                             parsed_args: self.parsed_args.clone(),
                             is_locally_preprocessed: false,
@@ -747,16 +889,9 @@ where
             }
         }
 
-        // A compiler binary may be a symlink to another and so has the same digest, but that means
-        // the toolchain will not contain the correct path to invoke the compiler! Add the compiler
-        // executable path to try and prevent this
-        let weak_toolchain_key = format!(
-            "{}-{}",
-            self.executable.to_string_lossy(),
-            self.executable_digest
-        );
         Ok(HashResult {
-            key,
+            key: Some(key),
+            deferred_key: None,
             compilation: Box::new(CCompilation {
                 parsed_args: self.parsed_args.clone(),
                 is_locally_preprocessed: true,
@@ -791,8 +926,64 @@ where
     }
 
     fn language(&self) -> Language {
-        self.parsed_args.language
+        // As for gcc in the statistics.
+        match self.parsed_args.language {
+            Language::C if self.parsed_args.outputs.contains_key("pch") => Language::CHeader,
+            Language::Cxx if self.parsed_args.outputs.contains_key("pch") => Language::CxxHeader,
+            language => language,
+        }
     }
+}
+
+/// A preprocessor cache entry only checks the headers that a compile opened. Those can
+/// be unchanged while the compiler now finds others, because one of `paths` is another
+/// directory or exists by now. Only `basedir`, the one of the compile, is left out, as
+/// an entry does not look for headers in the others.
+fn include_paths_digest(paths: &[PathBuf], cwd: &Path, basedir: Option<&Path>) -> String {
+    let mut m = Digest::new();
+    for path in paths {
+        let path = cwd.join(path);
+        let normalized = normalize_path(&path);
+        let name = basedir
+            .and_then(|basedir| strip_dir(&normalized, basedir))
+            .unwrap_or(&normalized);
+        m.delimiter(b"include_path");
+        m.update(name.as_os_str().as_encoded_bytes());
+        m.update(&[path.exists() as u8]);
+    }
+    m.finish()
+}
+
+/// `__FILE__`, the debug information and relative include directories depend on how `input`
+/// is written and on `cwd`. Only `tree_root` is left out of them: a working directory in
+/// another basedir, like a build directory, has other headers.
+fn invocation_digest(input: &Path, cwd: Option<&Path>, tree_root: Option<&Path>) -> String {
+    let mut m = Digest::new();
+    for path in std::iter::once(input).chain(cwd) {
+        let path = tree_root
+            .and_then(|root| path.strip_prefix(root).ok())
+            .unwrap_or(path);
+        m.delimiter(b"path");
+        m.update(path.as_os_str().as_encoded_bytes());
+    }
+    m.finish()
+}
+
+/// `path` relative to `dir`, if it is in there.
+pub(super) fn strip_dir<'a>(path: &'a Path, dir: &Path) -> Option<&'a Path> {
+    let mut components = path.components();
+    for expected in dir.components() {
+        let (component, expected) = (components.next()?.as_os_str(), expected.as_os_str());
+        let is_same = if cfg!(windows) {
+            component.eq_ignore_ascii_case(expected)
+        } else {
+            component == expected
+        };
+        if !is_same {
+            return None;
+        }
+    }
+    Some(components.as_path())
 }
 
 const PRAGMA_GCC_PCH_PREPROCESS: &[u8] = b"pragma GCC pch_preprocess";
@@ -1049,7 +1240,12 @@ fn process_preprocessor_line(
                 return Ok(ControlFlow::Break((start, hash_start, false)));
             }
         };
-        let normalized = normalize_path(&path_buf);
+        // `dir/..` stays: `dir` can be a symlink, and a `..` out of a basedir leads to
+        // another header in the next checkout.
+        let normalized: PathBuf = path_buf
+            .components()
+            .filter(|c| *c != Component::CurDir)
+            .collect();
         if normalized == path_buf && matches!(unescaped, Cow::Borrowed(_)) {
             // `None` is a marker that unescaping and normalization changed nothing
             normalized_include_paths.insert(include_path.to_owned(), None);
@@ -1150,7 +1346,7 @@ pub fn normalize_path(path: &Path) -> PathBuf {
 /// Limited abstraction of `std::fs::Metadata`, allowing us to create fake
 /// values during testing.
 #[derive(Debug, Eq, PartialEq, Clone)]
-struct PreprocessorFileMetadata {
+pub(super) struct PreprocessorFileMetadata {
     is_dir: bool,
     is_file: bool,
     modified: Option<Timestamp>,
@@ -1325,7 +1521,7 @@ fn remember_include_file(
 /// - the real compiler is run on the preprocessor's output, which contains
 ///   data from the old header file
 /// - the wrong object file is stored in the cache.
-fn include_is_too_new(
+pub(super) fn include_is_too_new(
     path: &Path,
     meta: &PreprocessorFileMetadata,
     time_of_compilation: std::time::SystemTime,
@@ -1646,7 +1842,7 @@ fn hashed_input_file_name(language: Language, input: &Path) -> Option<&OsStr> {
 }
 
 /// The cache is versioned by the inputs to `HashKeyParams::compute`.
-pub const CACHE_VERSION: &[u8] = b"15";
+pub const CACHE_VERSION: &[u8] = b"16";
 
 /// Environment variables that are factored into the cache key.
 static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
@@ -2180,6 +2376,30 @@ mod test {
     }
 
     #[test]
+    fn test_invocation_digest() {
+        let [a, b] = ["a", "b"].map(|name| std::env::temp_dir().join(name));
+        let build = a.join("build");
+        let digest =
+            |input: &Path, cwd: &Path, root: &Path| invocation_digest(input, Some(cwd), Some(root));
+        // The same command in two checkouts.
+        assert_eq!(
+            digest(&a.join("x.c"), &a, &a),
+            digest(&b.join("x.c"), &b, &b)
+        );
+        let in_a = digest(&a.join("x.c"), &build, &a);
+        assert_eq!(in_a, digest(&b.join("x.c"), &b.join("build"), &b));
+
+        assert_ne!(in_a, digest(&a.join("x.c"), &a, &a));
+        assert_ne!(
+            digest(&a.join("x.c"), &b, &a),
+            digest(&a.join("x.c"), &a, &a)
+        );
+        assert_ne!(in_a, digest(Path::new("../x.c"), &build, &a));
+        let without_cwd = invocation_digest(Path::new("x.c"), None, None);
+        assert_ne!(without_cwd, invocation_digest(&a.join("x.c"), None, None));
+    }
+
+    #[test]
     fn test_remembered_time_macro_header_matches_on_lookup() {
         let dir = tempfile::tempdir().unwrap();
         let header = dir.path().join("date.h");
@@ -2252,6 +2472,30 @@ mod test {
             .unwrap()
         );
         assert!(included_files.is_empty());
+    }
+
+    #[test]
+    fn test_include_paths_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        // Not all code pages have the letter.
+        let trees = ["a/\u{17c}", "b/\u{17c}"].map(|tree| dir.path().join(tree));
+        let digest = |path: &str, tree: &Path| {
+            include_paths_digest(&[tree.join(path)], Path::new(""), Some(tree))
+        };
+        let [a, b] = &trees;
+        for path in ["inc", ".", "src/../inc"] {
+            assert_eq!(digest(path, a), digest(path, b), "{path}");
+        }
+        let from_cwd = include_paths_digest(&["inc".into()], a, Some(a));
+        assert_eq!(from_cwd, digest("inc", a));
+        assert_ne!(from_cwd, include_paths_digest(&["inc".into()], b, None));
+        assert_ne!(digest("inc", a), digest("other", a));
+        // Next to the checkouts, which can have different headers there.
+        assert_ne!(digest("../inc", a), digest("../inc", b));
+
+        let missing = digest("inc", a);
+        std::fs::create_dir_all(a.join("inc")).unwrap();
+        assert_ne!(digest("inc", a), missing);
     }
 
     #[test]

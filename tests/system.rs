@@ -356,6 +356,65 @@ fn test_noncacheable_stats(compiler: Compiler, tempdir: &Path) {
     });
 }
 
+/// With `/pathmap` or `/d1trimfile` and basedirs, checkouts share an object that does not
+/// name the source file of either one. The preprocessor output does not depend on the
+/// flags here, so only the key can tell them apart.
+fn test_msvc_path_mapping(compiler: Compiler, tempdir: &Path) {
+    // cl.exe maps long paths, and `TEMP` can have a short one like `RUNNER~1`.
+    let tempdir = tempdir.canonicalize().unwrap();
+    let tempdir = tempdir.to_str().unwrap().trim_start_matches(r"\\?\");
+    let compile = |checkout: &str, flag: &str, name: &str| {
+        let dir = Path::new(tempdir).join(checkout);
+        fs::create_dir_all(&dir).unwrap();
+        write_source(&dir, "mapped.c", "int mapped(void) { return 1; }\n");
+        let source = dir.join("mapped.c");
+        let flag = flag
+            .replace("DIR", dir.to_str().unwrap())
+            .replace("PARENT", tempdir);
+        compiler
+            .compile(&dir, source.to_str().unwrap(), OUTPUT)
+            .args(["/Z7", "/experimental:deterministic"])
+            .arg(&flag)
+            .env("SCCACHE_BASEDIRS", &dir)
+            .assert()
+            .success();
+        let object = fs::read(dir.join(OUTPUT)).unwrap();
+        let object = String::from_utf8_lossy(&object).to_lowercase();
+        assert!(object.contains(&format!("\0{name}\0").to_lowercase()));
+        // `/d1trimfile` keeps the path of the object file.
+        let gone = if flag.starts_with("/pathmap") {
+            dir
+        } else {
+            source
+        };
+        assert!(!object.contains(&gone.display().to_string().to_lowercase()));
+    };
+    let assert_stats = |hits, misses| {
+        get_stats(move |info| {
+            assert_eq!(hits, info.stats.cache_hits.all());
+            assert_eq!(misses, info.stats.cache_misses.all());
+        });
+    };
+
+    for [(flag, name), (other_flag, other_name)] in [
+        [
+            (r"/pathmap:DIR=X:\src", r"X:\src\mapped.c"),
+            (r"/pathmap:DIR=X:\other", r"X:\other\mapped.c"),
+        ],
+        [
+            (r"/d1trimfile:DIR\", "mapped.c"),
+            (r"/d1trimfile:PARENT\", r"mapped_b\mapped.c"),
+        ],
+    ] {
+        zero_stats();
+        compile("mapped_a", flag, name);
+        compile("mapped_b", flag, name);
+        assert_stats(1, 1);
+        compile("mapped_b", other_flag, other_name);
+        assert_stats(1, 2);
+    }
+}
+
 fn test_msvc_deps(compiler: Compiler, tempdir: &Path) {
     // Check that -deps works.
     trace!("compile with /sourceDependencies");
@@ -396,6 +455,32 @@ fn test_msvc_responsefile(compiler: Compiler, tempdir: &Path) {
 
     assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
     fs::remove_file(&out_file).unwrap();
+}
+
+/// The options in a response file can be too long for a command line.
+fn test_msvc_long_responsefile(compiler: Compiler, tempdir: &Path) {
+    zero_stats();
+    write_source(tempdir, "long.c", "int long_response_file;\n");
+    let mut content = format!("-c long.c -Fo{OUTPUT}");
+    for i in 0..2000 {
+        content.push_str(&format!(" -I missing\\include\\directory\\{i}"));
+    }
+    fs::write(tempdir.join("long.rsp"), content).unwrap();
+
+    let out_file = tempdir.join(OUTPUT);
+    for _ in 0..2 {
+        compiler
+            .sccache(tempdir)
+            .arg("@long.rsp")
+            .assert()
+            .success();
+        assert!(fs::metadata(&out_file).unwrap().len() > 0);
+        fs::remove_file(&out_file).unwrap();
+    }
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(1, info.stats.cache_hits.all());
+    });
 }
 
 fn test_msvc_show_includes_cache_hit(
@@ -647,8 +732,10 @@ fn run_sccache_command_tests(compiler: Compiler, tempdir: &Path, preprocessor_ca
     }
     test_compile_with_define(compiler.clone(), tempdir);
     if compiler.name == "cl.exe" {
+        test_msvc_path_mapping(compiler.clone(), tempdir);
         test_msvc_deps(compiler.clone(), tempdir);
         test_msvc_responsefile(compiler.clone(), tempdir);
+        test_msvc_long_responsefile(compiler.clone(), tempdir);
         test_msvc_show_includes_cache_hit(compiler.clone(), tempdir, preprocessor_cache_mode);
     }
     if compiler.name == "gcc" {
@@ -2232,7 +2319,7 @@ fn find_gcc_or_clang() -> Option<Compiler> {
     compiler
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, target_env = "msvc"))]
 fn restart_local_daemon_with(dir: &Path, cfg: &sccache::config::FileConfig) {
     write_json_cfg(dir, "sccache-cfg.json", cfg);
     stop_local_daemon();
@@ -2374,6 +2461,103 @@ fn test_unreadable_preprocessor_cache_entry_is_a_miss() {
     stop_local_daemon();
 }
 
+/// The same source file has other headers with a relative `-I` in another working
+/// directory, and another `__FILE__` when its path is written in another way.
+#[test]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn test_preprocessor_cache_working_directory_and_input_path() {
+    let _ = env_logger::try_init();
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache_system_test")
+        .tempdir()
+        .unwrap();
+
+    let Some(compiler) = find_gcc_or_clang() else {
+        return;
+    };
+
+    let dir = tempdir.path().join("src");
+    let source = dir.join("main.c");
+    write_backdated(
+        &source,
+        "#include <cfg.h>\nconst char *f = __FILE__;\nint value = VALUE;\n",
+    );
+    write_backdated(&dir.join("inc/cfg.h"), "#define VALUE 111\n");
+    write_backdated(&dir.join("sub/inc/cfg.h"), "#define VALUE 222\n");
+
+    let cfg = sccache_client_cfg(tempdir.path(), true);
+    restart_local_daemon_with(tempdir.path(), &cfg);
+    zero_stats();
+
+    let compile = |cwd: &Path, input: &str| {
+        compiler
+            .compile(cwd, input, "main.o")
+            .arg("-Iinc")
+            .assert()
+            .success();
+        fs::read(cwd.join("main.o")).unwrap()
+    };
+    let absolute = source.to_str().unwrap();
+    let object = compile(&dir, absolute);
+    assert!(object != compile(&dir.join("sub"), absolute));
+    assert!(object != compile(&dir, "main.c"));
+    get_stats(|info| {
+        assert_eq!(0, info.stats.cache_hits.all());
+        assert_eq!(3, info.stats.cache_misses.all());
+    });
+
+    assert!(object == compile(&dir, absolute));
+    get_stats(|info| {
+        assert_eq!(1, info.stats.direct_cache_hits.all());
+    });
+
+    stop_local_daemon();
+}
+
+/// Without the working directory in the key, a file is a direct hit from any directory.
+#[test_case(true, 0 ; "hashed")]
+#[test_case(false, 1 ; "not hashed")]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn test_hash_working_directory(hash_working_directory: bool, direct_hits: u64) {
+    let _ = env_logger::try_init();
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache_system_test")
+        .tempdir()
+        .unwrap();
+
+    let Some(compiler) = find_gcc_or_clang() else {
+        return;
+    };
+
+    let source = tempdir.path().join("src/main.c");
+    // There is no direct mode without a header.
+    write_backdated(&source, "#include \"value.h\"\n");
+    write_backdated(&source.with_file_name("value.h"), "int value = 1;\n");
+
+    let mut cfg = sccache_client_cfg(tempdir.path(), true);
+    let disk = cfg.cache.disk.as_mut().unwrap();
+    disk.preprocessor_cache_mode.hash_working_directory = hash_working_directory;
+    restart_local_daemon_with(tempdir.path(), &cfg);
+    zero_stats();
+
+    for name in ["build_a", "build_b"] {
+        let cwd = tempdir.path().join(name);
+        fs::create_dir(&cwd).unwrap();
+        compiler
+            .compile(&cwd, source.to_str().unwrap(), "main.o")
+            .assert()
+            .success();
+    }
+    // It is a hit in either case: the preprocessor output is the same.
+    get_stats(move |info| {
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(1, info.stats.cache_hits.all());
+        assert_eq!(direct_hits, info.stats.direct_cache_hits.all());
+    });
+
+    stop_local_daemon();
+}
+
 /// Basedirs make every checkout listed share one preprocessor cache entry, so
 /// the include files the entry records have to be checked in the tree being
 /// compiled. Two checkouts whose headers disagree cannot have the same object.
@@ -2462,13 +2646,87 @@ fn test_basedirs_preprocessor_cache_checks_own_tree() {
     stop_local_daemon();
 }
 
+/// The same goes for a header next to the checkouts, which each of them can have
+/// its own of.
+#[test_case(false, ".." ; "absolute source")]
+#[test_case(true, ".." ; "relative source")]
+#[test_case(true, "link/.." ; "through a symlink")]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn test_basedirs_preprocessor_cache_checks_header_next_to_the_tree(relative: bool, parent: &str) {
+    let _ = env_logger::try_init();
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache_system_test")
+        .tempdir()
+        .unwrap();
+
+    let Some(compiler) = find_gcc_or_clang() else {
+        return;
+    };
+
+    let trees = ["a/tree", "b/tree"].map(|name| tempdir.path().join(name));
+    let source =
+        format!("#include \"{parent}/next/next.h\"\nint value(void) {{ return VALUE; }}\n");
+    let write_header = |tree: &Path, value: u32| {
+        let header = tree.parent().unwrap().join("next/next.h");
+        write_backdated(&header, &format!("#define VALUE {value}\n"));
+    };
+    for (tree, value) in trees.iter().zip([111, 222]) {
+        write_backdated(&tree.join("main.c"), &source);
+        std::os::unix::fs::symlink("../next", tree.join("link")).unwrap();
+        // Must not be taken for the header.
+        write_backdated(&tree.join("next/next.h"), "#define VALUE 0\n");
+        write_header(tree, value);
+    }
+
+    let mut sccache_cfg = sccache_client_cfg(tempdir.path(), true);
+    sccache_cfg.basedirs = trees
+        .iter()
+        .map(|tree| tree.to_str().unwrap().to_string())
+        .collect();
+    restart_local_daemon_with(tempdir.path(), &sccache_cfg);
+    zero_stats();
+
+    let compile = |tree: &Path| {
+        let source = if relative {
+            PathBuf::from("main.c")
+        } else {
+            tree.join("main.c")
+        };
+        compiler
+            .compile(tree, source.to_str().unwrap(), "main.o")
+            .assert()
+            .success();
+        fs::read(tree.join("main.o")).unwrap()
+    };
+
+    let object_a = compile(&trees[0]);
+    let object_b = compile(&trees[1]);
+    assert!(
+        object_a != object_b,
+        "b was handed the object file of a despite a different next.h"
+    );
+    get_stats(|info| {
+        assert_eq!(0, info.stats.cache_hits.all());
+        assert_eq!(2, info.stats.cache_misses.all());
+    });
+
+    // With the same header the entry is shared.
+    write_header(&trees[0], 222);
+    assert!(object_b == compile(&trees[0]));
+    get_stats(|info| {
+        assert_eq!(1, info.stats.direct_cache_hits.all());
+    });
+
+    stop_local_daemon();
+}
+
 const DEPFILE_SOURCE: &str =
     "#include \"cfg.h\"\nint size_of_s(void) { return sizeof(struct S); }\n";
 const DEPFILE_HEADER: &str = "struct S { int a; };\n";
 
 // Preprocessor cache mode refuses to record files modified during the
 // compilation, and would not store an entry at all otherwise.
-#[cfg(unix)]
+#[cfg(any(unix, target_env = "msvc"))]
 fn write_backdated(path: &Path, contents: &str) {
     let backdated =
         filetime::FileTime::from_system_time(SystemTime::now() - Duration::from_secs(10));
@@ -2816,6 +3074,530 @@ fn test_basedirs_git_root() {
     // Turned off, b's entry no longer hands back the object a built.
     compile_with("b", "false");
     stats(3, 3, 2, 4);
+
+    stop_local_daemon();
+}
+
+/// cl.exe reports long paths, and `TEMP` can have a short one like `RUNNER~1`,
+/// which would not match as a basedir.
+#[cfg(target_env = "msvc")]
+fn msvc_tempdir() -> tempfile::TempDir {
+    let parent = std::env::temp_dir().canonicalize().unwrap();
+    let parent = parent.to_str().unwrap().trim_start_matches(r"\\?\");
+    tempfile::Builder::new()
+        .prefix("sccache_system_test")
+        .tempdir_in(parent)
+        .unwrap()
+}
+
+/// Starts a server whose basedirs are `trees`.
+#[cfg(target_env = "msvc")]
+fn start_msvc_daemon(dir: &Path, trees: &[PathBuf]) -> Compiler {
+    let mut cfg = sccache_client_cfg(dir, true);
+    cfg.basedirs = trees
+        .iter()
+        .map(|tree| tree.to_str().unwrap().to_owned())
+        .collect();
+    restart_local_daemon_with(dir, &cfg);
+    zero_stats();
+    find_compilers().remove(0)
+}
+
+#[cfg(target_env = "msvc")]
+fn assert_hits_and_misses(hits: u64, misses: u64) {
+    get_stats(move |info| {
+        assert_eq!(hits, info.stats.cache_hits.all());
+        assert_eq!(misses, info.stats.cache_misses.all());
+    });
+}
+
+/// The arguments and the headers seen before stay the same.
+#[test_case("INCLUDE", &[] ; "include")]
+#[test_case("SDK", &["-external:env:SDK", "-external:W0"] ; "external env")]
+#[cfg(target_env = "msvc")]
+fn test_msvc_include_variable_names_another_directory(var: &str, args: &[&str]) {
+    let _ = env_logger::try_init();
+    let tempdir = msvc_tempdir();
+    let dir = tempdir.path().join("src");
+    let compiler = start_msvc_daemon(tempdir.path(), &[]);
+    write_backdated(
+        &dir.join("a.c"),
+        "#include <v.h>\nint f(void) { return V; }\n",
+    );
+    write_backdated(&dir.join("one").join("v.h"), "#define V 1\n");
+    write_backdated(&dir.join("two").join("v.h"), "#define V 2\n");
+
+    let compile = |include: &str| {
+        let _ = fs::remove_file(dir.join("a.o"));
+        let mut cmd = compiler.compile(&dir, "a.c", "a.o");
+        cmd.args(args).env(var, dir.join(include));
+        assert!(cmd.status().unwrap().success());
+        fs::read(dir.join("a.o")).unwrap()
+    };
+    // A hit restores the object with its time stamp, a compile makes a new one.
+    let one = compile("one");
+    let two = compile("two");
+    assert!(one == compile("one"));
+    assert!(two == compile("two"));
+    assert!(one != two);
+    assert_hits_and_misses(2, 2);
+
+    stop_local_daemon();
+}
+
+/// The same relative directory of another working directory has other headers, and
+/// so can one that did not exist.
+#[test]
+#[cfg(target_env = "msvc")]
+fn test_msvc_relative_include_directories() {
+    let _ = env_logger::try_init();
+    let tempdir = msvc_tempdir();
+    let dir = tempdir.path().join("src");
+    let compiler = start_msvc_daemon(tempdir.path(), &[]);
+    let source = dir.join("a.c");
+    write_backdated(&source, "#include <a.h>\nint f(void) { return A; }\n");
+    let compile = |cwd: &str| {
+        let mut cmd = compiler.compile(&dir.join(cwd), source.to_str().unwrap(), "a.o");
+        assert!(cmd.args(["-Inew", "-Iold"]).status().unwrap().success());
+    };
+
+    write_backdated(&dir.join("one/old/a.h"), "#define A 1\n");
+    write_backdated(&dir.join("two/old/a.h"), "#define A 2\n");
+    compile("one");
+    assert_hits_and_misses(0, 1);
+    compile("two");
+    assert_hits_and_misses(0, 2);
+    write_backdated(&dir.join("two/new/a.h"), "#define A 3\n");
+    compile("two");
+    assert_hits_and_misses(0, 3);
+    compile("two");
+    assert_hits_and_misses(1, 3);
+
+    stop_local_daemon();
+}
+
+/// Which directories they are does not depend on where the basedir is.
+#[test]
+#[cfg(target_env = "msvc")]
+fn test_msvc_include_directories_in_two_basedirs() {
+    let _ = env_logger::try_init();
+    let tempdir = msvc_tempdir();
+    let trees = ["a", "b"].map(|name| tempdir.path().join(name));
+    let compiler = start_msvc_daemon(tempdir.path(), &trees);
+    for tree in &trees {
+        write_backdated(&tree.join("inc").join("v.h"), "#define V 1\n");
+        write_backdated(&tree.join("a.c"), "#include <v.h>\nint v = V;\n");
+    }
+
+    for (tree, hits) in trees.iter().zip([0, 2]) {
+        let inc = tree.join("inc");
+        let compile = |arg: Option<String>, include: &Path| {
+            let mut cmd = compiler.compile(tree, "a.c", "a.o");
+            cmd.args(arg).env("INCLUDE", include);
+            assert!(cmd.status().unwrap().success());
+        };
+        compile(Some(format!("-I{}", inc.display())), Path::new(""));
+        compile(None, &inc);
+        get_stats(move |info| assert_eq!(hits, info.stats.direct_cache_hits.all()));
+    }
+
+    stop_local_daemon();
+}
+
+/// The directory next to one basedir is not the one next to another.
+#[test]
+#[cfg(target_env = "msvc")]
+fn test_msvc_include_directories_next_to_the_basedirs() {
+    let _ = env_logger::try_init();
+    let tempdir = msvc_tempdir();
+    let trees = ["a", "b"].map(|name| tempdir.path().join(name).join("tree"));
+    let compiler = start_msvc_daemon(tempdir.path(), &trees);
+    for (tree, value) in trees.iter().zip(["of a", "of b"]) {
+        let header = tree.parent().unwrap().join("next").join("n.h");
+        write_backdated(&header, &format!("#define N \"{value}\"\n"));
+        let source = "#include <n.h>\nconst char *f(void) { return N; }\n";
+        write_backdated(&tree.join("a.c"), source);
+    }
+
+    for (tree, value) in trees.iter().zip(["of a", "of b"]) {
+        for dir in ["..\\next", &format!("{}\\..\\next", tree.display())] {
+            let _ = fs::remove_file(tree.join("a.o"));
+            let mut cmd = compiler.compile(tree, "a.c", "a.o");
+            assert!(cmd.arg(format!("-I{dir}")).status().unwrap().success());
+            let object = fs::read(tree.join("a.o")).unwrap();
+            let object = String::from_utf8_lossy(&object);
+            assert!(object.contains(value), "{dir}");
+        }
+    }
+    // The headers of one basedir are not those of another either.
+    for (tree, value) in trees.iter().zip([1, 2]) {
+        write_backdated(
+            &tree.join("inc/v.h"),
+            &format!("#define V \"tree {value}\"\n"),
+        );
+    }
+    write_backdated(
+        &trees[0].join("v.c"),
+        "#include <v.h>\nconst char *v = V;\n",
+    );
+    for (tree, value) in trees.iter().zip([1, 2]) {
+        let mut cmd = compiler.compile(&trees[0], "v.c", "v.o");
+        cmd.env("INCLUDE", tree.join("inc"));
+        assert!(cmd.status().unwrap().success());
+        let object = fs::read(trees[0].join("v.o")).unwrap();
+        assert!(String::from_utf8_lossy(&object).contains(&format!("tree {value}")));
+    }
+
+    stop_local_daemon();
+}
+
+#[test]
+#[cfg(target_env = "msvc")]
+fn test_msvc_analysis_report_is_restored() {
+    let _ = env_logger::try_init();
+    let tempdir = msvc_tempdir();
+    let dir = tempdir.path();
+    let compiler = start_msvc_daemon(dir, &[]);
+    write_backdated(&dir.join("a.c"), "int f(void) { return 1; }\n");
+    let report = dir.join("a.nativecodeanalysis.xml");
+    let compile = || {
+        let mut cmd = compiler.compile(dir, "a.c", "a.obj");
+        cmd.arg("/analyze").assert().success();
+        fs::read(&report).unwrap()
+    };
+
+    let first = compile();
+    fs::remove_file(&report).unwrap();
+    assert_eq!(first, compile());
+    assert_hits_and_misses(1, 1);
+
+    stop_local_daemon();
+}
+
+/// A build system tracks the headers named there.
+#[test]
+#[cfg(target_env = "msvc")]
+fn test_msvc_show_includes_of_another_basedir() {
+    let _ = env_logger::try_init();
+    let tempdir = msvc_tempdir();
+    let trees = ["tree a", "tree b"].map(|name| tempdir.path().join(name));
+    let compiler = start_msvc_daemon(tempdir.path(), &trees);
+    let compile = |tree: &Path| {
+        let mut cmd = compiler.compile(tree, "a.c", "a.o");
+        let output = cmd.args(["/showIncludes", "/W4"]).output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    for tree in &trees {
+        write_backdated(&tree.join("a.h"), "static int unused(void) { return 1; }\n");
+        write_backdated(&tree.join("a.c"), "#include \"a.h\"\n");
+    }
+
+    let first = compile(&trees[0]);
+    assert!(
+        first.contains(trees[0].join("a.h").to_str().unwrap()),
+        "{first}"
+    );
+    let second = compile(&trees[1]);
+    assert_eq!(first.replace("tree a", "tree b"), second);
+    assert_eq!(first, compile(&trees[0]));
+    assert_hits_and_misses(2, 1);
+    get_stats(|info| assert_eq!(2, info.stats.direct_cache_hits.all()));
+
+    stop_local_daemon();
+}
+
+#[test_case(false ; "with the server")]
+#[test_case(true ; "in client side mode")]
+#[cfg(target_env = "msvc")]
+fn test_msvc_depend_mode(client_side: bool) {
+    let _ = env_logger::try_init();
+    let tempdir = msvc_tempdir();
+    let dir = tempdir.path().join("src");
+    let compiler = start_msvc_daemon(tempdir.path(), &[]);
+    write_backdated(
+        &dir.join("a.c"),
+        "#include <cfg.h>\nint f(void) { return V; }\n",
+    );
+    // Not a letter of any OEM code page, and none may take another for it.
+    let include = dir.join("\u{101}");
+    write_backdated(&dir.join("a").join("cfg.h"), "#define V 0\n");
+    let compile = |value: u32, env: &[(&str, &str)]| {
+        // Only the macro differs, which cl -E does not print for an unused one.
+        write_backdated(&include.join("cfg.h"), &format!("#define V {value}\n"));
+        let _ = fs::remove_file(dir.join("a.o"));
+        let mut cmd = compiler.compile(&dir, "a.c", "a.o");
+        cmd.env("SCCACHE_DEPEND", "1").envs(env.iter().copied());
+        if client_side {
+            cmd.env("SCCACHE_CLIENT_SIDE", "1");
+        }
+        let output = cmd.args(["-I\u{101}", "/showIncludes"]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        (output.stdout, fs::read(dir.join("a.o")).unwrap())
+    };
+
+    let one = compile(1, &[]);
+    assert!(String::from_utf8_lossy(&one.0).contains("cfg.h"));
+    let two = compile(2, &[]);
+    assert!(one.1 != two.1);
+    assert_hits_and_misses(0, 2);
+    assert!(one == compile(1, &[]));
+    assert!(two == compile(2, &[]));
+    assert_hits_and_misses(2, 2);
+    if !client_side {
+        get_stats(|info| assert_eq!(2, info.stats.direct_cache_hits.all()));
+    }
+
+    let recached = compile(2, &[("SCCACHE_RECACHE", "1")]);
+    assert!(recached == compile(2, &[]));
+    assert_hits_and_misses(3, 3);
+
+    stop_local_daemon();
+}
+
+#[test]
+#[cfg(target_env = "msvc")]
+fn test_msvc_depend_mode_in_two_trees() {
+    let _ = env_logger::try_init();
+    let tempdir = msvc_tempdir();
+    let trees = ["tree a", "tree b"].map(|name| tempdir.path().join(name));
+    let compiler = start_msvc_daemon(tempdir.path(), &trees);
+    for tree in &trees {
+        write_backdated(&tree.join("a.h"), "#include <b.h>\n");
+        write_backdated(&tree.join("include").join("b.h"), "#define B 1\n");
+        // Like the sources that CMake generates.
+        let header = tree.join("a.h").to_str().unwrap().replace('\\', "/");
+        let source = format!("#include \"{header}\"\nint f(void) {{ return B; }}\n");
+        write_backdated(&tree.join("a.c"), &source);
+    }
+    let compile = |tree: &Path| {
+        let _ = fs::remove_file(tree.join("a.o"));
+        let mut cmd = compiler.compile(tree, "a.c", "a.o");
+        cmd.env("SCCACHE_DEPEND", "1").arg("/showIncludes");
+        cmd.arg(format!("-I{}", tree.join("include").display()));
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout).replace('/', "\\");
+        (stdout, fs::read(tree.join("a.o")).unwrap())
+    };
+
+    let (first, first_object) = compile(&trees[0]);
+    let (second, second_object) = compile(&trees[1]);
+    assert_hits_and_misses(1, 1);
+    assert!(first_object == second_object);
+    assert!(first.contains("tree a"), "{first}");
+    assert_eq!(first.replace("tree a", "tree b"), second);
+
+    write_backdated(&trees[1].join("include").join("b.h"), "#define B 2\n");
+    assert!(compile(&trees[1]).1 != first_object);
+    assert_hits_and_misses(1, 2);
+    assert!(compile(&trees[0]).1 == first_object);
+    assert_hits_and_misses(2, 2);
+
+    stop_local_daemon();
+}
+
+/// Where such headers are depends on the tree, but their names do not show it.
+#[test]
+#[cfg(target_env = "msvc")]
+fn test_msvc_depend_mode_with_headers_next_to_the_trees() {
+    let _ = env_logger::try_init();
+    let tempdir = msvc_tempdir();
+    let trees = ["a", "b"].map(|name| tempdir.path().join(name).join("tree"));
+    let compiler = start_msvc_daemon(tempdir.path(), &trees);
+    let common = tempdir.path().join("common");
+    write_backdated(&common.join("c.h"), "#define N \"common\"\n");
+    for (tree, value) in trees.iter().zip(["of a", "of b"]) {
+        write_backdated(
+            &tree.parent().unwrap().join("next").join("n.h"),
+            &format!("#define N \"{value}\"\n"),
+        );
+        for (name, header) in [
+            ("n.c", "<n.h>"),
+            ("r.c", "\"../next/n.h\""),
+            ("c.c", "<c.h>"),
+        ] {
+            let source = format!("#include {header}\nconst char *f(void) {{ return N; }}\n");
+            write_backdated(&tree.join(name), &source);
+        }
+    }
+    let compile = |tree: &Path, source: &str, dir: &str| {
+        let mut cmd = compiler.compile(tree, source, "out.o");
+        cmd.env("SCCACHE_DEPEND", "1").arg(format!("-I{dir}"));
+        assert!(cmd.status().unwrap().success());
+        fs::read(tree.join("out.o")).unwrap()
+    };
+
+    for (tree, value) in trees.iter().zip(["of a", "of b"]) {
+        for (source, dir) in [
+            ("n.c", "..\\next"),
+            ("n.c", &format!("{}\\..\\next", tree.display())),
+            ("r.c", "."),
+        ] {
+            let object = compile(tree, source, dir);
+            let object = String::from_utf8_lossy(&object);
+            assert!(object.contains(value), "{source} {dir}");
+        }
+    }
+    // Only from the same tree, for the other spelling of the directory.
+    assert_hits_and_misses(2, 4);
+
+    // The same directory for both trees.
+    for tree in &trees {
+        compile(tree, "c.c", common.to_str().unwrap());
+    }
+    assert_hits_and_misses(3, 5);
+
+    stop_local_daemon();
+}
+
+/// The report of the headers is for sccache alone, whether the compile succeeds or not.
+#[test]
+#[cfg(target_env = "msvc")]
+fn test_msvc_depend_mode_does_not_show() {
+    let _ = env_logger::try_init();
+    let tempdir = msvc_tempdir();
+    let dir = tempdir.path().join("src");
+    let compiler = start_msvc_daemon(tempdir.path(), &[]);
+    write_backdated(&dir.join("good.c"), "#include <stdio.h>\nint i;\n");
+    write_backdated(&dir.join("bad.c"), "#include <stdio.h>\nint i = ;\n");
+
+    let files = || {
+        let entries = fs::read_dir(&dir).unwrap();
+        let mut names: Vec<_> = entries.map(|entry| entry.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    for (source, succeeds) in [("good.c", true), ("bad.c", false)] {
+        let run = |mut cmd: Command| {
+            let _ = fs::remove_file(dir.join("a.o"));
+            let output = cmd
+                .args(["/nologo", "/c", "/Foa.o", "/showIncludes", source])
+                .current_dir(&dir)
+                .envs(compiler.env_vars.clone())
+                .output()
+                .unwrap();
+            assert_eq!(output.status.success(), succeeds, "{output:?}");
+            // The client writes \n for \r\n.
+            let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+            (stdout, files())
+        };
+        let mut cmd = sccache_command();
+        cmd.arg(&compiler.exe).env("SCCACHE_DEPEND", "1");
+        assert_eq!(run(cmd), run(Command::new(&compiler.exe)));
+    }
+    assert_hits_and_misses(0, 1);
+
+    stop_local_daemon();
+}
+
+/// Makes a precompiled header out of `pch.h`, and compiles `use.cpp` with it.
+#[cfg(target_env = "msvc")]
+fn compile_with_pch(compiler: &Compiler, dir: &Path) -> [Vec<u8>; 2] {
+    for (flag, name) in [("/Ycpch.h", "pch"), ("/Yupch.h", "use")] {
+        let output = compiler
+            .compile(dir, &format!("{name}.cpp"), &format!("{name}.obj"))
+            .args([flag, "/Fppch.pch", "/Z7", "/W4", "/WX"])
+            .env("SCCACHE_DEPEND", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    ["pch.pch", "use.obj"].map(|name| {
+        let contents = fs::read(dir.join(name)).unwrap();
+        fs::remove_file(dir.join(name)).unwrap();
+        contents
+    })
+}
+
+#[test]
+#[cfg(target_env = "msvc")]
+fn test_msvc_pch() {
+    let _ = env_logger::try_init();
+    let tempdir = msvc_tempdir();
+    let dir = tempdir.path().join("src");
+    let compiler = start_msvc_daemon(tempdir.path(), &[]);
+    write_backdated(&dir.join("pch.cpp"), "#include \"pch.h\"\n");
+    write_backdated(&dir.join("own.h"), "int f();\n");
+    write_backdated(
+        &dir.join("use.cpp"),
+        "#include \"pch.h\"\n#include \"own.h\"\nint f() { return V; }\n",
+    );
+    let compile = |value: u32| {
+        // The preprocessor does not print the macro.
+        let header = format!("#include <stdio.h>\n#define V {value}\n");
+        write_backdated(&dir.join("pch.h"), &header);
+        compile_with_pch(&compiler, &dir)
+    };
+
+    let one = compile(1);
+    let two = compile(2);
+    assert!(one[0] != two[0] && one[1] != two[1]);
+    assert_hits_and_misses(0, 4);
+    assert!(one == compile(1));
+    assert!(two == compile(2));
+    assert_hits_and_misses(4, 4);
+    get_stats(|info| {
+        assert_eq!(Some(&2), info.stats.cache_hits.get_adv("c++Header [msvc]"));
+        assert_eq!(Some(&2), info.stats.cache_hits.get_adv("c++ [msvc]"));
+    });
+
+    write_backdated(&dir.join("own.h"), "int f(); // edited\n");
+    compile(2);
+    assert_hits_and_misses(5, 5);
+
+    stop_local_daemon();
+}
+
+/// `use.cpp` would not compile with the `.pch` of the other tree, where `#pragma once`
+/// is about another `a.h`.
+#[test]
+#[cfg(target_env = "msvc")]
+fn test_msvc_pch_in_two_trees() {
+    let _ = env_logger::try_init();
+    let tempdir = msvc_tempdir();
+    let trees = ["a", "b"].map(|name| tempdir.path().join(name));
+    let compiler = start_msvc_daemon(tempdir.path(), &trees);
+    for tree in &trees {
+        write_backdated(&tree.join("a.h"), "#pragma once\nstruct A { int i; };\n");
+        write_backdated(&tree.join("pch.h"), "#include \"a.h\"\n");
+        write_backdated(&tree.join("pch.cpp"), "#include \"pch.h\"\n");
+        let source = "#include \"pch.h\"\n#include \"a.h\"\nA a;\n";
+        write_backdated(&tree.join("use.cpp"), source);
+    }
+
+    for hits in [0, 4] {
+        for tree in &trees {
+            compile_with_pch(&compiler, tree);
+        }
+        assert_hits_and_misses(hits, 4);
+    }
+
+    stop_local_daemon();
+}
+
+/// What uses the time of the compile is not cached, wherever the macro is.
+#[test_case("\"\"", "NOW", 2 ; "no time macro")]
+#[test_case("__TIME__", "NOW", 0 ; "in the precompiled header")]
+#[test_case("\"\"", "__TIME__", 1 ; "in the source file")]
+#[cfg(target_env = "msvc")]
+fn test_msvc_pch_with_a_time_macro(in_header: &str, in_source: &str, hits: u64) {
+    let _ = env_logger::try_init();
+    let tempdir = msvc_tempdir();
+    let dir = tempdir.path().join("src");
+    let compiler = start_msvc_daemon(tempdir.path(), &[]);
+    let header = format!("#include <stdio.h>\n#define NOW {in_header}\n");
+    write_backdated(&dir.join("pch.h"), &header);
+    write_backdated(&dir.join("pch.cpp"), "#include \"pch.h\"\n");
+    let source = format!("#include \"pch.h\"\nextern const char *const now = {in_source};\n");
+    write_backdated(&dir.join("use.cpp"), &source);
+
+    compile_with_pch(&compiler, &dir);
+    compile_with_pch(&compiler, &dir);
+    get_stats(move |info| {
+        assert_eq!(hits, info.stats.cache_hits.all());
+        assert_eq!(2 * (2 - hits), info.stats.non_cacheable_compilations);
+    });
 
     stop_local_daemon();
 }
