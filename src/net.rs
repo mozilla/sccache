@@ -22,7 +22,7 @@ use futures::{Future, TryFutureExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 // A unify version of `std::net::SocketAddr` and Unix domain socket.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum SocketAddr {
     Net(std::net::SocketAddr),
     // This could work on Windows in the future. See also rust-lang/rust#56533.

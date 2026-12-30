@@ -160,6 +160,13 @@ are exchanged with `StorageGetPreprocessorEntry` / `StoragePutPreprocessorEntry`
 Because each CLI process accumulates its own statistics, it flushes them to the
 daemon with `RecordStats` before exiting.
 
+On Unix, the daemon also remembers the digests of the included files, so that
+each CLI process does not have to re-read them to check a direct-mode entry: the
+CLI asks for them with `FileDigests` and hands back the ones it computed with
+`StoreFileDigests`. A digest is only used if the file's stat still matches. A
+daemon too old to know these requests closes the connection; the CLI then
+reconnects and hashes the files itself.
+
 `StorageGetPath` and `StorageGetRaw` preserve backend read errors across IPC
 using a separate `StorageReadError` response. Hit and miss replies retain their
 existing wire format; older clients cannot decode the new error response as a

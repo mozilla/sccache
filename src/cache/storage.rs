@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -159,6 +159,15 @@ pub trait PreprocessorCacheStorage: Send + Sync {
         _key: &str,
     ) -> Result<Option<Box<dyn crate::lru_disk_cache::ReadSeek>>> {
         Ok(None)
+    }
+    /// Fetch the digests another process remembers for the files `entry`
+    /// includes, so that checking it in `tree_root` does not re-read them.
+    /// Best effort: a file without one is hashed again.
+    async fn recall_file_digests(
+        &self,
+        _entry: &PreprocessorCacheEntry,
+        _tree_root: Option<&Path>,
+    ) {
     }
     /// Insert a preprocessor cache entry at the given preprocessor key,
     /// overwriting the entry if it exists.

@@ -1,9 +1,11 @@
 use crate::cache::{CacheMode, GetPathResult};
 use crate::compiler::ColorMode;
+use crate::compiler::preprocessor_cache::CachedFileDigest;
 use crate::config::PreprocessorCacheModeConfig;
 use crate::server::{DistInfo, ServerInfo, ServerStats};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
+use std::path::PathBuf;
 
 /// A client request.
 #[derive(Serialize, Deserialize, Debug)]
@@ -35,6 +37,13 @@ pub enum Request {
     StoragePutPreprocessorEntry { key: String, entry_bytes: Vec<u8> },
     /// Merge per-invocation stats into the daemon's running totals.
     RecordStats(Box<ServerStats>),
+
+    // Append new variants to preserve bincode's existing request discriminants.
+    /// Get the digests the daemon remembers for these files. The client still
+    /// checks those against the files.
+    FileDigests(Vec<PathBuf>),
+    /// Remember the file digests the client computed.
+    StoreFileDigests(Vec<(PathBuf, CachedFileDigest)>),
 }
 
 /// A server response.
@@ -80,6 +89,10 @@ pub enum Response {
     // Append new variants to preserve bincode's existing response discriminants.
     /// A failed `StorageGetPath` or `StorageGetRaw` lookup.
     StorageReadError(String),
+    /// Response for `Request::FileDigests`, without the files that have none.
+    FileDigests(Vec<(PathBuf, CachedFileDigest)>),
+    /// Response for `Request::StoreFileDigests`.
+    StoreFileDigests,
 }
 
 /// Possible responses from the server for a `Compile` request.
@@ -206,5 +219,40 @@ mod tests {
             panic!("expected a storage read error");
         };
         assert_eq!(error, "backend read failed");
+    }
+
+    #[test]
+    fn storage_preprocessor_replies_preserve_legacy_outcomes() {
+        for expected in [Ok(None), Ok(Some(vec![1, 2, 3])), Err("e".to_owned())] {
+            let old = bincode::serialize(&LegacyResponse::StorageGetPreprocessorEntry(
+                expected.clone(),
+            ))
+            .unwrap();
+            let new = bincode::serialize(&Response::StorageGetPreprocessorEntry(expected)).unwrap();
+            assert_eq!(old, new);
+        }
+    }
+
+    fn variant_index<T: Serialize>(value: &T) -> u32 {
+        let bytes = bincode::serialize(value).unwrap();
+        u32::from_le_bytes(bytes[..4].try_into().unwrap())
+    }
+
+    // bincode sends the variant index: inserting a variant anywhere but at the
+    // end breaks every client and daemon built before it.
+    #[test]
+    fn test_variant_indices_are_stable() {
+        assert_eq!(variant_index(&Request::ZeroStats), 0);
+        assert_eq!(variant_index(&Request::Shutdown), 3);
+        assert_eq!(variant_index(&Request::StorageHandshake), 5);
+        assert_eq!(variant_index(&Request::RecordStats(Box::default())), 11);
+        assert_eq!(variant_index(&Request::FileDigests(vec![])), 12);
+        assert_eq!(variant_index(&Request::StoreFileDigests(vec![])), 13);
+        assert_eq!(variant_index(&Response::ZeroStats), 1);
+        assert_eq!(variant_index(&Response::StoragePutRaw(Ok(()))), 9);
+        assert_eq!(variant_index(&Response::RecordStats), 12);
+        assert_eq!(variant_index(&Response::ArtifactNotification(vec![])), 13);
+        assert_eq!(variant_index(&Response::FileDigests(vec![])), 15);
+        assert_eq!(variant_index(&Response::StoreFileDigests), 16);
     }
 }

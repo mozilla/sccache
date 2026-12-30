@@ -22,6 +22,7 @@ use crate::protocol::{Request, Response, StorageHandshakeInfo};
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::io::Cursor;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -191,6 +192,38 @@ impl PreprocessorCacheStorage for IpcStorage {
             }
             other => {
                 bail!("IpcStorage::get_preprocessor_cache_entry: unexpected response: {other:?}")
+            }
+        }
+    }
+
+    async fn recall_file_digests(&self, entry: &PreprocessorCacheEntry, tree_root: Option<&Path>) {
+        // Digests are only remembered on Unix.
+        if !cfg!(unix) {
+            return;
+        }
+        let paths = entry.include_paths(tree_root);
+        if paths.is_empty() {
+            return;
+        }
+        match self.rpc(Request::FileDigests(paths)).await {
+            Ok(Response::FileDigests(digests)) => {
+                crate::compiler::preprocessor_cache::remember_file_digests(digests);
+            }
+            Ok(other) => {
+                debug!("IpcStorage::recall_file_digests: unexpected response: {other:?}");
+            }
+            Err(e) => {
+                debug!("IpcStorage::recall_file_digests: {e:#}");
+                // A daemon older than this request hangs up on it, but can
+                // still serve the rest of the compilation.
+                let reconnected = self
+                    .conn
+                    .lock()
+                    .expect("server connection lock poisoned")
+                    .reconnect();
+                if let Err(e) = reconnected {
+                    debug!("IpcStorage::recall_file_digests: failed to reconnect: {e}");
+                }
             }
         }
     }
