@@ -2427,6 +2427,48 @@ fn test_preprocessor_cache_working_directory_and_input_path() {
     stop_local_daemon();
 }
 
+/// Without the working directory in the key, a file is a direct hit from any directory.
+#[test_case(true, 0 ; "hashed")]
+#[test_case(false, 1 ; "not hashed")]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn test_hash_working_directory(hash_working_directory: bool, direct_hits: u64) {
+    let _ = env_logger::try_init();
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache_system_test")
+        .tempdir()
+        .unwrap();
+
+    let Some(compiler) = find_gcc_or_clang() else {
+        return;
+    };
+
+    let source = tempdir.path().join("src/main.c");
+    write_backdated(&source, "int value = 1;\n");
+
+    let mut cfg = sccache_client_cfg(tempdir.path(), true);
+    let disk = cfg.cache.disk.as_mut().unwrap();
+    disk.preprocessor_cache_mode.hash_working_directory = hash_working_directory;
+    restart_local_daemon_with(tempdir.path(), &cfg);
+    zero_stats();
+
+    for name in ["build_a", "build_b"] {
+        let cwd = tempdir.path().join(name);
+        fs::create_dir(&cwd).unwrap();
+        compiler
+            .compile(&cwd, source.to_str().unwrap(), "main.o")
+            .assert()
+            .success();
+    }
+    // It is a hit in either case: the preprocessor output is the same.
+    get_stats(move |info| {
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(1, info.stats.cache_hits.all());
+        assert_eq!(direct_hits, info.stats.direct_cache_hits.all());
+    });
+
+    stop_local_daemon();
+}
+
 /// Basedirs make every checkout listed share one preprocessor cache entry, so
 /// the include files the entry records have to be checked in the tree being
 /// compiled. Two checkouts whose headers disagree cannot have the same object.
