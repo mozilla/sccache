@@ -443,5 +443,13 @@ mod test {
             filetime::set_file_mtime(&path, depend_mode.start_of_compilation.into()).unwrap();
             assert!(tree.finish(depend_mode, &["a.h"]).is_err(), "{changed}");
         }
+
+        // __DATE__ can have changed.
+        let tree = Tree::new();
+        let mut depend_mode = tree.depend_mode();
+        depend_mode.inputs.clear();
+        depend_mode.start_of_compilation = SystemTime::now() - Duration::from_secs(24 * 60 * 60);
+        let error = tree.finish(depend_mode, &[]).unwrap_err();
+        assert!(error.to_string().contains("date changed"), "{error}");
     }
 }

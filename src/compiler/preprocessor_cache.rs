@@ -1893,6 +1893,18 @@ mod test {
     }
 
     #[test]
+    fn test_digest_with_time_macros() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("header.h");
+        std::fs::write(&path, "__TIME__").unwrap();
+        let mut config = PreprocessorCacheModeConfig::default();
+        let digest = |config| digest_with_time_macros(&path, config, None).unwrap();
+        assert_eq!(digest(config), None);
+        config.ignore_time_macros = true;
+        assert!(digest(config).is_some());
+    }
+
+    #[test]
     fn test_file_digest_recent_file_not_cached() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("header.h");

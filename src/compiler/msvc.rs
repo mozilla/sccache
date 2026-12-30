@@ -4327,6 +4327,75 @@ mod test {
         assert!(response_file_contents(&["/I".into(), "@dir".into()]).is_none());
     }
 
+    /// Both commands get the same arguments as without the limit of the platform.
+    #[test]
+    fn test_long_command_line() {
+        let mut args = ovec!["-c", "foo.c", "-Fofoo.obj"];
+        args.extend((0..3000).map(|i| format!("-Imissing/{i:05}").into()));
+        let CompilerArguments::Ok(parsed_args) = parse_arguments(args) else {
+            panic!("not cacheable")
+        };
+        let f = TestFixture::new();
+        let (executable, cwd) = (&f.bins[0], f.tempdir.path());
+        // The arguments in `CL` are among the parsed ones already.
+        let env_vars = [("CL", "/DA"), ("INCLUDE", "inc")].map(|(k, v)| (k.into(), v.into()));
+        let creator = new_creator();
+        let next_command_gets = |expected: Vec<OsString>| {
+            creator.lock().unwrap().next_command_inspects(move |cmd| {
+                assert_eq!(cmd.env, [("INCLUDE".into(), "inc".into())]);
+                if cfg!(windows) {
+                    let [arg] = &*cmd.args else {
+                        panic!("{} arguments", cmd.args.len())
+                    };
+                    let mut file = File::open(arg.to_str().unwrap().strip_prefix('@').unwrap())?;
+                    let contents = read_text(&mut file, false)?;
+                    let args = SplitMsvcResponseFileArgs::from(&contents).map(OsString::from);
+                    assert!(args.eq(expected.iter().cloned()));
+                } else {
+                    assert_eq!(cmd.args, expected);
+                }
+                Ok(MockChild::new(exit_status(0), "", ""))
+            });
+        };
+
+        next_command_gets(preprocess_args(&parsed_args, false, false, false, false));
+        preprocess(
+            &creator,
+            executable,
+            &parsed_args,
+            cwd,
+            &env_vars,
+            false,
+            "",
+            false,
+            false,
+            false,
+        )
+        .wait()
+        .unwrap();
+
+        let transformer = &mut dist::PathTransformer::new();
+        let (command, ..) =
+            generate_compile_commands(transformer, executable, &parsed_args, cwd, &env_vars)
+                .unwrap();
+        next_command_gets(command.arguments);
+        let msvc = Msvc {
+            includes_prefix: String::new(),
+            is_clang: false,
+            version: None,
+            has_source_dependencies: true,
+        };
+        let (command, ..) = msvc
+            .generate_compile_commands(transformer, executable, &parsed_args, cwd, &env_vars, false)
+            .unwrap();
+        assert_eq!(command.get_cwd(), cwd);
+        assert_eq!(command.get_env_vars(), [("INCLUDE".into(), "inc".into())]);
+        let runtime = single_threaded_runtime();
+        let storage = std::sync::Arc::new(MockStorage::new(None, false));
+        let service = server::SccacheService::mock_with_storage(storage, runtime.handle().clone());
+        command.execute(&service, &creator).wait().unwrap();
+    }
+
     #[test]
     fn test_responsefile_relative_path() {
         // Generate the tempdir in the currentdir so we can use a relative path in this test.
@@ -4735,6 +4804,60 @@ mod test {
         );
         let expected_args = ovec!["-E", "-nologo", "-clang:-frewrite-includes", "--", "foo.c"];
         assert_eq!(cmd.args, expected_args);
+    }
+
+    #[test]
+    fn test_preprocess_with_a_depfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let preprocess_with = |arg: &str, is_clang, expected: Vec<OsString>| {
+            let args = ovec!["-c", "foo.c", "-Fofoo.obj", arg];
+            let CompilerArguments::Ok(parsed_args) =
+                super::parse_arguments(&args, dir.path(), is_clang)
+            else {
+                panic!("not cacheable: {arg}")
+            };
+            let creator = new_creator();
+            creator.lock().unwrap().next_command_inspects(move |cmd| {
+                assert_eq!(cmd.args, expected);
+                let includes = "Note: including file: a.h\n";
+                Ok(MockChild::new(exit_status(0), "int foo;", includes))
+            });
+            let prefix = "Note: including file: ";
+            preprocess(
+                &creator,
+                Path::new("cl"),
+                &parsed_args,
+                dir.path(),
+                &[],
+                false,
+                prefix,
+                false,
+                false,
+                is_clang,
+            )
+            .wait()
+            .unwrap()
+        };
+
+        let expected = ovec![
+            "-EP",
+            "-nologo",
+            "/sourceDependencies",
+            "foo.json",
+            "/WX-",
+            "foo.c"
+        ];
+        let output = preprocess_with("-sourceDependenciesfoo.json", false, expected);
+        assert_eq!(output.stdout, b"int foo;");
+
+        // clang-cl cannot write it itself.
+        let expected = ovec!["-EP", "-nologo", "-showIncludes", "foo.c"];
+        let output = preprocess_with("-depsfoo.d", true, expected);
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("foo.d")).unwrap(),
+            "foo.obj: foo.c a.h \nfoo.c:\na.h:\n"
+        );
     }
 
     #[test]

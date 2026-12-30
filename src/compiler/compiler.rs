@@ -2363,6 +2363,7 @@ mod test {
     use super::*;
     use crate::cache::disk::DiskCache;
     use crate::cache::{CacheMode, CacheRead};
+    use crate::compiler::preprocessor_cache::comparable_dir;
     use crate::config::PreprocessorCacheModeConfig;
     use crate::mock_command::*;
     use crate::test::mock_storage::MockStorage;
@@ -4322,6 +4323,125 @@ LLVM version: 6.0",
             ),
             "{result:?}"
         );
+    }
+
+    /// Two checkouts that share their results, and a compiler that only writes what
+    /// `cl.exe` would.
+    #[test_case(true ; "with source dependencies")]
+    #[test_case(false ; "with show includes")]
+    fn test_msvc_depend_mode_with_a_used_pch(has_source_dependencies: bool) {
+        let f = TestFixture::new();
+        let runtime = Runtime::new().unwrap();
+        let pool = runtime.handle().clone();
+        let [one, two] = ["one", "two"].map(|name| f.tempdir.path().join(name));
+        let storage = Arc::new(DiskCache::new(
+            f.tempdir.path().join("cache"),
+            u64::MAX,
+            &pool,
+            PreprocessorCacheModeConfig::default(),
+            CacheMode::ReadWrite,
+            [&one, &two].map(|dir| comparable_dir(dir).unwrap()).into(),
+        ));
+        let service = server::SccacheService::mock_with_storage(storage.clone(), pool.clone());
+        const PREFIX: &str = "Note: including file: ";
+        let msvc = Msvc {
+            includes_prefix: PREFIX.to_owned(),
+            is_clang: false,
+            version: None,
+            has_source_dependencies,
+        };
+        let compiler = runtime
+            .block_on(CCompiler::new(msvc, f.bins[0].clone(), &pool))
+            .unwrap();
+        let write = |path: PathBuf, contents: &str| {
+            std::fs::write(&path, contents).unwrap();
+            let backdated = std::time::SystemTime::now() - Duration::from_secs(10);
+            filetime::set_file_mtime(&path, backdated.into()).unwrap();
+        };
+        let predefined = "__DATE__ __TIME__ __TIMESTAMP__";
+        for dir in [&one, &two] {
+            std::fs::create_dir_all(dir.join("inc")).unwrap();
+            write(dir.join("a.c"), "#include <a.h>");
+            write(dir.join("inc/a.h"), "");
+            write(dir.join("a.pch"), predefined);
+        }
+
+        let compile = |dir: &Path, runs: Option<&'static str>| {
+            let creator = new_creator();
+            let cwd = dir.to_owned();
+            if let Some(object) = runs {
+                next_command_calls(&creator, move |_| {
+                    let header = cwd.join("inc").join("a.h");
+                    std::fs::write(cwd.join("a.obj"), object)?;
+                    if !has_source_dependencies {
+                        let stdout = format!("a.c\n{PREFIX}{}\n", header.display());
+                        return Ok(MockChild::new(exit_status(0), stdout, ""));
+                    }
+                    let data =
+                        serde_json::json!({ "Includes": [header], "PCH": cwd.join("a.pch") });
+                    let report = serde_json::json!({ "Data": data }).to_string();
+                    std::fs::write(cwd.join("a.obj.sccache"), report)?;
+                    Ok(MockChild::new(exit_status(0), "a.c\n", ""))
+                });
+            }
+            let arguments = ovec!["-c", "a.c", "-Iinc", "-Yup.h", "-Fpa.pch", "-Foa.obj"];
+            let env_vars = vec![("SCCACHE_DEPEND".into(), "1".into())];
+            let mut hasher = match compiler.parse_arguments(&arguments, dir, &env_vars) {
+                CompilerArguments::Ok(h) => h,
+                o => panic!("Bad result from parse_arguments: {:?}", o),
+            };
+            let result = runtime.block_on(async {
+                let (result, output) = hasher
+                    .get_cached_or_compile(
+                        &service,
+                        None,
+                        creator,
+                        storage.clone(),
+                        arguments,
+                        dir.to_owned(),
+                        env_vars,
+                        CacheControl::Default,
+                        pool.clone(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(output.stdout, b"a.c\n");
+                match result {
+                    CompileResult::CacheHit(..) => "hit",
+                    CompileResult::CacheMiss(.., stored) => {
+                        stored.await.unwrap();
+                        "miss"
+                    }
+                    CompileResult::NotCacheable(..) => "not cacheable",
+                    o => panic!("Unexpected compile result: {:?}", o),
+                }
+            });
+            let object = std::fs::read_to_string(dir.join("a.obj")).unwrap();
+            std::fs::remove_file(dir.join("a.obj")).unwrap();
+            (result, object)
+        };
+
+        assert_eq!(compile(&one, Some("first")), ("miss", "first".into()));
+        assert_eq!(compile(&two, None), ("hit", "first".into()));
+        write(two.join("inc/a.h"), "int i;");
+        assert_eq!(compile(&two, Some("second")), ("miss", "second".into()));
+        assert_eq!(compile(&one, None), ("hit", "first".into()));
+        assert_eq!(compile(&two, None), ("hit", "second".into()));
+
+        // What uses the time of the compile.
+        let pch = format!("{predefined} #define NOW __TIME__");
+        for (name, contents) in [
+            ("a.c", "__TIME__"),
+            ("inc/a.h", "__TIME__"),
+            ("a.pch", &pch),
+        ] {
+            let before = std::fs::read_to_string(one.join(name)).unwrap();
+            write(one.join(name), contents);
+            let expected = ("not cacheable", "now".into());
+            assert_eq!(compile(&one, Some("now")), expected, "{name}");
+            write(one.join(name), &before);
+        }
+        assert_eq!(compile(&one, None), ("hit", "first".into()));
     }
 
     // A compile that fails on the build server has to reach the client with its exit code; it used
