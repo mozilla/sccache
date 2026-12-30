@@ -38,6 +38,60 @@ services:
       - test
       - redis
 
+  redis-sentinel-master:
+    image: docker.io/library/redis:7-alpine
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "redis-cli", "ping"]
+    profiles:
+      - test
+      - redis
+
+  redis-sentinel-replica:
+    image: docker.io/library/redis:7-alpine
+    command: ["redis-server", "--replicaof", "redis-sentinel-master", "6379"]
+    depends_on:
+      redis-sentinel-master:
+        condition: service_healthy
+    healthcheck:
+      <<: *healthcheck
+      retries: 20
+      test: ["CMD-SHELL", "redis-cli --raw INFO replication | grep -q '^master_link_status:up'"]
+    profiles:
+      - test
+      - redis
+
+  redis-sentinel:
+    image: docker.io/library/redis:7-alpine
+    command:
+      - sh
+      - -c
+      - |
+        cat > /tmp/sentinel.conf <<'EOF'
+        port 26379
+        sentinel resolve-hostnames yes
+        sentinel monitor mymaster redis-sentinel-master 6379 1
+        sentinel down-after-milliseconds mymaster 2000
+        sentinel failover-timeout mymaster 6000
+        EOF
+        exec redis-sentinel /tmp/sentinel.conf
+    depends_on:
+      redis-sentinel-master:
+        condition: service_healthy
+      redis-sentinel-replica:
+        condition: service_healthy
+    healthcheck:
+      <<: *healthcheck
+      retries: 20
+      test:
+        - CMD-SHELL
+        - |
+          info=$$(redis-cli --raw -p 26379 SENTINEL master mymaster) || exit 1
+          printf '%s\n' "$$info" | awk 'p=="num-slaves"{s=$$0} {p=$$0} END{exit !(s==1)}'
+    profiles:
+      - test
+      - redis
+
   memcached:
     image: docker.io/library/memcached:latest
     ports:
@@ -148,6 +202,22 @@ services:
       <<: *common-env
       SCCACHE_REDIS_ENDPOINT: tcp://redis:6379
       TEST_NAME: redis
+      BACKEND_CHECK: redis
+    profiles:
+      - test
+      - redis
+
+  test-redis-sentinel:
+    <<: *test-runner
+    image: docker.io/library/rust:latest
+    entrypoint: /sccache/tests/integration/scripts/test-redis-sentinel.sh
+    depends_on:
+      redis-sentinel:
+        condition: service_healthy
+    environment:
+      <<: *common-env
+      SCCACHE_REDIS_ENDPOINT: redis-sentinel://redis-sentinel:26379/mymaster
+      TEST_NAME: redis-sentinel
       BACKEND_CHECK: redis
     profiles:
       - test
