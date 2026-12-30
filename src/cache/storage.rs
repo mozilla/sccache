@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use std::path::PathBuf;
+#[cfg(any_cache_remote)]
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -203,15 +205,18 @@ pub struct RemoteStorage {
     skip_cache_check: bool,
     read_timeout: Duration,
     write_timeout: Duration,
-    memcached_writes: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+    memcached_writes: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 #[cfg(any_cache_remote)]
 impl RemoteStorage {
     pub fn new(operator: opendal::Operator, basedirs: Vec<Vec<u8>>, rw_mode: CacheMode) -> Self {
-        // Stalled memcached writes are never cancelled, so cap how many can pile up.
+        // opendal puts the connection of a cancelled memcached request back in the
+        // pool with the reply unread, and later requests would get the wrong replies.
+        // So writes that time out keep running, and this caps how many can pile up.
+        // The other backends can cancel them.
         let memcached_writes = (operator.info().scheme() == "memcached")
-            .then(|| std::sync::Arc::new(tokio::sync::Semaphore::new(64)));
+            .then(|| Arc::new(tokio::sync::Semaphore::new(64)));
         Self {
             memcached_writes,
             operator,
@@ -235,6 +240,7 @@ impl RemoteStorage {
         path: &str,
         data: impl Into<opendal::Buffer> + Send + 'static,
     ) -> opendal::Result<()> {
+        use futures::future::OptionFuture;
         use opendal::{Error, ErrorKind};
 
         let timed_out = || {
@@ -244,15 +250,15 @@ impl RemoteStorage {
             )
         };
         let deadline = tokio::time::Instant::now() + self.write_timeout;
-        let slot = match &self.memcached_writes {
-            Some(slots) => Some(
-                tokio::time::timeout_at(deadline, slots.clone().acquire_owned())
-                    .await
-                    .map_err(|_| timed_out())?
-                    .expect("semaphore is never closed"),
-            ),
-            None => None,
-        };
+        let slot = OptionFuture::from(
+            self.memcached_writes
+                .clone()
+                .map(|slots| tokio::time::timeout_at(deadline, slots.acquire_owned())),
+        )
+        .await
+        .transpose()
+        .map_err(|_| timed_out())?
+        .map(|slot| slot.expect("semaphore is never closed"));
 
         let operator = self.operator.clone();
         let path = path.to_owned();
@@ -265,9 +271,7 @@ impl RemoteStorage {
             Ok(Ok(result)) => result.map(|_| ()),
             Ok(Err(e)) => Err(Error::new(ErrorKind::Unexpected, "write task failed").set_source(e)),
             Err(_) => {
-                // memcached puts a cancelled request's connection back in the pool
-                // with the reply unread, and the next request would take that reply
-                // for its own, so leave its writes running.
+                // Cancelling a memcached write is not safe, see `RemoteStorage::new`.
                 if self.memcached_writes.is_none() {
                     write.abort();
                 }
@@ -511,8 +515,7 @@ mod test {
                 assert_eq!(storage.memcached_writes.is_some(), scheme == "memcached");
                 if storage.memcached_writes.is_some() {
                     // The first write never finishes, so the second gets no slot.
-                    storage.memcached_writes =
-                        Some(std::sync::Arc::new(tokio::sync::Semaphore::new(1)));
+                    storage.memcached_writes = Some(Arc::new(tokio::sync::Semaphore::new(1)));
                 }
 
                 for _ in 0..2 {
