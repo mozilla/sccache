@@ -1561,6 +1561,8 @@ counted_array!(static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("-Z", ArgUnstable, CanBeSeparated, Unstable),
     take_arg!("-l", ArgLinkLibrary, CanBeSeparated, LinkLibrary),
     take_arg!("-o", PathBuf, CanBeSeparated, TooHardPath),
+    // cargo's version probe. Listed so it isn't taken for clustered short options.
+    flag!("-vV", NotCompilationFlag),
 ]);
 
 /// Split the contents of a rustc `@response` file into arguments.
@@ -1913,7 +1915,7 @@ fn parse_arguments(
                         // either, so an input they name would be left out of the cache key.
                         let flag = flag.to_string_lossy();
                         let undecoded = match flag.strip_prefix("--") {
-                            Some(long) => long.split('=').next().unwrap_or(long).len() == 1,
+                            Some(long) => long.find('=').unwrap_or(long.len()) == 1,
                             None => flag.len() > 2,
                         };
                         if undecoded {
@@ -4288,6 +4290,14 @@ LLVM version: 15.0.2
             "out"
         );
         assert!(matches!(o, CompilerArguments::CannotCache(..)), "{o:?}");
+    }
+
+    #[test]
+    fn test_parse_arguments_version_probe() {
+        assert_eq!(
+            CompilerArguments::NotCompilation,
+            _parse_arguments(&["-vV".into()])
+        );
     }
 
     #[test_case("-g" ; "debuginfo")]
