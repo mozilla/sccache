@@ -531,12 +531,7 @@ pub fn digest_with_time_macros(
     config: PreprocessorCacheModeConfig,
     tree_root: Option<&Path>,
 ) -> anyhow::Result<Option<String>> {
-    let (digest, finder) = match tree_root {
-        Some(root) => {
-            Digest::reader_sync_time_macros(&*mangle_depfile(&std::fs::read(path)?, root)?)?
-        }
-        None => file_digest(path, None)?,
-    };
+    let (digest, finder) = digest_cache::file_digest_in(tree_root, path, None, SystemTime::now())?;
     if config.ignore_time_macros {
         return Ok(Some(digest));
     }
@@ -562,6 +557,7 @@ mod digest_cache {
     use super::*;
     use std::collections::HashMap;
     use std::fs::File;
+    use std::io::Read;
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     #[cfg(windows)]
@@ -699,6 +695,7 @@ mod digest_cache {
     #[derive(Debug)]
     pub(super) struct CachedFileDigest {
         stat: FileStat,
+        tree_root: Option<PathBuf>,
         digest: String,
         found_date: bool,
         found_time: bool,
@@ -707,6 +704,7 @@ mod digest_cache {
 
     /// The digest remembered for `path`, if the file has not changed since.
     fn remembered_file_digest(
+        tree_root: Option<&Path>,
         path: &Path,
         lstat: Option<&Metadata>,
     ) -> Option<(String, TimeMacroFinder)> {
@@ -714,7 +712,9 @@ mod digest_cache {
         // it is now, which is what the digest has to match.
         let stat = FileStat::of_path(path, lstat).ok()?;
         let digests = FILE_DIGESTS.lock().unwrap_or_else(|e| e.into_inner());
-        let cached = digests.get(path).filter(|cached| cached.stat == stat)?;
+        let cached = digests
+            .get(path)
+            .filter(|cached| cached.stat == stat && cached.tree_root.as_deref() == tree_root)?;
         let finder = TimeMacroFinder::with_found(
             cached.found_date,
             cached.found_time,
@@ -730,14 +730,31 @@ mod digest_cache {
         lstat: Option<&Metadata>,
         now: SystemTime,
     ) -> anyhow::Result<(String, TimeMacroFinder)> {
-        if let Some(cached) = remembered_file_digest(path, lstat) {
+        file_digest_in(None, path, lstat, now)
+    }
+
+    /// [`file_digest_at`] of the contents with `tree_root` left out, if there is one.
+    pub(super) fn file_digest_in(
+        tree_root: Option<&Path>,
+        path: &Path,
+        lstat: Option<&Metadata>,
+        now: SystemTime,
+    ) -> anyhow::Result<(String, TimeMacroFinder)> {
+        if let Some(cached) = remembered_file_digest(tree_root, path, lstat) {
             return Ok(cached);
         }
 
-        let file = File::open(path)?;
+        let mut file = File::open(path)?;
         // From the open file rather than the path, so that it describes what is read.
         let stat = FileStat::of_file(&file).ok();
-        let (digest, finder) = Digest::reader_sync_time_macros(&file)?;
+        let (digest, finder) = match tree_root {
+            Some(root) => {
+                let mut contents = vec![];
+                file.read_to_end(&mut contents)?;
+                Digest::reader_sync_time_macros(&*mangle_depfile(&contents, root)?)?
+            }
+            None => Digest::reader_sync_time_macros(&file)?,
+        };
         // Not remembered if it changed while being read.
         if let Some(stat) = stat
             && stat.is_settled(now)
@@ -751,6 +768,7 @@ mod digest_cache {
                 path.to_owned(),
                 CachedFileDigest {
                     stat,
+                    tree_root: tree_root.map(Path::to_owned),
                     digest: digest.clone(),
                     found_date: finder.found_date(),
                     found_time: finder.found_time(),
@@ -1025,7 +1043,7 @@ impl std::error::Error for Error {}
 mod test {
     use crate::util::{HASH_BUFFER_SIZE, MAX_TIME_MACRO_HAYSTACK_LEN};
 
-    use super::digest_cache::{FILE_DIGESTS, FileStat, file_digest_at};
+    use super::digest_cache::{FILE_DIGESTS, FileStat, file_digest_at, file_digest_in};
     use super::*;
     use std::time::Duration;
 
@@ -1846,6 +1864,32 @@ mod test {
             Digest::reader_sync(&b"#define B __TIME__\n"[..]).unwrap()
         );
         assert!(new_finder.found_time() && !new_finder.found_date());
+    }
+
+    #[test]
+    fn test_file_digest_cache_with_tree_root() {
+        let later = SystemTime::now() + Duration::from_secs(60);
+        let trees = ["a", "b"].map(|name| {
+            let dir = tempfile::Builder::new().prefix(name).tempdir().unwrap();
+            let path = dir.path().join("header.h");
+            std::fs::write(&path, format!("// {}\n", path.display())).unwrap();
+            (dir, path)
+        });
+        let digest = |root, path| file_digest_in(root, path, None, later).unwrap().0;
+        let [a, b] = trees.each_ref().map(|(dir, path)| {
+            let first = digest(Some(dir.path()), path);
+            assert!(is_digest_cached(path));
+            assert_eq!(digest(Some(dir.path()), path), first);
+            // Not the one remembered for another root.
+            assert_ne!(digest(None, path), first);
+            assert_eq!(digest(Some(dir.path()), path), first);
+            first
+        });
+        assert_eq!(a, b);
+
+        let (dir, path) = &trees[0];
+        rewrite_with_new_ctime(path, b"int x;\n");
+        assert_ne!(digest(Some(dir.path()), path), a);
     }
 
     #[test]
