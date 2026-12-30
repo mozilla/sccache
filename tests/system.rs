@@ -2464,9 +2464,10 @@ fn test_basedirs_preprocessor_cache_checks_own_tree() {
 
 /// The same goes for a header next to the checkouts, which each of them can have
 /// its own of.
-#[test]
+#[test_case(false ; "absolute source")]
+#[test_case(true ; "relative source")]
 #[cfg(all(unix, not(target_os = "macos")))]
-fn test_basedirs_preprocessor_cache_checks_header_next_to_the_tree() {
+fn test_basedirs_preprocessor_cache_checks_header_next_to_the_tree(relative: bool) {
     let _ = env_logger::try_init();
     let tempdir = tempfile::Builder::new()
         .prefix("sccache_system_test")
@@ -2485,6 +2486,8 @@ fn test_basedirs_preprocessor_cache_checks_header_next_to_the_tree() {
     };
     for (tree, value) in trees.iter().zip([111, 222]) {
         write_backdated(&tree.join("main.c"), source);
+        // Must not be taken for the header.
+        write_backdated(&tree.join("next/next.h"), "#define VALUE 0\n");
         write_header(tree, value);
     }
 
@@ -2497,7 +2500,11 @@ fn test_basedirs_preprocessor_cache_checks_header_next_to_the_tree() {
     zero_stats();
 
     let compile = |tree: &Path| {
-        let source = tree.join("main.c");
+        let source = if relative {
+            PathBuf::from("main.c")
+        } else {
+            tree.join("main.c")
+        };
         compiler
             .compile(tree, source.to_str().unwrap(), "main.o")
             .assert()

@@ -845,21 +845,24 @@ fn encode_dir(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 /// `path` without `.` and `..`, except for the `..` that lead out of `tree_root`: another
-/// checkout has to look for that header next to its own root.
+/// checkout has to look for that header next to its own root. A relative path keeps those
+/// it starts with.
 pub fn normalize_include_path(path: &Path, tree_root: Option<&Path>) -> std::io::Result<PathBuf> {
-    let mut encoded = vec![];
-    encode_path(&mut encoded, path)?;
-    let basedir = tree_root.map(comparable_dir).transpose()?;
-    let Some(tree_root) =
-        tree_root.filter(|_| basedir_prefix_len(&encoded, basedir.as_slice()).is_some())
-    else {
-        return Ok(normalize_path(path));
+    let root_len = if path.is_relative() {
+        0
+    } else {
+        let mut encoded = vec![];
+        encode_path(&mut encoded, path)?;
+        let basedir = tree_root.map(comparable_dir).transpose()?;
+        let Some(tree_root) =
+            tree_root.filter(|_| basedir_prefix_len(&encoded, basedir.as_slice()).is_some())
+        else {
+            return Ok(normalize_path(path));
+        };
+        tree_root.components().count()
     };
-    let mut components = path.components();
-    let root: PathBuf = components
-        .by_ref()
-        .take(tree_root.components().count())
-        .collect();
+    let mut components = path.components().filter(|c| *c != Component::CurDir);
+    let root: PathBuf = components.by_ref().take(root_len).collect();
     let mut normalized = root.clone();
     for component in components {
         if component == Component::ParentDir && normalized != root && !normalized.ends_with("..") {
@@ -1242,6 +1245,14 @@ mod test {
             let path = root.join(path);
             let normalized = normalize_include_path(&path, Some(&root)).unwrap();
             assert_eq!(normalized, expected);
+        }
+        for (path, expected) in [
+            ("./src/../x.h", "x.h"),
+            ("./../next/x.h", "../next/x.h"),
+            ("src/../../../x.h", "../../x.h"),
+        ] {
+            let normalized = normalize_include_path(Path::new(path), Some(&root)).unwrap();
+            assert_eq!(normalized, Path::new(expected));
         }
         // Not a path from the root of this compilation.
         let path = root.join("../next/x.h");
