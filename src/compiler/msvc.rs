@@ -661,10 +661,15 @@ fn is_cl_env_var(key: &OsStr) -> bool {
 
 /// `cl` applies `CL` and `_CL_` itself, so drop them after they have been
 /// folded into the command line.
+///
+/// `VS_UNICODE_OUTPUT` is dropped too: MSBuild sets it to a handle of its own
+/// process, and `cl` writes its diagnostics to that handle instead of stdout.
+/// The handle is not valid in a compiler spawned by the sccache server, so the
+/// diagnostics would be lost.
 fn without_cl_env_vars(env_vars: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
     env_vars
         .iter()
-        .filter(|(key, _)| !is_cl_env_var(key))
+        .filter(|(key, _)| !is_cl_env_var(key) && !env_var_name_matches(key, "VS_UNICODE_OUTPUT"))
         .cloned()
         .collect()
 }
@@ -700,7 +705,7 @@ pub fn parse_arguments(
 
     // Custom iterator to expand `@` arguments which stand for reading a file
     // and interpreting it as a list of more arguments.
-    let it = ExpandIncludeFile::new(cwd, arguments);
+    let it = ExpandIncludeFile::new(cwd, arguments, is_clang);
     let mut it = ArgsIter::new(it, (&ARGS[..], &SLASH_ARGS[..]));
     if is_clang {
         it = it.with_double_dashes();
@@ -820,10 +825,14 @@ pub fn parse_arguments(
                         .iter_os_strings(),
                 );
             }
-            Some(ExternalIncludePath(_)) => common_args.extend(
-                arg.normalize(NormalizedDisposition::Separated)
-                    .iter_os_strings(),
-            ),
+            Some(ExternalIncludePath(_)) => {
+                let arg = arg.normalize(NormalizedDisposition::Separated);
+                // Splitting `/external:I@file` makes clang-cl expand the file.
+                if arg.emits_at_file() {
+                    cannot_cache!("@");
+                }
+                common_args.extend(arg.iter_os_strings());
+            }
             // We ignore -MP and -FS and never pass them down to the compiler.
             //
             // -MP tells the compiler to build with multiple processes and is used
@@ -956,7 +965,11 @@ pub fn parse_arguments(
                 Some(s) if s.len() == 2 => NormalizedDisposition::Concatenated,
                 _ => NormalizedDisposition::Separated,
             };
-            for arg in arg.normalize(norm).iter_os_strings() {
+            let arg = arg.normalize(norm);
+            if arg.emits_at_file() {
+                cannot_cache!("@");
+            }
+            for arg in arg.iter_os_strings() {
                 append_fn(arg, args);
             }
         }
@@ -1498,15 +1511,18 @@ struct ExpandIncludeFile<'a> {
     /// These are also reversed compared to the order in the response file,
     /// so they can be visited in front-to-back order by popping from the end.
     stack: Vec<OsString>,
+    /// clang-cl reads response files as UTF-8, where cl.exe uses the code page.
+    is_clang: bool,
 }
 
 impl<'a> ExpandIncludeFile<'a> {
-    pub fn new(cwd: &'a Path, args: &[OsString]) -> Self {
+    pub fn new(cwd: &'a Path, args: &[OsString], is_clang: bool) -> Self {
         ExpandIncludeFile {
             // Reverse the provided iterator so we can pop from end to visit in the original order.
             args: args.iter().rev().map(|a| a.to_owned()).collect(),
             stack: Vec::new(),
             cwd,
+            is_clang,
         }
     }
 }
@@ -1531,7 +1547,9 @@ impl Iterator for ExpandIncludeFile<'_> {
             };
             let file_path = self.cwd.join(file_arg);
             // Read the contents of the response file, accounting for non-utf8 encodings.
-            let content = match File::open(&file_path).and_then(|mut file| read_text(&mut file)) {
+            let content = match File::open(&file_path)
+                .and_then(|mut file| read_text(&mut file, self.is_clang))
+            {
                 Ok(content) => content,
                 Err(err) => {
                     debug!("failed to read @-file `{}`: {}", file_path.display(), err);
@@ -1561,8 +1579,9 @@ fn decode_with_codepage(codepage: u32, buf: &[u8]) -> io::Result<String> {
 }
 
 /// Reads text with a UTF-8 or UTF-16 BOM; without a BOM, uses the Windows ANSI code page
-/// (GetACP) on Windows and Windows-1252 on other platforms.
-fn read_text<R>(reader: &mut R) -> io::Result<String>
+/// (GetACP) on Windows and Windows-1252 on other platforms. clang-cl reads it as UTF-8 instead.
+/// Text that doesn't decode is an error, so the `@file` is left for the compiler to read.
+fn read_text<R>(reader: &mut R, is_clang: bool) -> io::Result<String>
 where
     R: Read,
 {
@@ -1571,11 +1590,16 @@ where
 
     // Without a BOM, cl.exe reads response files in the system ANSI code page.
     #[cfg(windows)]
-    if encoding_rs::Encoding::for_bom(&buf).is_none() {
+    if !is_clang && encoding_rs::Encoding::for_bom(&buf).is_none() {
         return decode_with_codepage(windows_sys::Win32::Globalization::CP_ACP, &buf);
     }
 
-    let (result, _, has_error) = encoding_rs::WINDOWS_1252.decode(&buf);
+    let encoding = if is_clang {
+        encoding_rs::UTF_8
+    } else {
+        encoding_rs::WINDOWS_1252
+    };
+    let (result, _, has_error) = encoding.decode(&buf);
 
     if has_error {
         Err(io::Error::new(
@@ -2137,6 +2161,44 @@ mod test {
         let args = ovec!["-c", "-Fofoo.obj", "foo.c", "--", "-fPIC"];
         assert_eq!(
             CompilerArguments::CannotCache("multiple input files", Some("[\"-fPIC\"]".to_string())),
+            parse_arguments_clang(args)
+        );
+    }
+
+    #[test]
+    fn parse_clang_response_file_is_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let rsp = dir.path().join("args.rsp");
+        // UTF-8 "é" without a BOM: clang-cl reads it as one character.
+        std::fs::write(&rsp, "-DFOO=café\n").unwrap();
+        let at_file = OsString::from(format!("@{}", rsp.display()));
+        let args = vec![OsString::from("-c"), OsString::from("foo.c"), at_file];
+        let ParsedArguments {
+            preprocessor_args, ..
+        } = match parse_arguments_clang(args.clone()) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_eq!(ovec!["-DFOO=café"], preprocessor_args);
+
+        // A BOM names another encoding.
+        let utf16: Vec<u8> = "\u{feff}-DFOO=café\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        std::fs::write(&rsp, utf16).unwrap();
+        let ParsedArguments {
+            preprocessor_args, ..
+        } = match parse_arguments_clang(args.clone()) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_eq!(ovec!["-DFOO=café"], preprocessor_args);
+
+        // Bytes that aren't UTF-8 are left to the compiler: the @file is not expanded.
+        std::fs::write(&rsp, b"-DFOO=caf\xe9\n").unwrap();
+        assert_eq!(
+            CompilerArguments::CannotCache("@", None),
             parse_arguments_clang(args)
         );
     }
@@ -2805,6 +2867,21 @@ mod test {
         assert!(preprocessor_args.is_empty());
         assert_eq!(common_args, ovec!["-Zi", "-Fdoutput/foo"]);
         assert!(!msvc_show_includes);
+    }
+
+    #[test]
+    fn test_parse_arguments_split_option_at_file() {
+        for args in [
+            ovec!["-c", "foo.c", "-Fofoo.obj", "-external:I@rsp"],
+            ovec!["-c", "foo.c", "-Fofoo.obj", "-Xclang", "-include@rsp"],
+            ovec!["-c", "foo.c", "-Fofoo.obj", "-clang:-include@rsp"],
+        ] {
+            assert_eq!(
+                CompilerArguments::CannotCache("@", None),
+                parse_arguments(args.clone()),
+                "{args:?}"
+            );
+        }
     }
 
     #[test]
@@ -3986,6 +4063,62 @@ mod test {
                     .env_vars
                     .iter()
                     .any(|(key, value)| key == "INCLUDE" && value == "C:\\inc")
+            );
+        }
+        #[cfg(not(feature = "dist-client"))]
+        assert!(dist_command.is_none());
+    }
+
+    #[test]
+    fn test_compile_strips_vs_unicode_output() {
+        let msvc = Msvc {
+            includes_prefix: String::new(),
+            is_clang: false,
+            version: None,
+        };
+        let cwd = std::env::current_dir().unwrap();
+        let args = ovec!["-c", "foo.c", "-Fofoo.obj"];
+        let env = vec![
+            ("VS_UNICODE_OUTPUT".into(), "1956".into()),
+            ("INCLUDE".into(), "C:\\inc".into()),
+        ];
+        let parsed_args = match msvc.parse_arguments(&args, &cwd, &env) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        let f = TestFixture::new();
+        let compiler = &f.bins[0];
+        let mut path_transformer = dist::PathTransformer::new();
+        let (command, dist_command, _) = generate_compile_commands(
+            &mut path_transformer,
+            compiler,
+            &parsed_args,
+            f.tempdir.path(),
+            &env,
+        )
+        .unwrap();
+        assert!(
+            command
+                .env_vars
+                .iter()
+                .all(|(key, _)| key != "VS_UNICODE_OUTPUT"),
+            "VS_UNICODE_OUTPUT reached the compile command: {:?}",
+            command.env_vars
+        );
+        assert!(
+            command
+                .env_vars
+                .iter()
+                .any(|(key, value)| key == "INCLUDE" && value == "C:\\inc")
+        );
+        #[cfg(feature = "dist-client")]
+        {
+            let dist_command = dist_command.expect("dist command");
+            assert!(
+                dist_command
+                    .env_vars
+                    .iter()
+                    .all(|(key, _)| key != "VS_UNICODE_OUTPUT")
             );
         }
         #[cfg(not(feature = "dist-client"))]

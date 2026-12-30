@@ -34,15 +34,14 @@ fallback of its own.
 
 ## Credentials
 
-Sccache is able to load credentials from various sources. Including:
+Sccache is able to load credentials from various sources, tried in this order:
 
-- User Input: If `SCCACHE_GCS_KEY_PATH` has been set, we will load from this file
-  first.
+- [Task Cluster](https://taskcluster.net/): If `SCCACHE_GCS_CREDENTIALS_URL` has
+  been set, we will load a token from this url.
+- User Input: If `SCCACHE_GCS_KEY_PATH` has been set, we will load from this file,
+  otherwise from `GOOGLE_APPLICATION_CREDENTIALS`.
   - Service accounts JSONs
   - External accounts JSONs
-- [Task Cluster](https://taskcluster.net/): If `SCCACHE_GCS_CREDENTIALS_URL` has
-  been set, we will load token from this url first.
-- Static: `GOOGLE_APPLICATION_CREDENTIALS`
 - Well-known locations:
   - Windows: `%APPDATA%\gcloud\application_default_credentials.json`
   - macOS/Linux:

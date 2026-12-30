@@ -69,6 +69,7 @@ use tokio::{
 };
 use tokio_serde::Framed;
 use tokio_util::codec::{LengthDelimitedCodec, length_delimited};
+use tokio_util::sync::CancellationToken;
 use tower_service::Service;
 use unit_prefix::NumberPrefix;
 
@@ -772,6 +773,7 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
 
         // Create our "server future" which will simply handle all incoming
         // connections in separate tasks.
+        let listener_closed = service.listener_closed.clone();
         let server = async move {
             loop {
                 let socket = listener.accept().await?;
@@ -824,6 +826,10 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
                 _res = shutdown_idle.fuse() => Ok::<_, io::Error>(()),
             }
         })?;
+
+        // Dropping the accept future releases the address. Wake shutdown RPCs
+        // before waiting for clients, since those RPCs are themselves active.
+        listener_closed.cancel();
 
         const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
         info!(
@@ -918,6 +924,8 @@ where
     /// (reset the idle timer) and this channel can also be used to shut down
     /// the entire server immediately via a message.
     tx: mpsc::Sender<ServerMessage>,
+    /// Cancelled once the listener is dropped, so that shutdown RPCs can reply.
+    listener_closed: CancellationToken,
 
     /// Information tracking how many services (connected clients) are active.
     /// This field causes [WaitUntilZero] to wait until this struct drops.
@@ -1003,6 +1011,7 @@ where
                     future::try_join(
                         async {
                             let _ = tx.send(ServerMessage::Shutdown).await;
+                            me.listener_closed.cancelled().await;
                             Ok(())
                         },
                         me.get_info(),
@@ -1123,6 +1132,7 @@ where
             rt,
             creator: C::new(client),
             tx,
+            listener_closed: CancellationToken::new(),
             info,
             notification_tx: None,
         }
@@ -1146,6 +1156,7 @@ where
             rt,
             creator: C::new(&client),
             tx,
+            listener_closed: CancellationToken::new(),
             info,
             notification_tx: None,
         }
@@ -1183,6 +1194,7 @@ where
             rt: rt.clone(),
             creator: C::new(&client),
             tx,
+            listener_closed: CancellationToken::new(),
             info,
             notification_tx: None,
         }
@@ -1875,6 +1887,16 @@ impl PerLanguageCount {
         self.adv_counts.get(key)
     }
 
+    /// The per-language counts, keyed by language.
+    pub fn counts(&self) -> &BTreeMap<String, u64> {
+        &self.counts
+    }
+
+    /// The per-language-and-compiler counts, keyed by `language (compiler)`.
+    pub fn adv_counts(&self) -> &BTreeMap<String, u64> {
+        &self.adv_counts
+    }
+
     pub fn new() -> PerLanguageCount {
         Self::default()
     }
@@ -1956,7 +1978,9 @@ impl std::ops::AddAssign for ServerStats {
         self.requests_executed += rhs.requests_executed;
         self.cache_errors += rhs.cache_errors;
         self.cache_hits += rhs.cache_hits;
+        self.direct_cache_hits += rhs.direct_cache_hits;
         self.cache_misses += rhs.cache_misses;
+        self.direct_cache_misses += rhs.direct_cache_misses;
         self.cache_timeouts += rhs.cache_timeouts;
         self.cache_read_errors += rhs.cache_read_errors;
         self.non_cacheable_compilations += rhs.non_cacheable_compilations;
@@ -2020,12 +2044,23 @@ impl ServerStatsWriter for StdoutServerStatsWriter {
     }
 }
 
+/// The rustc crate types sccache does not cache. Anything else comes from the command line as-is,
+/// so it is counted under one key: a new key per value would grow the stats map without bound.
+const UNCACHED_CRATE_TYPES: &[&str] = &["bin", "cdylib", "dylib", "proc-macro"];
+
 impl ServerStats {
     fn record_not_cacheable(&mut self, why: &str, extra_info: Option<&str>) {
         self.requests_not_cacheable += 1;
         let reason = match (why, extra_info) {
             ("crate-type", Some(crate_type)) if crate_type != NO_CRATE_TYPE_PASSED => {
-                format!("crate-type ({crate_type})")
+                if crate_type
+                    .split(',')
+                    .all(|t| UNCACHED_CRATE_TYPES.contains(&t))
+                {
+                    format!("crate-type ({crate_type})")
+                } else {
+                    "crate-type (unknown)".to_string()
+                }
             }
             _ => why.to_string(),
         };
@@ -2799,6 +2834,20 @@ mod tests {
     }
 
     #[test]
+    fn test_direct_cache_counts_of_clients_are_added_up() {
+        let kind = CompilerKind::C(crate::compiler::CCompilerKind::Gcc);
+        let mut delta = ServerStats::default();
+        delta.direct_cache_hits.increment(&kind, &Language::C);
+        delta.direct_cache_misses.increment(&kind, &Language::C);
+
+        let mut stats = delta.clone();
+        stats += delta;
+
+        assert_eq!(stats.direct_cache_hits.all(), 2);
+        assert_eq!(stats.direct_cache_misses.all(), 2);
+    }
+
+    #[test]
     fn test_print_cache_hits_rate_default_server_stats() {
         let stats = ServerStats::default();
 
@@ -3315,6 +3364,24 @@ mod tests {
         assert_eq!(stats.not_cached.get("crate-type (proc-macro)"), Some(&1));
         assert_eq!(stats.not_cached.get("crate-type"), Some(&1));
         assert_eq!(stats.not_cached.get("missing input"), Some(&1));
+    }
+
+    #[test]
+    fn unknown_crate_type_values_share_one_stats_key() {
+        let mut stats = ServerStats::default();
+        for i in 0..1000 {
+            stats.record_not_cacheable("crate-type", Some(&format!("made-up-{i}")));
+        }
+        stats.record_not_cacheable("crate-type", Some("bin,made-up-x"));
+        stats.record_not_cacheable("crate-type", Some("bin,proc-macro"));
+
+        assert_eq!(stats.requests_not_cacheable, 1002);
+        assert_eq!(stats.not_cached.get("crate-type (unknown)"), Some(&1001));
+        assert_eq!(
+            stats.not_cached.get("crate-type (bin,proc-macro)"),
+            Some(&1)
+        );
+        assert_eq!(stats.not_cached.len(), 2);
     }
 
     #[test]

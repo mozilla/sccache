@@ -604,7 +604,9 @@ fn dep_info_key(
         arg.hash(&mut HashToDigest { digest: &mut m });
     }
     m.delimiter(b"cwd");
-    cwd.hash(&mut HashToDigest { digest: &mut m });
+    // Hash the raw bytes with a length prefix. `Path`'s own Hash skips the
+    // separators, so `crates/payments/auth` and `cratespaym/ent/sauth` would collide.
+    cwd.as_os_str().hash(&mut HashToDigest { digest: &mut m });
     m.delimiter(b"env");
     let mut env_vars: Vec<_> = env_vars
         .iter()
@@ -1849,7 +1851,8 @@ fn parse_arguments(
             Some(OutDir(value)) => output_dir = Some(value.clone()),
             Some(Extern(ArgExtern { path, .. })) => externs.extend(path.clone()),
             Some(CodeGen(ArgCodegen { opt, value })) => {
-                match (opt.as_ref(), value) {
+                // rustc takes `-C extra_filename` as well as `-C extra-filename`.
+                match (opt.replace('_', "-").as_str(), value) {
                     ("extra-filename", Some(value)) => extra_filename = Some(value.to_owned()),
                     ("extra-filename", None) => cannot_cache!("extra-filename"),
                     ("linker", Some(value)) => linker = Some(value.to_owned()),
@@ -1913,7 +1916,14 @@ fn parse_arguments(
         // strip colors if necessary.
         match arg.get_data() {
             Some(Color(_)) => {}
-            _ => args.push(arg.normalize(NormalizedDisposition::Separated)),
+            _ => {
+                let arg = arg.normalize(NormalizedDisposition::Separated);
+                // Re-emitting a joined option as `--flag @file` makes rustc expand the file.
+                if arg.emits_at_file() {
+                    cannot_cache!("@");
+                }
+                args.push(arg);
+            }
         }
     }
 
@@ -1979,29 +1989,24 @@ fn parse_arguments(
         cannot_cache!("unsupported --emit");
     }
 
-    // Figure out the dep-info filename, if emitting dep-info.
-    let dep_info = if emit.contains("dep-info") {
-        let mut dep_info = crate_name.clone();
-        if let Some(extra_filename) = extra_filename.clone() {
-            dep_info.push_str(&extra_filename[..]);
-        }
-        dep_info.push_str(".d");
-        Some(dep_info)
-    } else {
-        None
+    // rustc names the dep-info and gcno files by replacing the extension of the crate name plus
+    // extra-filename, so `-C extra-filename=-1.2.3` gives `<crate>-1.2.d`.
+    let mut file_stem = crate_name.clone();
+    if let Some(extra_filename) = extra_filename {
+        file_stem.push_str(&extra_filename);
+    }
+    let with_extension = |extension: &str| {
+        Path::new(&file_stem)
+            .with_extension(extension)
+            .to_string_lossy()
+            .into_owned()
     };
 
+    // Figure out the dep-info filename, if emitting dep-info.
+    let dep_info = emit.contains("dep-info").then(|| with_extension("d"));
+
     // Figure out the gcno filename, if producing gcno files with `-Zprofile`.
-    let gcno = if gcno && emit.contains("link") {
-        let mut gcno = crate_name.clone();
-        if let Some(extra_filename) = extra_filename {
-            gcno.push_str(&extra_filename[..]);
-        }
-        gcno.push_str(".gcno");
-        Some(gcno)
-    } else {
-        None
-    };
+    let gcno = (gcno && emit.contains("link")).then(|| with_extension("gcno"));
 
     // Locate all static libs specified on the commandline.
     let staticlibs = static_lib_names
@@ -2147,13 +2152,17 @@ where
                 )
             })
             .collect();
-        // `filtered_arguments` omits --emit and --out-dir arguments.
+        // `filtered_arguments` omits --emit, --out-dir and -C extra-filename arguments.
         // It's used for invoking rustc with `--emit=dep-info` to get the list of
-        // source files for this crate.
+        // source files for this crate. That run passes `-o`, which makes rustc warn
+        // that it ignores extra-filename.
         let filtered_arguments = os_string_arguments
             .iter()
             .filter_map(|(arg, val)| {
-                if arg == "--emit" || arg == "--out-dir" {
+                let extra_filename = val
+                    .as_ref()
+                    .is_some_and(|v| v.to_string_lossy().starts_with("extra-filename="));
+                if arg == "--emit" || arg == "--out-dir" || extra_filename {
                     None
                 } else {
                     Some((arg, val))
@@ -3679,6 +3688,13 @@ mod test {
     }
 
     #[test]
+    fn test_dep_info_key_separates_cwd_components() {
+        let key = |cwd: &str| dep_info_key(&[], "1.0", &[], Path::new(cwd), &[]);
+        assert_eq!(key("crates/payments/auth"), key("crates/payments/auth"));
+        assert_ne!(key("crates/payments/auth"), key("cratespaym/ent/sauth"));
+    }
+
+    #[test]
     fn rust_dist_toolchain_weak_key_tracks_sysroot_path() {
         let mut base = Digest::new();
         base.update(b"same-toolchain-contents");
@@ -3745,6 +3761,55 @@ host: x86_64-unknown-linux-gnu
 release: 1.66.1
 LLVM version: 15.0.2
 "#;
+
+    #[test]
+    fn test_parse_arguments_dep_info_and_gcno_names_follow_extension() {
+        // rustc replaces the extension of the crate-name plus extra-filename.
+        let h = parses!(
+            "--emit",
+            "link,dep-info",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "answer",
+            "--crate-type",
+            "lib",
+            "-C",
+            "extra-filename=-1.2.3"
+        );
+        assert_eq!(h.dep_info.unwrap().to_str(), Some("answer-1.2.d"));
+        // rustc accepts underscores in -C option names too.
+        let h = parses!(
+            "--emit",
+            "link,dep-info",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "answer",
+            "--crate-type",
+            "lib",
+            "-C",
+            "extra_filename=-abc"
+        );
+        assert_eq!(h.dep_info.unwrap().to_str(), Some("answer-abc.d"));
+        let h = parses!(
+            "--emit",
+            "link",
+            "-Zprofile",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "answer",
+            "--crate-type",
+            "lib",
+            "-C",
+            "extra-filename=-1.2.3"
+        );
+        assert_eq!(h.gcno.unwrap().to_str(), Some("answer-1.2.gcno"));
+    }
 
     #[test]
     #[allow(clippy::cognitive_complexity)]
@@ -4857,6 +4922,9 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             // A long command line comes as a response file, see `arguments_for_spawn`.
             let args: Vec<OsString> = ExpandResponseFile::new(Path::new(""), args).collect();
             assert_no_incremental_dir(&args);
+            // rustc warns that `-o` makes it ignore extra-filename.
+            let extra = |a: &OsString| a.to_string_lossy().starts_with("extra-filename=");
+            assert!(!args.iter().any(extra), "{args:?}");
             let mut dep_info_path = None;
             let mut it = args.iter();
             while let Some(a) = it.next() {
@@ -5154,7 +5222,14 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             #[cfg(feature = "dist-client")]
             rlib_dep_reader: None,
             parsed_args: ParsedArguments {
-                arguments: vec![],
+                arguments: vec![Argument::WithValue(
+                    "-C",
+                    ArgData::CodeGen(ArgCodegen {
+                        opt: "extra-filename".to_owned(),
+                        value: Some("-abc".to_owned()),
+                    }),
+                    ArgDisposition::Separated,
+                )],
                 output_dir: "out".into(),
                 externs: vec![],
                 crate_link_paths: vec![],
@@ -6301,6 +6376,39 @@ foo.rs:
         assert_eq!(parsed.output_dir.to_str(), Some("out"));
         assert!(parsed.dep_info.is_some());
         assert!(parsed.externs.is_empty());
+    }
+
+    #[test]
+    fn test_parse_arguments_split_option_at_file() {
+        let parse = |arg: &str| {
+            let args = ovec![
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "lib",
+                "--emit",
+                "link",
+                "--out-dir",
+                "out",
+                arg,
+                "foo.rs"
+            ];
+            parse_arguments(&args, Path::new("."), &[], TEST_HOST)
+        };
+        for arg in [
+            "--diagnostic-width=@args",
+            "--out-dir=@args",
+            "--check-cfg=@args",
+            "-l@args",
+        ] {
+            assert_eq!(
+                CompilerArguments::CannotCache("@", None),
+                parse(arg),
+                "{arg}"
+            );
+        }
+        // `-L@args` is emitted as `-L all=@args`, which rustc does not expand.
+        assert!(matches!(parse("-L@args"), CompilerArguments::Ok(_)));
     }
 
     #[test]
