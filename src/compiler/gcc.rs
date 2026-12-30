@@ -373,6 +373,7 @@ where
     }
     let mut need_explicit_dep_argument_path = DepArgumentRequirePath::NotNeeded;
     let mut language = None;
+    let gcc_or_clang = matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang);
     // Clang assembles in-process unless told otherwise; the other compilers
     // parsed here always hand off to a separate assembler.
     let mut integrated_assembler = kind == CCompilerKind::Clang;
@@ -512,6 +513,11 @@ where
             | Some(UnhashedFlag)
             | Some(Unhashed(_)) => {}
             Some(Language(lang)) => {
+                // We emit -x before the input. Moving a trailing -x there would
+                // change the language and drop the driver's unused option warning.
+                if input_arg.is_some() && gcc_or_clang {
+                    cannot_cache!("-x after input");
+                }
                 language = match lang.to_string_lossy().as_ref() {
                     // From https://gcc.gnu.org/onlinedocs/gcc/Overall-Options.html
                     // and https://github.com/llvm/llvm-project/blob/main/clang/include/clang/Driver/Types.def
@@ -756,13 +762,13 @@ where
         (_, true) => cannot_cache!("-fthinlto-index with a non-IR input"),
     };
     let language = match language {
-        None => {
-            let mut lang = Language::from_file_name(Path::new(&input));
-            if let (Some(Language::C), true) = (lang, plusplus) {
-                lang = Some(Language::Cxx);
+        None => match Language::from_file_name(Path::new(&input)) {
+            Some(Language::C) if plusplus => Some(Language::Cxx),
+            Some(Language::CPreprocessed) if plusplus && gcc_or_clang => {
+                Some(Language::CxxPreprocessed)
             }
-            lang
-        }
+            lang => lang,
+        },
         l => l,
     };
     let language = match language {
@@ -1597,6 +1603,36 @@ mod test {
                 }
             )
         );
+    }
+
+    #[test]
+    fn test_parse_arguments_language_after_input() {
+        for args in [
+            stringvec!["-c", "foo.c", "-x", "c++"],
+            stringvec!["-c", "-xc", "foo.c", "-xc++"],
+        ] {
+            assert_eq!(
+                CompilerArguments::CannotCache("-x after input", None),
+                parse_arguments_(args, false)
+            );
+        }
+        assert_eq!(
+            CompilerArguments::CannotCache("-x after input", None),
+            parse_arguments_clang(stringvec!["-c", "foo.cpp", "-x", "cuda"], false)
+        );
+    }
+
+    #[test]
+    fn test_parse_arguments_language_with_cxx_driver() {
+        for (args, expected) in [
+            (stringvec!["-c", "foo.i"], Language::CxxPreprocessed),
+            (stringvec!["-c", "-x", "c", "foo.i"], Language::C),
+        ] {
+            match parse_arguments_(args, true) {
+                CompilerArguments::Ok(args) => assert_eq!(args.language, expected),
+                o => panic!("Got unexpected parse result: {o:?}"),
+            }
+        }
     }
 
     #[test]
