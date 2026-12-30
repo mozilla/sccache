@@ -356,25 +356,38 @@ fn test_noncacheable_stats(compiler: Compiler, tempdir: &Path) {
     });
 }
 
-/// With `/pathmap` and basedirs, checkouts share an object that names none of them.
-fn test_msvc_pathmap(compiler: Compiler, tempdir: &Path) {
-    zero_stats();
-    let compile = |name: &str, target: &str| {
-        let dir = tempdir.join(name);
+/// With `/pathmap` or `/d1trimfile` and basedirs, checkouts share an object that does not
+/// name the source file of either one. The preprocessor output does not depend on the
+/// flags here, so only the key can tell them apart.
+fn test_msvc_path_mapping(compiler: Compiler, tempdir: &Path) {
+    // cl.exe maps long paths, and `TEMP` can have a short one like `RUNNER~1`.
+    let tempdir = tempdir.canonicalize().unwrap();
+    let tempdir = tempdir.to_str().unwrap().trim_start_matches(r"\\?\");
+    let compile = |checkout: &str, flag: &str, name: &str| {
+        let dir = Path::new(tempdir).join(checkout);
         fs::create_dir_all(&dir).unwrap();
-        write_source(&dir, "pathmap.c", "const char *file = __FILE__;\n");
-        let source = dir.join("pathmap.c");
+        write_source(&dir, "mapped.c", "int mapped(void) { return 1; }\n");
+        let source = dir.join("mapped.c");
+        let flag = flag
+            .replace("DIR", dir.to_str().unwrap())
+            .replace("PARENT", tempdir);
         compiler
             .compile(&dir, source.to_str().unwrap(), OUTPUT)
             .args(["/Z7", "/experimental:deterministic"])
-            .arg(format!("/pathmap:{}={target}", dir.display()))
+            .arg(&flag)
             .env("SCCACHE_BASEDIRS", &dir)
             .assert()
             .success();
         let object = fs::read(dir.join(OUTPUT)).unwrap();
         let object = String::from_utf8_lossy(&object).to_lowercase();
-        assert!(object.contains(&format!("{target}\\pathmap.c").to_lowercase()));
-        assert!(!object.contains(&dir.display().to_string().to_lowercase()));
+        assert!(object.contains(&format!("\0{name}\0").to_lowercase()));
+        // `/d1trimfile` keeps the path of the object file.
+        let gone = if flag.starts_with("/pathmap") {
+            dir
+        } else {
+            source
+        };
+        assert!(!object.contains(&gone.display().to_string().to_lowercase()));
     };
     let assert_stats = |hits, misses| {
         get_stats(move |info| {
@@ -383,11 +396,23 @@ fn test_msvc_pathmap(compiler: Compiler, tempdir: &Path) {
         });
     };
 
-    compile("pathmap_a", r"X:\src");
-    compile("pathmap_b", r"X:\src");
-    assert_stats(1, 1);
-    compile("pathmap_b", r"X:\other");
-    assert_stats(1, 2);
+    for [(flag, name), (other_flag, other_name)] in [
+        [
+            (r"/pathmap:DIR=X:\src", r"X:\src\mapped.c"),
+            (r"/pathmap:DIR=X:\other", r"X:\other\mapped.c"),
+        ],
+        [
+            (r"/d1trimfile:DIR\", "mapped.c"),
+            (r"/d1trimfile:PARENT\", r"mapped_b\mapped.c"),
+        ],
+    ] {
+        zero_stats();
+        compile("mapped_a", flag, name);
+        compile("mapped_b", flag, name);
+        assert_stats(1, 1);
+        compile("mapped_b", other_flag, other_name);
+        assert_stats(1, 2);
+    }
 }
 
 fn test_msvc_deps(compiler: Compiler, tempdir: &Path) {
@@ -707,7 +732,7 @@ fn run_sccache_command_tests(compiler: Compiler, tempdir: &Path, preprocessor_ca
     }
     test_compile_with_define(compiler.clone(), tempdir);
     if compiler.name == "cl.exe" {
-        test_msvc_pathmap(compiler.clone(), tempdir);
+        test_msvc_path_mapping(compiler.clone(), tempdir);
         test_msvc_deps(compiler.clone(), tempdir);
         test_msvc_responsefile(compiler.clone(), tempdir);
         test_msvc_long_responsefile(compiler.clone(), tempdir);
@@ -2489,6 +2514,50 @@ fn test_preprocessor_cache_working_directory_and_input_path() {
     stop_local_daemon();
 }
 
+/// Without the working directory in the key, a file is a direct hit from any directory.
+#[test_case(true, 0 ; "hashed")]
+#[test_case(false, 1 ; "not hashed")]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn test_hash_working_directory(hash_working_directory: bool, direct_hits: u64) {
+    let _ = env_logger::try_init();
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache_system_test")
+        .tempdir()
+        .unwrap();
+
+    let Some(compiler) = find_gcc_or_clang() else {
+        return;
+    };
+
+    let source = tempdir.path().join("src/main.c");
+    // There is no direct mode without a header.
+    write_backdated(&source, "#include \"value.h\"\n");
+    write_backdated(&source.with_file_name("value.h"), "int value = 1;\n");
+
+    let mut cfg = sccache_client_cfg(tempdir.path(), true);
+    let disk = cfg.cache.disk.as_mut().unwrap();
+    disk.preprocessor_cache_mode.hash_working_directory = hash_working_directory;
+    restart_local_daemon_with(tempdir.path(), &cfg);
+    zero_stats();
+
+    for name in ["build_a", "build_b"] {
+        let cwd = tempdir.path().join(name);
+        fs::create_dir(&cwd).unwrap();
+        compiler
+            .compile(&cwd, source.to_str().unwrap(), "main.o")
+            .assert()
+            .success();
+    }
+    // It is a hit in either case: the preprocessor output is the same.
+    get_stats(move |info| {
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(1, info.stats.cache_hits.all());
+        assert_eq!(direct_hits, info.stats.direct_cache_hits.all());
+    });
+
+    stop_local_daemon();
+}
+
 /// Basedirs make every checkout listed share one preprocessor cache entry, so
 /// the include files the entry records have to be checked in the tree being
 /// compiled. Two checkouts whose headers disagree cannot have the same object.
@@ -2579,9 +2648,11 @@ fn test_basedirs_preprocessor_cache_checks_own_tree() {
 
 /// The same goes for a header next to the checkouts, which each of them can have
 /// its own of.
-#[test]
+#[test_case(false, ".." ; "absolute source")]
+#[test_case(true, ".." ; "relative source")]
+#[test_case(true, "link/.." ; "through a symlink")]
 #[cfg(all(unix, not(target_os = "macos")))]
-fn test_basedirs_preprocessor_cache_checks_header_next_to_the_tree() {
+fn test_basedirs_preprocessor_cache_checks_header_next_to_the_tree(relative: bool, parent: &str) {
     let _ = env_logger::try_init();
     let tempdir = tempfile::Builder::new()
         .prefix("sccache_system_test")
@@ -2593,13 +2664,17 @@ fn test_basedirs_preprocessor_cache_checks_header_next_to_the_tree() {
     };
 
     let trees = ["a/tree", "b/tree"].map(|name| tempdir.path().join(name));
-    let source = "#include \"../next/next.h\"\nint value(void) { return VALUE; }\n";
+    let source =
+        format!("#include \"{parent}/next/next.h\"\nint value(void) {{ return VALUE; }}\n");
     let write_header = |tree: &Path, value: u32| {
         let header = tree.parent().unwrap().join("next/next.h");
         write_backdated(&header, &format!("#define VALUE {value}\n"));
     };
     for (tree, value) in trees.iter().zip([111, 222]) {
-        write_backdated(&tree.join("main.c"), source);
+        write_backdated(&tree.join("main.c"), &source);
+        std::os::unix::fs::symlink("../next", tree.join("link")).unwrap();
+        // Must not be taken for the header.
+        write_backdated(&tree.join("next/next.h"), "#define VALUE 0\n");
         write_header(tree, value);
     }
 
@@ -2612,7 +2687,11 @@ fn test_basedirs_preprocessor_cache_checks_header_next_to_the_tree() {
     zero_stats();
 
     let compile = |tree: &Path| {
-        let source = tree.join("main.c");
+        let source = if relative {
+            PathBuf::from("main.c")
+        } else {
+            tree.join("main.c")
+        };
         compiler
             .compile(tree, source.to_str().unwrap(), "main.o")
             .assert()

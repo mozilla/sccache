@@ -114,6 +114,27 @@ if cmp -s /build/out1.o /build/out2.o; then
 fi
 echo "✓ PASS: a basedir outside a pathname position is left alone"
 
+echo ""
+echo "=========================================="
+echo "Test 4: a slash at the end of the mapped path still counts"
+echo "=========================================="
+setup_dirs
+restart_server
+
+# The last map wins: __FILE__ is "/main.cpp" with the first flag and "main.cpp" with
+# the second one.
+compile /build/dir1 /build/out1.o -ffile-prefix-map=/build/dir1=
+check_stats 0 1 "expected a miss with the first flag"
+
+compile /build/dir1 /build/out2.o -ffile-prefix-map=/build/dir1/=
+check_stats 0 2 "expected a miss: the slash changes the paths in the object"
+
+if cmp -s /build/out1.o /build/out2.o; then
+    echo "✗ FAIL: the objects are identical, so the slash is not the thing under test"
+    exit 1
+fi
+echo "✓ PASS: the slash at the end is part of the hash"
+
 "$SCCACHE" --stop-server &>/dev/null || true
 
 echo ""

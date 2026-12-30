@@ -15,10 +15,13 @@
 use crate::cache::{FileObjectSource, Storage};
 use crate::compiler::args::*;
 use crate::compiler::basedirs::{compile_basedirs, compile_uses_git_root, with_worktree_roots};
+use crate::compiler::response_file::{
+    COMMAND_LINE_LIMIT, WithResponseFile, arguments_for_spawn_with,
+};
 use crate::compiler::{
-    CCompileCommand, Cacheable, ColorMode, Compilation, CompileCommand, CompileCommandImpl,
-    Compiler, CompilerArguments, CompilerHasher, CompilerKind, CompilerProxy, DirectCacheType,
-    HashResult, Language, SingleCompileCommand, c::ArtifactDescriptor,
+    CCompileCommand, Cacheable, ColorMode, Compilation, CompileCommand, Compiler,
+    CompilerArguments, CompilerHasher, CompilerKind, CompilerProxy, DirectCacheType, HashResult,
+    Language, SingleCompileCommand, c::ArtifactDescriptor,
 };
 #[cfg(feature = "dist-client")]
 use crate::compiler::{DistPackagers, NoopOutputsRewriter};
@@ -1618,23 +1621,6 @@ impl Iterator for ExpandResponseFile<'_> {
     }
 }
 
-/// Windows takes 32,767 characters with the nul (os error 206); this leaves some room.
-#[cfg(windows)]
-pub(super) const COMMAND_LINE_LIMIT: Option<usize> = Some(32_000);
-
-/// Unix's `ARG_MAX` is megabytes, far above what a rustc command line reaches.
-#[cfg(not(windows))]
-pub(super) const COMMAND_LINE_LIMIT: Option<usize> = None;
-
-/// An upper bound: every `\` and `"` counts as escaped, which overcounts paths a lot.
-fn command_line_len(executable: &Path, arguments: &[OsString]) -> usize {
-    let len = |arg: &OsStr| {
-        let bytes = arg.as_encoded_bytes();
-        bytes.len() + 3 + bytes.iter().filter(|b| matches!(b, b'"' | b'\\')).count()
-    };
-    len(executable.as_os_str()) + arguments.iter().map(|arg| len(arg)).sum::<usize>()
-}
-
 /// A response file rustc reads `arguments` back from unchanged, if any: rustc trims and
 /// skips empty lines and does not expand `@file` inside one.
 fn response_file_contents(arguments: &[OsString]) -> Option<String> {
@@ -1660,79 +1646,6 @@ fn arguments_for_spawn(
     arguments_for_spawn_with(executable, arguments, limit, |arguments| {
         response_file_contents(arguments).map(String::into_bytes)
     })
-}
-
-/// [`arguments_for_spawn`] for a compiler whose response files `contents` writes.
-pub(super) fn arguments_for_spawn_with(
-    executable: &Path,
-    arguments: &[OsString],
-    limit: Option<usize>,
-    contents: impl FnOnce(&[OsString]) -> Option<Vec<u8>>,
-) -> Result<(Vec<OsString>, Option<tempfile::NamedTempFile>)> {
-    let len = command_line_len(executable, arguments);
-    if !matches!(limit, Some(limit) if len > limit) {
-        return Ok((arguments.to_vec(), None));
-    }
-    let Some(contents) = contents(arguments) else {
-        warn!(
-            "a command line of {len} characters is too long for this platform, and holds an \
-             argument no response file can pass to {}",
-            executable.display()
-        );
-        return Ok((arguments.to_vec(), None));
-    };
-    use std::io::Write;
-    let mut file = tempfile::Builder::new()
-        .prefix("sccache-args")
-        .suffix(".rsp")
-        .tempfile()
-        .context("Failed to create a response file")?;
-    file.write_all(&contents)
-        .and_then(|()| file.flush())
-        .context("Failed to write a response file")?;
-    debug!(
-        "a command line of {len} characters is too long for this platform: {} reads its \
-         {} arguments from {}",
-        executable.display(),
-        arguments.len(),
-        file.path().display()
-    );
-    let mut arg = OsString::from("@");
-    arg.push(file.path());
-    Ok((vec![arg], Some(file)))
-}
-
-/// Keeps the response file of [`arguments_for_spawn`] until the compile has run.
-pub(super) struct WithResponseFile<C> {
-    pub(super) inner: C,
-    pub(super) _response_file: Option<tempfile::NamedTempFile>,
-}
-
-#[async_trait]
-impl<C: CompileCommandImpl> CompileCommandImpl for WithResponseFile<C> {
-    fn get_executable(&self) -> PathBuf {
-        self.inner.get_executable()
-    }
-    fn get_arguments(&self) -> Vec<OsString> {
-        self.inner.get_arguments()
-    }
-    fn get_env_vars(&self) -> Vec<(OsString, OsString)> {
-        self.inner.get_env_vars()
-    }
-    fn get_cwd(&self) -> PathBuf {
-        self.inner.get_cwd()
-    }
-
-    async fn execute<T>(
-        &self,
-        service: &crate::server::SccacheService<T>,
-        creator: &T,
-    ) -> Result<process::Output>
-    where
-        T: CommandCreatorSync,
-    {
-        self.inner.execute(service, creator).await
-    }
 }
 
 fn is_incremental_arg(arg: &Argument<ArgData>) -> bool {
@@ -3640,6 +3553,7 @@ pub fn is_rmeta_artifact_notification(line: &[u8]) -> bool {
 mod test {
     use super::*;
 
+    use crate::compiler::response_file::command_line_len;
     use crate::compiler::*;
     use crate::mock_command::*;
     use crate::test::mock_storage::MockStorage;
@@ -6220,23 +6134,6 @@ foo.rs:
             ovec!["--emit", "foo.rs"],
             split_rust_response_file_args("--emit\r\nfoo.rs\r\n")
         );
-    }
-
-    #[test]
-    fn test_command_line_len() {
-        let len = |args: &[&str]| {
-            command_line_len(
-                Path::new("rustc"),
-                &args.iter().map(OsString::from).collect::<Vec<_>>(),
-            )
-        };
-        // The executable alone: its own bytes, a separator and both quotes.
-        assert_eq!(len(&[]), "rustc".len() + 3);
-        // An argument adds its bytes, a separator and both quotes...
-        assert_eq!(len(&["--crate-name"]), len(&[]) + "--crate-name".len() + 3);
-        // ...and an escape for every byte Windows may have to escape.
-        assert_eq!(len(&[r"a\b"]), len(&["axb"]) + 1);
-        assert_eq!(len(&["a\"b"]), len(&["axb"]) + 1);
     }
 
     fn long_arguments() -> Vec<OsString> {

@@ -25,7 +25,7 @@ use std::{
     fs::Metadata,
     hash::Hash,
     io::Write,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::LazyLock,
     time::SystemTime,
 };
@@ -43,7 +43,7 @@ use crate::{
 };
 
 use super::Language;
-use super::c::{hash_arguments, normalize_path};
+use super::c::hash_arguments;
 
 /// Returns true if `digest` is a lowercase BLAKE3 hex digest as produced by `Digest::finish`.
 fn is_valid_result_digest(digest: &str) -> bool {
@@ -549,8 +549,8 @@ pub fn digest_with_time_macros(
 }
 
 /// Digest of the contents of `path`, and the time macros found in it.
-/// `lstat` is the caller's `symlink_metadata` of `path`, if it has one: unless
-/// `path` is a symlink, it saves stat-ing the file again.
+/// `lstat` is the caller's `symlink_metadata` of `path`, if it has one: on Unix,
+/// unless `path` is a symlink, it saves stat-ing the file again.
 pub(super) fn file_digest(
     path: &Path,
     lstat: Option<&Metadata>,
@@ -951,33 +951,6 @@ fn encode_dir(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(encoded)
 }
 
-/// `path` without `.` and `..`, except for the `..` that lead out of `tree_root`: another
-/// checkout has to look for that header next to its own root.
-pub fn normalize_include_path(path: &Path, tree_root: Option<&Path>) -> std::io::Result<PathBuf> {
-    let mut encoded = vec![];
-    encode_path(&mut encoded, path)?;
-    let basedir = tree_root.map(comparable_dir).transpose()?;
-    let Some(tree_root) =
-        tree_root.filter(|_| basedir_prefix_len(&encoded, basedir.as_slice()).is_some())
-    else {
-        return Ok(normalize_path(path));
-    };
-    let mut components = path.components();
-    let root: PathBuf = components
-        .by_ref()
-        .take(tree_root.components().count())
-        .collect();
-    let mut normalized = root.clone();
-    for component in components {
-        if component == Component::ParentDir && normalized != root && !normalized.ends_with("..") {
-            normalized.pop();
-        } else {
-            normalized.push(component);
-        }
-    }
-    Ok(normalized)
-}
-
 /// Split an included file's absolute path at the basedir it lies under, if
 /// that is `tree_root`, and tell whether it lies under another basedir.
 fn relativize_include(
@@ -1346,27 +1319,6 @@ mod test {
         let digest =
             entry.lookup_result_digest(PreprocessorCacheModeConfig::activated(), tree_root);
         digest.as_deref() == Some(TEST_RESULT_KEY)
-    }
-
-    #[test]
-    fn test_normalize_include_path() {
-        let dir = std::env::temp_dir();
-        let root = dir.join("tree");
-        for (path, expected) in [
-            ("src/.././inc//x.h", root.join("inc/x.h")),
-            ("src/../../next/./y/../x.h", root.join("../next/x.h")),
-            ("../../x.h", root.join("../../x.h")),
-        ] {
-            let path = root.join(path);
-            let normalized = normalize_include_path(&path, Some(&root)).unwrap();
-            assert_eq!(normalized, expected);
-        }
-        // Not a path from the root of this compilation.
-        let path = root.join("../next/x.h");
-        for other in [None, Some(dir.join("tre"))] {
-            let normalized = normalize_include_path(&path, other.as_deref()).unwrap();
-            assert_eq!(normalized, dir.join("next/x.h"));
-        }
     }
 
     /// Two checkouts listed as basedirs share a preprocessor cache entry, so an
