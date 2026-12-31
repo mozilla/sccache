@@ -187,6 +187,8 @@ ArgData! { pub
     // arg parsing.
     IntegratedAs,
     NoIntegratedAs,
+    ObjCFlag,
+    ObjCxxFlag,
     // Only valid for clang. lld names the index after its own PID, so the path
     // stays out of the hash; the index records a hash of every module it
     // imports from, so its content pins them.
@@ -373,6 +375,7 @@ where
     }
     let mut need_explicit_dep_argument_path = DepArgumentRequirePath::NotNeeded;
     let mut language = None;
+    let mut objc_flags = vec![];
     let gcc_or_clang = matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang);
     // Clang assembles in-process unless told otherwise; the other compilers
     // parsed here always hand off to a separate assembler.
@@ -462,6 +465,8 @@ where
             }
             Some(IntegratedAs) => integrated_assembler = true,
             Some(NoIntegratedAs) => integrated_assembler = false,
+            Some(ObjCFlag) => objc_flags.push((Language::ObjectiveC, "-ObjC")),
+            Some(ObjCxxFlag) => objc_flags.push((Language::ObjectiveCxx, "-ObjC++")),
             Some(DiagnosticsColorFlag) => color_mode = ColorMode::On,
             Some(NoDiagnosticsColorFlag) => color_mode = ColorMode::Off,
             Some(DiagnosticsColor(value)) => {
@@ -618,6 +623,8 @@ where
             Some(DepArgumentPath(_)) | Some(NeedDepTarget) => &mut dependency_args,
             Some(DoCompilation)
             | Some(Language(_))
+            | Some(ObjCFlag)
+            | Some(ObjCxxFlag)
             | Some(Output(_))
             | Some(XClang(_))
             | Some(DepTarget(_))
@@ -666,6 +673,8 @@ where
             | Some(XClang(_))
             | Some(IntegratedAs)
             | Some(NoIntegratedAs)
+            | Some(ObjCFlag)
+            | Some(ObjCxxFlag)
             | Some(ThinLtoIndex(_))
             | Some(TooHard(_)) => cannot_cache!(
                 arg.flag_str()
@@ -749,6 +758,7 @@ where
         // We can't cache compilation without an input.
         None => cannot_cache!("no input file"),
     };
+    let explicit_language = language.is_some();
     let language = match (language, thinlto_index) {
         (None, true)
             if matches!(
@@ -775,6 +785,16 @@ where
         Some(l) => l,
         None => cannot_cache!("unknown source language"),
     };
+    // Clang applies -ObjC/-ObjC++ only when no -x precedes the input.
+    // With an explicit -x they stay unused; without one, drop matching flags
+    // so our generated -x does not make clang warn on them, and skip overrides.
+    if !objc_flags.is_empty() {
+        if explicit_language && language.to_clang_arg().is_some() {
+            common_args.extend(objc_flags.into_iter().map(|(_, flag)| OsString::from(flag)));
+        } else if let Some((_, flag)) = objc_flags.into_iter().find(|&(lang, _)| lang != language) {
+            cannot_cache!(flag);
+        }
+    }
     let mut outputs = HashMap::new();
     let output = match output_arg {
         // We can't cache compilation that doesn't go to a file
@@ -1628,9 +1648,14 @@ mod test {
             (stringvec!["-c", "foo.i"], Language::CxxPreprocessed),
             (stringvec!["-c", "-x", "c", "foo.i"], Language::C),
         ] {
-            match parse_arguments_(args, true) {
-                CompilerArguments::Ok(args) => assert_eq!(args.language, expected),
-                o => panic!("Got unexpected parse result: {o:?}"),
+            for result in [
+                parse_arguments_(args.clone(), true),
+                parse_arguments_clang(args, true),
+            ] {
+                match result {
+                    CompilerArguments::Ok(args) => assert_eq!(args.language, expected),
+                    o => panic!("Got unexpected parse result: {o:?}"),
+                }
             }
         }
     }
