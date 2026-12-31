@@ -216,8 +216,8 @@ const BUILD_GID: u32 = 65534;
 // instead of against the build server's own root directory.
 fn run_in_root<T: Send>(root: &Path, f: impl FnOnce() -> Result<T> + Send) -> Result<T> {
     std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
+        std::thread::Builder::new()
+            .spawn_scoped(scope, || {
                 // Give this thread its own root directory and cwd, so the chroot affects
                 // nothing else and ends when the thread does
                 nix::sched::unshare(nix::sched::CloneFlags::CLONE_FS)
@@ -237,6 +237,7 @@ fn run_in_root<T: Send>(root: &Path, f: impl FnOnce() -> Result<T> + Send) -> Re
                 }
                 f()
             })
+            .context("Failed to spawn chroot thread")?
             .join()
             .unwrap_or_else(|_e| Err(anyhow!("Chroot thread exited unsuccessfully")))
     })
@@ -467,8 +468,8 @@ impl OverlayBuilder {
         );
 
         std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
+            std::thread::Builder::new()
+                .spawn_scoped(scope, || {
                     // Now mounted filesystems will be automatically unmounted when this thread dies
                     // (and tmpfs filesystems will be completely destroyed)
                     nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNS)
@@ -587,6 +588,7 @@ impl OverlayBuilder {
                     })
                     // Bizarrely there's no way to actually get any information from a thread::Result::Err
                 })
+                .context("Failed to spawn build thread")?
                 .join()
                 .unwrap_or_else(|_e| Err(anyhow!("Build thread exited unsuccessfully")))
         })
