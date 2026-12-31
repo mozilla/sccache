@@ -2366,19 +2366,19 @@ mod test {
 
     #[test]
     fn test_parse_long_std() {
-        for std in [
-            &["--std", "c++17"][..],
-            &["--std=c++17"][..],
-            &["-std", "c++17"][..],
+        for (std, expected) in [
+            (stringvec!["--std", "c++17"], ovec!["--std", "c++17", "-c"]),
+            (stringvec!["--std=c++17"], ovec!["--std", "c++17", "-c"]),
+            (stringvec!["-std", "c++17"], ovec!["-std", "c++17", "-c"]),
         ] {
             let mut args = stringvec!["-c", "foo.cu", "-o", "foo.o"];
-            args.extend(std.iter().map(|s| s.to_string()));
+            args.extend(std);
             let a = match parse_arguments_gcc(args) {
                 CompilerArguments::Ok(a) => a,
                 o => panic!("Got unexpected parse result: {:?}", o),
             };
             assert_eq!(Some("foo.cu"), a.input.to_str());
-            assert!(a.common_args.contains(&"c++17".into()));
+            assert_eq!(expected, a.common_args);
         }
     }
 
