@@ -539,7 +539,7 @@ pub async fn hash_all_externs(
 }
 
 fn rustc_metadata_section_hash(file: &mut File, file_len: u64) -> Result<Option<String>> {
-    let range = {
+    let (offset, size) = {
         let cache = object::read::ReadCache::new(&*file);
         let Ok(obj) = object::File::parse(&cache) else {
             return Ok(None);
@@ -555,7 +555,6 @@ fn rustc_metadata_section_hash(file: &mut File, file_len: u64) -> Result<Option<
         }
         (offset, size)
     };
-    let (offset, size) = range;
     file.seek(std::io::SeekFrom::Start(offset))?;
     let mut reader = (&*file).take(size);
     let digest = Digest::reader_sync(&mut reader)?;
@@ -2063,22 +2062,11 @@ mod tests {
                 .file_range()
                 .unwrap()
         };
-        let e_shoff = u64::from_le_bytes(oob_bytes[40..48].try_into().unwrap()) as usize;
-        let e_shentsize = u16::from_le_bytes(oob_bytes[58..60].try_into().unwrap()) as usize;
-        let e_shnum = u16::from_le_bytes(oob_bytes[60..62].try_into().unwrap()) as usize;
-        let mut patched = false;
-        for i in 0..e_shnum {
-            let sh = e_shoff + i * e_shentsize;
-            let sh_offset = u64::from_le_bytes(oob_bytes[sh + 24..sh + 32].try_into().unwrap());
-            let sh_size = u64::from_le_bytes(oob_bytes[sh + 32..sh + 40].try_into().unwrap());
-            if (sh_offset, sh_size) == (rustc_off, rustc_size) {
-                let past_eof = (oob_bytes.len() as u64) + 16;
-                oob_bytes[sh + 32..sh + 40].copy_from_slice(&past_eof.to_le_bytes());
-                patched = true;
-                break;
-            }
-        }
-        assert!(patched, "failed to locate .rustc section header");
+        // `sh_size` directly follows `sh_offset` in the section header.
+        let header = [rustc_off.to_le_bytes(), rustc_size.to_le_bytes()].concat();
+        let sh_offset = memchr::memmem::find(&oob_bytes, &header).unwrap();
+        let past_eof = oob_bytes.len() as u64 + 16;
+        oob_bytes[sh_offset + 8..sh_offset + 16].copy_from_slice(&past_eof.to_le_bytes());
         std::fs::write(&oob_rustc, oob_bytes).unwrap();
         std::fs::write(&empty, b"").unwrap();
 
