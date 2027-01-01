@@ -36,3 +36,23 @@ impl COSCache {
         Ok(op)
     }
 }
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_build_signs_requests() {
+        let query = crate::cache::utils::presign_read_query_with_env(
+            &[
+                ("TENCENTCLOUD_SECRET_ID", Some("test-secret-id")),
+                ("TENCENTCLOUD_SECRET_KEY", Some("test-secret-key")),
+                ("TENCENTCLOUD_TOKEN", None),
+                ("TENCENTCLOUD_SECURITY_TOKEN", None),
+                ("QCLOUD_SECRET_TOKEN", None),
+            ],
+            || COSCache::build("test-bucket", "prefix", Some("https://cos.example.com")),
+        );
+        assert!(query.contains("q-signature="), "{query}");
+    }
+}

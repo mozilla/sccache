@@ -47,3 +47,34 @@ impl OSSCache {
         Ok(op)
     }
 }
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_build_signs_requests() {
+        let query = crate::cache::utils::presign_read_query_with_env(
+            &[
+                ("ALIBABA_CLOUD_ACCESS_KEY_ID", Some("test-access-key-id")),
+                (
+                    "ALIBABA_CLOUD_ACCESS_KEY_SECRET",
+                    Some("test-access-key-secret"),
+                ),
+                ("ALIBABA_CLOUD_SECURITY_TOKEN", None),
+                ("OSS_ACCESS_KEY_ID", None),
+                ("OSS_ACCESS_KEY_SECRET", None),
+                ("OSS_SESSION_TOKEN", None),
+            ],
+            || {
+                OSSCache::build(
+                    "test-bucket",
+                    "prefix",
+                    Some("https://oss-cn-beijing.aliyuncs.com"),
+                    false,
+                )
+            },
+        );
+        assert!(query.contains("Signature="), "{query}");
+    }
+}

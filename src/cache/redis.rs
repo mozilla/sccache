@@ -158,4 +158,26 @@ mod test {
 
         stalled_server.abort();
     }
+
+    #[tokio::test]
+    async fn test_rediss_initializes_tls_without_panic() {
+        crate::init_rustls_provider();
+        // redis builds its rustls ClientConfig before connecting over TCP.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("rediss://{}", listener.local_addr().unwrap());
+        drop(listener);
+
+        let operator = RedisCache::build_single(
+            &endpoint,
+            None,
+            None,
+            0,
+            "",
+            0,
+            Some(Duration::from_millis(200)),
+        )
+        .unwrap();
+        let error = operator.read("missing").await.unwrap_err();
+        assert_eq!(error.kind(), opendal::ErrorKind::Unexpected);
+    }
 }

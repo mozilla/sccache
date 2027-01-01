@@ -48,6 +48,26 @@ pub(in crate::cache) fn set_file_mode(_path: &Path, _mode: u32) -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, any(feature = "cos", feature = "oss", feature = "s3")))]
+pub(in crate::cache) fn presign_read_query_with_env(
+    vars: &[(&str, Option<&str>)],
+    build: impl FnOnce() -> Result<opendal::Operator>,
+) -> String {
+    let req = temp_env::with_vars(vars, || {
+        let op = build().unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(op.presign_read("key", std::time::Duration::from_secs(60)))
+    })
+    .unwrap();
+    req.uri()
+        .query()
+        .unwrap_or_else(|| panic!("expected query parameters in {}", req.uri()))
+        .to_owned()
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
