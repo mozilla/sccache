@@ -33,7 +33,8 @@ error_log_max_size = "10M"
 # -ffile-prefix-map=/home/user/project=., does not tie the cache
 # entry to one checkout. In an argument only the places expected to
 # spell a pathname are considered: the whole argument, the value of
-# an =-separated option, and the value glued to a short option.
+# an =-separated option (for a prefix map only the old path), and
+# the value glued to a short option.
 #
 # For Rust, also applies to the working directory, the CARGO_*
 # variables and the variables read with env!, such as OUT_DIR.
