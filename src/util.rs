@@ -527,10 +527,16 @@ pub async fn hash_all_externs(
         }
         let library = path.clone();
         pool.spawn_blocking(move || -> Result<String> {
-            let data = fs::read(&library)?;
-            let mut m = Digest::new();
-            m.update(rustc_metadata_section(&data).unwrap_or(&data));
-            Ok(m.finish())
+            let mut file = File::open(&library)
+                .with_context(|| format!("Failed to open file for hashing: {:?}", library))?;
+            let meta = file.metadata()?;
+            if meta.is_file() {
+                if let Some(hash) = rustc_metadata_section_hash(&mut file, meta.len())? {
+                    return Ok(hash);
+                }
+                file.seek(std::io::SeekFrom::Start(0))?;
+            }
+            Digest::reader_sync(file)
         })
         .await?
     });
@@ -543,10 +549,34 @@ pub async fn hash_all_externs(
     Ok(hashes)
 }
 
-fn rustc_metadata_section(data: &[u8]) -> Option<&[u8]> {
-    let file = object::File::parse(data).ok()?;
-    let section = file.section_by_name(".rustc")?;
-    section.data().ok().filter(|bytes| !bytes.is_empty())
+fn rustc_metadata_section_hash(file: &mut File, file_len: u64) -> Result<Option<String>> {
+    let (offset, size) = {
+        let cache = object::read::ReadCache::new(&*file);
+        let Ok(obj) = object::File::parse(&cache) else {
+            return Ok(None);
+        };
+        let Some(section) = obj.section_by_name(".rustc") else {
+            return Ok(None);
+        };
+        let Some((offset, size)) = section.file_range() else {
+            return Ok(None);
+        };
+        if size == 0 || offset.checked_add(size).is_none_or(|end| end > file_len) {
+            return Ok(None);
+        }
+        (offset, size)
+    };
+    file.seek(std::io::SeekFrom::Start(offset))?;
+    let mut reader = (&*file).take(size);
+    let digest = Digest::reader_sync(&mut reader)?;
+    if reader.limit() != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "file truncated while hashing .rustc metadata section",
+        )
+        .into());
+    }
+    Ok(Some(digest))
 }
 
 fn hash_regular_archive(m: &mut Digest, data: &[u8]) -> Result<()> {
@@ -2026,16 +2056,52 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rlib = dir.path().join("libfoo.rlib");
         let not_an_object = dir.path().join(format!("libbar.{DLL_EXTENSION}"));
+        let empty_rustc = dir.path().join(format!("libempty_rustc.{DLL_EXTENSION}"));
+        let oob_rustc = dir.path().join(format!("liboob_rustc.{DLL_EXTENSION}"));
+        let empty = dir.path().join(format!("libempty.{DLL_EXTENSION}"));
         let missing = dir.path().join(format!("libmissing.{DLL_EXTENSION}"));
         std::fs::write(&rlib, b"an rlib").unwrap();
         std::fs::write(&not_an_object, b"not an object file").unwrap();
+        std::fs::write(&empty_rustc, object_with(b"", b"code")).unwrap();
+        let mut oob_bytes = object_with(b"metadata", b"code");
+        let (rustc_off, rustc_size) = {
+            use object::{Object, ObjectSection};
+            let parsed = object::File::parse(oob_bytes.as_slice()).unwrap();
+            parsed
+                .section_by_name(".rustc")
+                .unwrap()
+                .file_range()
+                .unwrap()
+        };
+        // `sh_size` directly follows `sh_offset` in the section header.
+        let header = [rustc_off.to_le_bytes(), rustc_size.to_le_bytes()].concat();
+        let sh_offset = memchr::memmem::find(&oob_bytes, &header).unwrap();
+        let past_eof = oob_bytes.len() as u64 + 16;
+        oob_bytes[sh_offset + 8..sh_offset + 16].copy_from_slice(&past_eof.to_le_bytes());
+        std::fs::write(&oob_rustc, oob_bytes).unwrap();
+        std::fs::write(&empty, b"").unwrap();
 
         let runtime = single_threaded_runtime();
         let pool = runtime.handle();
         let whole = |path| runtime.block_on(Digest::file(path, pool)).unwrap();
-        let files = [rlib.clone(), not_an_object.clone()];
+        let files = [
+            rlib.clone(),
+            not_an_object.clone(),
+            empty_rustc.clone(),
+            oob_rustc.clone(),
+            empty.clone(),
+        ];
         let hashes = runtime.block_on(hash_all_externs(&files, pool)).unwrap();
-        assert_eq!(hashes, vec![whole(&rlib), whole(&not_an_object)]);
+        assert_eq!(
+            hashes,
+            vec![
+                whole(&rlib),
+                whole(&not_an_object),
+                whole(&empty_rustc),
+                whole(&oob_rustc),
+                whole(&empty),
+            ]
+        );
 
         let missing_result = runtime.block_on(hash_all_externs(&[missing], pool));
         assert!(missing_result.is_err());
