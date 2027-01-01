@@ -15,7 +15,7 @@ use crate::errors::*;
 use fs_err as fs;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::io::{Cursor, Read, Seek, Write};
+use std::io::{Cursor, ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 use zip::read::{ArchiveOffset, Config as ZipReadConfig};
@@ -262,8 +262,8 @@ impl CacheWrite {
                 optional,
             } in objects
             {
-                let f = fs::File::open(&path)
-                    .with_context(|| format!("failed to open file `{:?}`", path));
+                let f =
+                    open_output(&path).with_context(|| format!("failed to open file `{:?}`", path));
                 match (f, optional) {
                     (Ok(mut f), _) => {
                         let mode = get_file_mode(&f)?;
@@ -338,6 +338,68 @@ impl Default for CacheWrite {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Whether `path` is a regular file outside procfs, or does not exist. A link is not something the
+/// compiler wrote, and storing it would store whatever it points to. Files in procfs, such as
+/// server state under /proc, look regular. Links in the directories above `path` are followed.
+pub fn is_regular_or_absent(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            meta.is_file()
+                && open_output(path).map_or_else(|e| e.kind() != ErrorKind::InvalidInput, |_| true)
+        }
+        Err(_) => true,
+    }
+}
+
+/// Opens an output for storing. It must be a regular file outside procfs and not a link, checked
+/// on the file that is opened rather than on an earlier look at its path.
+pub fn open_output(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use fs_err::os::unix::fs::OpenOptionsExt;
+        // Don't follow a link, and don't wait for a writer if this is a FIFO.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "output is not a regular file",
+        ));
+    }
+    if is_on_procfs(&file)? {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "output is in procfs",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+// The types of `f_type` and `PROC_SUPER_MAGIC` differ between targets, so a
+// cast that does nothing on one target is needed on another.
+#[allow(clippy::unnecessary_cast)]
+fn is_on_procfs(file: &fs::File) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the descriptor is open, and `stat` is only read once fstatfs has filled it.
+    unsafe {
+        if libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(stat.assume_init().f_type as i64 == libc::PROC_SUPER_MAGIC as i64)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn is_on_procfs(_file: &fs::File) -> std::io::Result<bool> {
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -554,5 +616,67 @@ mod tests {
 
         let result = runtime.block_on(cache_read.extract_objects(objects, pool));
         assert!(result.is_ok(), "Extracting to NUL should succeed");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod symlink_tests {
+    use super::{CacheWrite, FileObjectSource, is_regular_or_absent, open_output};
+
+    #[test]
+    fn symlink_output_is_not_regular() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("foo.o");
+        std::fs::write(&file, b"object").unwrap();
+        let link = dir.path().join("link.o");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+
+        assert!(is_regular_or_absent(&file));
+        assert!(!is_regular_or_absent(&link));
+        assert!(is_regular_or_absent(&dir.path().join("missing.o")));
+    }
+
+    #[test]
+    fn output_below_a_symlinked_directory_is_regular() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("foo.o"), b"object").unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join("link")).unwrap();
+
+        let path = dir.path().join("link").join("foo.o");
+        assert!(is_regular_or_absent(&path));
+        assert!(open_output(&path).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn procfs_output_is_not_regular() {
+        use std::path::PathBuf;
+
+        // -fmodule-output= can name these. Both look like regular files.
+        for process in ["self".to_string(), std::process::id().to_string()] {
+            let path = PathBuf::from(format!("/proc/{process}/environ"));
+            assert!(!is_regular_or_absent(&path), "{path:?}");
+            assert!(open_output(&path).is_err(), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn storing_a_symlink_output_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("foo.o");
+        std::fs::write(&file, b"object").unwrap();
+        let link = dir.path().join("link.o");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let outputs = vec![FileObjectSource {
+            key: "obj".to_string(),
+            path: link,
+            optional: false,
+        }];
+        let result = runtime.block_on(CacheWrite::from_objects(outputs, runtime.handle()));
+        assert!(result.is_err());
     }
 }
