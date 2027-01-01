@@ -59,6 +59,8 @@ sccache-dist scheduler --config scheduler.conf
 
 Like the local server, the scheduler process will daemonize itself unless `SCCACHE_NO_DAEMON=1` is set. The same command waits up to 60 seconds for the daemon to initialize authentication and bind its listener, and reports startup failures with a nonzero exit status. No separate launcher or manual IPC setup is required; all initialization runs in the daemon. If the scheduler fails to start you may need to set `SCCACHE_LOG=trace` when starting it to get useful diagnostics.
 
+Both `scheduler` and `server` accept `--syslog LEVEL` (`error`, `warn`, `info`, `debug`, or `trace`). For example, `SCCACHE_NO_DAEMON=1 SCCACHE_LOG=debug sccache-dist scheduler --config scheduler.conf --syslog warn` prints debug logs to stderr and sends only warnings and errors to syslog. The service tries the local Unix sockets first, then TCP on `127.0.0.1:601` and UDP on `127.0.0.1:514`.
+
 Configure a build server
 ------------------------
 

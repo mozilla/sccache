@@ -51,8 +51,6 @@ fn main() {
     target_os = "freebsd"
 ))]
 fn main() {
-    init_logging();
-
     let incr_env_strs = ["CARGO_BUILD_INCREMENTAL", "CARGO_INCREMENTAL"];
     incr_env_strs
         .iter()
@@ -144,6 +142,9 @@ fn check_jwt_server_token(
 }
 
 fn run(command: Command) -> Result<i32> {
+    if matches!(command, Command::Auth(_)) {
+        sccache::init_dist_logging(None, startup::warn)?;
+    }
     match command {
         Command::Auth(AuthSubcommand::Base64 { num_bytes }) => {
             let mut bytes = vec![0; num_bytes];
@@ -164,15 +165,30 @@ fn run(command: Command) -> Result<i32> {
             Ok(0)
         }
 
-        Command::Scheduler(scheduler_config::Config {
-            public_addr,
-            client_auth,
-            server_auth,
-        }) => {
-            if matches!(&server_auth, scheduler_config::ServerAuth::Insecure) {
-                warn!("Scheduler starting with DANGEROUSLY_INSECURE server authentication");
-            }
-            startup::run(|notifier| {
+        Command::Scheduler(config, syslog) => {
+            let scheduler_config::Config {
+                public_addr,
+                client_auth,
+                server_auth,
+            } = config;
+            let insecure = matches!(server_auth, scheduler_config::ServerAuth::Insecure);
+            let warn_insecure = || {
+                if insecure {
+                    warn!("Scheduler starting with DANGEROUSLY_INSECURE server authentication");
+                }
+            };
+            let init_parent = || {
+                sccache::init_dist_logging(None, startup::warn)?;
+                warn_insecure();
+                Ok(())
+            };
+            let start = |notifier: &mut startup::StartupNotifier| {
+                // Daemonization closes inherited descriptors, including any syslog socket.
+                sccache::init_dist_logging(
+                    syslog.map(|level| ("sccache-scheduler", level)),
+                    |message| notifier.warn(message),
+                )?;
+                warn_insecure();
                 let check_server_auth: dist::http::ServerAuthCheck = match server_auth {
                     scheduler_config::ServerAuth::Insecure => {
                         let token = INSECURE_DIST_SERVER_TOKEN;
@@ -224,18 +240,24 @@ fn run(command: Command) -> Result<i32> {
                     check_server_auth,
                 );
                 http_scheduler.start_with_ready(|| notifier.ready())
-            })
+            };
+            startup::run(init_parent, start)
         }
 
-        Command::Server(server_config::Config {
-            builder,
-            cache_dir,
-            public_addr,
-            bind_address,
-            scheduler_url,
-            scheduler_auth,
-            toolchain_cache_size,
-        }) => {
+        Command::Server(config, syslog) => {
+            sccache::init_dist_logging(
+                syslog.map(|level| ("sccache-buildserver", level)),
+                startup::warn,
+            )?;
+            let server_config::Config {
+                builder,
+                cache_dir,
+                public_addr,
+                bind_address,
+                scheduler_url,
+                scheduler_auth,
+                toolchain_cache_size,
+            } = config;
             let cache_dir = private_cache_dir(&cache_dir)?;
             let builder: Box<dyn dist::BuilderIncoming> = match builder {
                 #[cfg(not(target_os = "freebsd"))]
@@ -304,22 +326,6 @@ fn run(command: Command) -> Result<i32> {
             )
             .context("Failed to create sccache HTTP server instance")?;
             match http_server.start()? {}
-        }
-    }
-}
-
-fn init_logging() {
-    if env::var(sccache::LOGGING_ENV).is_ok() {
-        let mut builder = env_logger::Builder::from_env(sccache::LOGGING_ENV);
-
-        // Enable millisecond precision timestamps if SCCACHE_LOG_MILLIS is set
-        if env::var("SCCACHE_LOG_MILLIS").is_ok() {
-            builder.format_timestamp_millis();
-        }
-
-        match builder.try_init() {
-            Ok(_) => (),
-            Err(e) => panic!("Failed to initialize logging: {:?}", e),
         }
     }
 }

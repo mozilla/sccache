@@ -477,7 +477,7 @@ impl DistSystem {
                 child
             }
             ForkResult::Child => {
-                env_logger::try_init().unwrap();
+                logforth::starter_log::stderr().install();
                 let Err(error) = server.start();
                 panic!("failed to start test server: {error:?}");
             }

@@ -2,12 +2,9 @@
 
 use anyhow::{Context, Result};
 use assert_cmd::assert::OutputAssertExt;
-use chrono::Local;
 use fs_err as fs;
 use log::trace;
-use std::convert::Infallible;
 use std::ffi::OsString;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
@@ -20,22 +17,7 @@ pub static CARGO: LazyLock<OsString> = LazyLock::new(|| std::env::var_os("CARGO"
 pub static SCCACHE_BIN: LazyLock<&Path> =
     LazyLock::new(|| Path::new(env!("CARGO_BIN_EXE_sccache")));
 
-/// Ensures the logger is only initialized once. Panics if initialization fails.
-static LOGGER: LazyLock<Result<(), Infallible>> = LazyLock::new(|| {
-    env_logger::Builder::new()
-        .format(|f, record| {
-            writeln!(
-                f,
-                "{} [{}] - {}",
-                Local::now().format("%Y-%m-%dT%H:%M:%S%.3f"),
-                record.level(),
-                record.args()
-            )
-        })
-        .parse_env("RUST_LOG")
-        .init();
-    Ok(())
-});
+static LOGGER: LazyLock<()> = LazyLock::new(|| logforth::starter_log::stderr().install());
 
 /// Used as a test setup fixture. The drop implementation cleans up after a _successful_ test.
 /// We catch the panic to ensure that the drop runs and the TempDir is cleaned up.
@@ -51,7 +33,7 @@ pub struct SccacheTest<'a> {
 
 impl SccacheTest<'_> {
     pub fn new(additional_envs: Option<&[(&'static str, std::ffi::OsString)]>) -> Result<Self> {
-        assert!(LOGGER.is_ok());
+        LazyLock::force(&LOGGER);
 
         // Create a temp directory to use for the disk cache.
         let tempdir = tempfile::Builder::new()
