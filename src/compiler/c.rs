@@ -225,6 +225,14 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
     ) -> Vec<u8> {
         stdout
     }
+    /// Where the compiler looks for headers, if the arguments alone do not show it.
+    fn include_paths(
+        &self,
+        _parsed_args: &ParsedArguments,
+        _env_vars: &[(OsString, OsString)],
+    ) -> Vec<PathBuf> {
+        vec![]
+    }
     /// Determine whether `arguments` are supported by this compiler.
     fn parse_arguments(
         &self,
@@ -510,7 +518,17 @@ where
             Cow::Borrowed(&*direct_basedirs)
         };
 
+        let entry_root = compilation_tree_root(&absolute_input_path, &cwd, &direct_basedirs)?;
         let mut preprocessor_key = if use_preprocessor_cache_mode {
+            let mut extra_hashes = extra_hashes.clone();
+            let include_paths = self.compiler.include_paths(&self.parsed_args, &env_vars);
+            if !include_paths.is_empty() {
+                extra_hashes.push(include_paths_digest(
+                    &include_paths,
+                    &cwd,
+                    entry_root.as_deref(),
+                ));
+            }
             preprocessor_cache_entry_hash_key(
                 &self.executable_digest,
                 self.parsed_args.language,
@@ -541,11 +559,10 @@ where
         // cache entry records have to be checked against this tree's copies and
         // not against the ones that happened to write the entry, and the
         // dependency file has to name this tree's files.
-        let tree_root = compilation_tree_root(&absolute_input_path, &cwd, &basedirs)?;
-        let entry_root = if uses_git_root {
-            compilation_tree_root(&absolute_input_path, &cwd, &direct_basedirs)?
+        let tree_root = if uses_git_root {
+            compilation_tree_root(&absolute_input_path, &cwd, &basedirs)?
         } else {
-            tree_root.clone()
+            entry_root.clone()
         };
 
         let (preprocessor_output, preprocessor_stderr, include_files) = if needs_preprocessing {
@@ -793,6 +810,42 @@ where
     fn language(&self) -> Language {
         self.parsed_args.language
     }
+}
+
+/// A preprocessor cache entry only checks the headers that a compile opened. Those can
+/// be unchanged while the compiler now finds others, because one of `paths` is another
+/// directory or exists by now. Only `basedir`, the one of the compile, is left out, as
+/// an entry does not look for headers in the others.
+fn include_paths_digest(paths: &[PathBuf], cwd: &Path, basedir: Option<&Path>) -> String {
+    let mut m = Digest::new();
+    for path in paths {
+        let path = cwd.join(path);
+        let normalized = normalize_path(&path);
+        let name = basedir
+            .and_then(|basedir| strip_dir(&normalized, basedir))
+            .unwrap_or(&normalized);
+        m.delimiter(b"include_path");
+        m.update(name.as_os_str().as_encoded_bytes());
+        m.update(&[path.exists() as u8]);
+    }
+    m.finish()
+}
+
+/// `path` relative to `dir`, if it is in there.
+fn strip_dir<'a>(path: &'a Path, dir: &Path) -> Option<&'a Path> {
+    let mut components = path.components();
+    for expected in dir.components() {
+        let (component, expected) = (components.next()?.as_os_str(), expected.as_os_str());
+        let is_same = if cfg!(windows) {
+            component.eq_ignore_ascii_case(expected)
+        } else {
+            component == expected
+        };
+        if !is_same {
+            return None;
+        }
+    }
+    Some(components.as_path())
 }
 
 const PRAGMA_GCC_PCH_PREPROCESS: &[u8] = b"pragma GCC pch_preprocess";
@@ -2252,6 +2305,30 @@ mod test {
             .unwrap()
         );
         assert!(included_files.is_empty());
+    }
+
+    #[test]
+    fn test_include_paths_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        // Not all code pages have the letter.
+        let trees = ["a/\u{17c}", "b/\u{17c}"].map(|tree| dir.path().join(tree));
+        let digest = |path: &str, tree: &Path| {
+            include_paths_digest(&[tree.join(path)], Path::new(""), Some(tree))
+        };
+        let [a, b] = &trees;
+        for path in ["inc", ".", "src/../inc"] {
+            assert_eq!(digest(path, a), digest(path, b), "{path}");
+        }
+        let from_cwd = include_paths_digest(&["inc".into()], a, Some(a));
+        assert_eq!(from_cwd, digest("inc", a));
+        assert_ne!(from_cwd, include_paths_digest(&["inc".into()], b, None));
+        assert_ne!(digest("inc", a), digest("other", a));
+        // Next to the checkouts, which can have different headers there.
+        assert_ne!(digest("../inc", a), digest("../inc", b));
+
+        let missing = digest("inc", a);
+        std::fs::create_dir_all(a.join("inc")).unwrap();
+        assert_ne!(digest("inc", a), missing);
     }
 
     #[test]
