@@ -36,7 +36,7 @@ use crate::{compiler::DirectCacheType, errors::*};
 use async_trait::async_trait;
 use fs_err as fs;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::hash::Hash;
@@ -58,7 +58,13 @@ where
     executable: PathBuf,
     executable_digest: String,
     compiler: I,
+    native_cpu_expansions: NativeCpuExpansions,
 }
+
+/// The arguments that ask what `-march=native` and the like expand to, and the
+/// environment variables that can change the answer.
+type NativeCpuQuery = (Vec<Vec<OsString>>, Vec<(OsString, OsString)>);
+type NativeCpuExpansions = Arc<tokio::sync::Mutex<HashMap<NativeCpuQuery, Vec<u8>>>>;
 
 /// A generic implementation of the `CompilerHasher` trait for C/C++ compilers.
 #[derive(Debug, Clone)]
@@ -70,6 +76,7 @@ where
     executable: PathBuf,
     executable_digest: String,
     compiler: I,
+    native_cpu_expansions: NativeCpuExpansions,
 }
 
 /// Artifact produced by a C/C++ compiler.
@@ -290,6 +297,7 @@ where
                 }
             },
             compiler,
+            native_cpu_expansions: Default::default(),
         })
     }
 
@@ -393,6 +401,7 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
                     executable: self.executable.clone(),
                     executable_digest: self.executable_digest.clone(),
                     compiler: self.compiler.clone(),
+                    native_cpu_expansions: self.native_cpu_expansions.clone(),
                 }))
             }
             CompilerArguments::CannotCache(why, extra_info) => {
@@ -427,7 +436,39 @@ where
         let start_of_compilation = std::time::SystemTime::now();
         let out_pretty: &str = &self.parsed_args.output_pretty();
 
-        let extra_hashes = hash_all(&self.parsed_args.extra_hash_files, &pool.clone()).await?;
+        let mut extra_hashes = hash_all(&self.parsed_args.extra_hash_files, &pool.clone()).await?;
+        let native_cpu_probes = match self.compiler.kind() {
+            CCompilerKind::Gcc | CCompilerKind::Clang => {
+                super::gcc::native_cpu_probes(&self.parsed_args)
+            }
+            _ => vec![],
+        };
+        if !native_cpu_probes.is_empty() {
+            let env = env_vars
+                .iter()
+                .filter(|(var, _)| CACHED_ENV_VARS.contains(var.as_os_str()))
+                .cloned()
+                .collect();
+            // Held while probing, so parallel compiles start one probe.
+            let mut expansions = self.native_cpu_expansions.lock().await;
+            let expansion = match expansions.entry((native_cpu_probes, env)) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let expansion = super::gcc::native_cpu_expansion(
+                        creator,
+                        &self.executable,
+                        &entry.key().0,
+                        &env_vars,
+                    )
+                    .await?;
+                    entry.insert(expansion)
+                }
+            };
+            let mut m = Digest::new();
+            m.update(b"native-cpu");
+            m.update(expansion);
+            extra_hashes.push(m.finish());
+        }
         // The assembler that turns the compiler's output into the object file is
         // as much a part of the result as the compiler itself.
         let assembler_digest = if self.parsed_args.uses_external_assembler {

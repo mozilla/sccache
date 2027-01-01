@@ -3038,6 +3038,130 @@ LLVM version: 6.0",
         assert_ne!(results[0].key, results[1].key);
     }
 
+    #[test_case("clang", true ; "clang with preprocessor cache")]
+    #[test_case("clang", false ; "clang without preprocessor cache")]
+    #[test_case("gcc", true ; "gcc with preprocessor cache")]
+    #[test_case("gcc", false ; "gcc without preprocessor cache")]
+    fn test_native_cpu_affects_hash(kind: &str, preprocessor_cache_mode: bool) {
+        let f = TestFixture::new();
+        let compiler = f.mk_bin(kind).unwrap();
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle();
+        let cwd = f.tempdir.path();
+        // Write a dummy input file so the preprocessor cache mode can work
+        std::fs::write(cwd.join("foo.c"), "whatever").unwrap();
+
+        // Only what the driver expands `native` to tells the hosts apart.
+        let key = |cpu: &str| {
+            let creator = new_creator();
+            next_command(
+                &creator,
+                Ok(MockChild::new(
+                    exit_status(0),
+                    format!("compiler_id={kind}\ncompiler_version=\"16.0.0\""),
+                    "",
+                )),
+            );
+            if kind == "gcc" {
+                queue_assembler_probes(&creator, false);
+            }
+            let c = detect_compiler(creator.clone(), &compiler, cwd, &[], &[], pool, None)
+                .wait()
+                .unwrap()
+                .0;
+            next_command(
+                &creator,
+                Ok(MockChild::new(
+                    exit_status(0),
+                    "",
+                    format!("\"cc1\" \"-march={cpu}\""),
+                )),
+            );
+            next_command(
+                &creator,
+                Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
+            );
+            let arguments = ovec!["-c", "foo.c", "-o", "foo.o", "-march=native"];
+            let mut hasher = match c.parse_arguments(&arguments, ".".as_ref(), &[]) {
+                CompilerArguments::Ok(h) => h,
+                o => panic!("Bad result from parse_arguments: {:?}", o),
+            };
+            hasher
+                .generate_hash_key(
+                    &creator,
+                    cwd.to_path_buf(),
+                    vec![],
+                    false,
+                    pool,
+                    false,
+                    Arc::new(MockStorage::new(None, preprocessor_cache_mode)),
+                    CacheControl::Default,
+                )
+                .wait()
+                .unwrap()
+                .key
+        };
+        assert_eq!(key("haswell"), key("haswell"));
+        assert_ne!(key("haswell"), key("znver4"));
+    }
+
+    #[test]
+    fn test_native_cpu_is_probed_once_per_environment() {
+        let f = TestFixture::new();
+        let compiler = f.mk_bin("clang").unwrap();
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle();
+        let cwd = f.tempdir.path();
+        let creator = new_creator();
+        next_command(
+            &creator,
+            Ok(MockChild::new(
+                exit_status(0),
+                "compiler_id=clang\ncompiler_version=\"16.0.0\"",
+                "",
+            )),
+        );
+        let c = detect_compiler(creator.clone(), &compiler, cwd, &[], &[], pool, None)
+            .wait()
+            .unwrap()
+            .0;
+        // The mock creator fails on a command that isn't expected.
+        let compile = |env_vars: Vec<(OsString, OsString)>, probed_cpu: Option<&str>| {
+            if let Some(cpu) = probed_cpu {
+                let commands = format!("\"-cc1\" \"-target-cpu\" \"{cpu}\"");
+                next_command(&creator, Ok(MockChild::new(exit_status(0), "", commands)));
+            }
+            next_command(
+                &creator,
+                Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
+            );
+            let arguments = ovec!["-c", "foo.c", "-o", "foo.o", "-march=native"];
+            let mut hasher = match c.parse_arguments(&arguments, ".".as_ref(), &[]) {
+                CompilerArguments::Ok(h) => h,
+                o => panic!("Bad result from parse_arguments: {:?}", o),
+            };
+            hasher
+                .generate_hash_key(
+                    &creator,
+                    cwd.to_path_buf(),
+                    env_vars,
+                    false,
+                    pool,
+                    false,
+                    Arc::new(MockStorage::new(None, false)),
+                    CacheControl::Default,
+                )
+                .wait()
+                .unwrap()
+                .key
+        };
+        let set = |var: &str| vec![(OsString::from(var), OsString::from("+-march=znver4"))];
+        let plain = compile(vec![], Some("haswell"));
+        assert_eq!(plain, compile(vec![], None));
+        assert_eq!(plain, compile(set("UNRELATED"), None));
+        assert_ne!(plain, compile(set("CCC_OVERRIDE_OPTIONS"), Some("znver4")));
+    }
+
     #[test_case(true ; "with preprocessor cache")]
     #[test_case(false ; "without preprocessor cache")]
     fn test_multiarch_hash_covers_every_arch(preprocessor_cache_mode: bool) {
