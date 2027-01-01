@@ -14,6 +14,7 @@ const STARTUP_ACK: u8 = 1;
 
 #[derive(Serialize, Deserialize)]
 enum StartupStatus {
+    Warning(String),
     Ready { pid: u32 },
     Error(Vec<String>),
 }
@@ -47,14 +48,25 @@ impl StartupNotifier {
         Ok(())
     }
 
-    pub fn ready(&mut self) -> Result<()> {
-        self.send(StartupStatus::Ready {
-            pid: std::process::id(),
-        })
+    pub fn warn(&self, message: String) {
+        if self.stream.is_some() {
+            // The daemon's stderr already points to /dev/null.
+            let _ = self.send(StartupStatus::Warning(message));
+        } else {
+            warn(message);
+        }
     }
 
-    fn send(&mut self, status: StartupStatus) -> Result<()> {
-        if let Some(mut stream) = self.stream.take() {
+    pub fn ready(&mut self) -> Result<()> {
+        let result = self.send(StartupStatus::Ready {
+            pid: std::process::id(),
+        });
+        self.stream = None;
+        result
+    }
+
+    fn send(&self, status: StartupStatus) -> Result<()> {
+        if let Some(mut stream) = self.stream.as_ref() {
             stream.set_write_timeout(Some(STARTUP_TIMEOUT))?;
             let mut message = serde_json::to_vec(&status)?;
             message.push(b'\n');
@@ -88,7 +100,7 @@ pub fn run(initialize: impl FnOnce(&mut StartupNotifier) -> Result<Infallible>) 
         Outcome::Parent(result) => {
             drop(daemon);
             result.context("failed to daemonize scheduler")?;
-            wait_for_startup(launcher, STARTUP_TIMEOUT)?;
+            wait_for_startup(launcher, STARTUP_TIMEOUT, warn)?;
             Ok(0)
         }
         Outcome::Child(result) => {
@@ -114,12 +126,15 @@ pub fn run(initialize: impl FnOnce(&mut StartupNotifier) -> Result<Infallible>) 
     }
 }
 
-fn wait_for_startup(mut stream: UnixStream, timeout: Duration) -> Result<()> {
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
+pub fn warn(message: String) {
+    let _ = writeln!(std::io::stderr(), "sccache-dist: warning: {message}");
+}
+
+fn read_status(reader: &mut impl BufRead) -> Result<StartupStatus> {
     let mut message = Vec::new();
-    if let Err(error) =
-        BufReader::new((&mut stream).take(MAX_RESPONSE_SIZE + 1)).read_until(b'\n', &mut message)
+    if let Err(error) = reader
+        .take(MAX_RESPONSE_SIZE + 1)
+        .read_until(b'\n', &mut message)
     {
         let context = if matches!(
             error.kind(),
@@ -137,30 +152,46 @@ fn wait_for_startup(mut stream: UnixStream, timeout: Duration) -> Result<()> {
     if message.len() as u64 > MAX_RESPONSE_SIZE {
         bail!("scheduler startup response exceeds size limit");
     }
-    match serde_json::from_slice(&message).context("invalid scheduler startup response")? {
-        StartupStatus::Ready { pid } => {
-            debug!("Scheduler daemon ready (pid {pid})");
-            stream
-                .write_all(&[STARTUP_ACK])
-                .context("failed to acknowledge scheduler startup")?;
-            let mut confirmation = [0];
-            stream
-                .read_exact(&mut confirmation)
-                .context("scheduler exited before confirming startup")?;
-            if confirmation[0] != STARTUP_ACK {
-                bail!("invalid scheduler startup confirmation");
+    serde_json::from_slice(&message).context("invalid scheduler startup response")
+}
+
+fn wait_for_startup(
+    stream: UnixStream,
+    timeout: Duration,
+    mut warn: impl FnMut(String),
+) -> Result<()> {
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let mut reader = BufReader::new(stream);
+    let pid = loop {
+        match read_status(&mut reader)? {
+            StartupStatus::Warning(message) => warn(message),
+            StartupStatus::Ready { pid } => break pid,
+            StartupStatus::Error(messages) => {
+                let mut messages = messages.into_iter().rev();
+                let mut error = anyhow!(messages.next().context("empty scheduler startup error")?);
+                for message in messages {
+                    error = error.context(message);
+                }
+                return Err(error);
             }
-            Ok(())
         }
-        StartupStatus::Error(messages) => {
-            let mut messages = messages.into_iter().rev();
-            let mut error = anyhow!(messages.next().context("empty scheduler startup error")?);
-            for message in messages {
-                error = error.context(message);
-            }
-            Err(error)
-        }
-    }
+    };
+
+    debug!("Scheduler daemon ready (pid {pid})");
+    reader
+        .get_mut()
+        .write_all(&[STARTUP_ACK])
+        .context("failed to acknowledge scheduler startup")?;
+    let mut confirmation = [0];
+    reader
+        .read_exact(&mut confirmation)
+        .context("scheduler exited before confirming startup")?;
+    ensure!(
+        confirmation[0] == STARTUP_ACK,
+        "invalid scheduler startup confirmation"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -218,7 +249,7 @@ mod tests {
     }
 
     #[test]
-    fn ready_reports_success() {
+    fn launcher_reports_warning_and_acknowledges_readiness() {
         let (launcher, daemon) = UnixStream::pair().unwrap();
         let mut acknowledgment = daemon.try_clone().unwrap();
         acknowledgment
@@ -230,12 +261,14 @@ mod tests {
             assert_eq!(ack, [STARTUP_ACK]);
             acknowledgment.write_all(&[STARTUP_ACK]).unwrap();
         });
-        StartupNotifier {
+        let mut notifier = StartupNotifier {
             stream: Some(daemon),
-        }
-        .ready()
-        .unwrap();
-        wait_for_startup(launcher, Duration::from_secs(1)).unwrap();
+        };
+        notifier.warn("syslog unavailable".into());
+        notifier.ready().unwrap();
+        let mut warnings = Vec::new();
+        wait_for_startup(launcher, Duration::from_secs(1), |msg| warnings.push(msg)).unwrap();
+        assert_eq!(warnings, ["syslog unavailable"]);
         watchdog.join().unwrap();
     }
 
@@ -263,7 +296,7 @@ mod tests {
                     daemon.write_all(&[confirmation]).unwrap();
                 }
             });
-            let error = wait_for_startup(launcher, Duration::from_secs(1)).unwrap_err();
+            let error = wait_for_startup(launcher, Duration::from_secs(1), warn).unwrap_err();
             assert_eq!(error.to_string(), expected, "{confirmation:?}");
             peer.join().unwrap();
         }
@@ -300,7 +333,7 @@ mod tests {
                 .set_write_timeout(Some(Duration::from_secs(1)))
                 .unwrap();
             let peer = thread::spawn(move || daemon.write_all(&message).unwrap());
-            let error = wait_for_startup(launcher, Duration::from_secs(1)).unwrap_err();
+            let error = wait_for_startup(launcher, Duration::from_secs(1), warn).unwrap_err();
             assert_eq!(error.to_string(), expected, "{case}");
             peer.join().unwrap();
         }
@@ -317,7 +350,7 @@ mod tests {
             error.chain().map(ToString::to_string).collect(),
         ))
         .unwrap();
-        let error = wait_for_startup(launcher, Duration::from_secs(1)).unwrap_err();
+        let error = wait_for_startup(launcher, Duration::from_secs(1), warn).unwrap_err();
         assert_eq!(
             error.chain().map(ToString::to_string).collect::<Vec<_>>(),
             ["startup failed", "root cause"]
@@ -328,7 +361,7 @@ mod tests {
     fn eof_before_readiness_is_an_error() {
         let (launcher, daemon) = UnixStream::pair().unwrap();
         drop(daemon);
-        let error = wait_for_startup(launcher, Duration::from_secs(1)).unwrap_err();
+        let error = wait_for_startup(launcher, Duration::from_secs(1), warn).unwrap_err();
         assert_eq!(
             error.to_string(),
             "scheduler exited before reporting startup status"
@@ -387,7 +420,7 @@ mod tests {
     #[test]
     fn missing_response_times_out() {
         let (launcher, _daemon) = UnixStream::pair().unwrap();
-        let error = wait_for_startup(launcher, Duration::from_millis(20)).unwrap_err();
+        let error = wait_for_startup(launcher, Duration::from_millis(20), warn).unwrap_err();
         assert_eq!(error.to_string(), "timed out waiting for scheduler startup");
     }
 }
