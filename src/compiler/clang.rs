@@ -227,6 +227,8 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-MJ", OsString, CanBeSeparated, TooHard),
     take_arg!("-MQ", OsString, CanBeSeparated, DepTarget),
     take_arg!("-MT", OsString, CanBeSeparated, DepTarget),
+    flag!("-ObjC", ObjCFlag),
+    flag!("-ObjC++", ObjCxxFlag),
     flag!("-Wno-unknown-cuda-version", PassThroughFlag),
     flag!("-Wno-unused-parameter", PassThroughFlag),
     take_arg!("-Xclang", OsString, Separated, XClang),
@@ -518,9 +520,9 @@ mod test {
     fn test_parse_arguments_cuda_flags() {
         let a = parses!(
             "-c",
-            "foo.cpp",
             "-x",
             "cuda",
+            "foo.cpp",
             "--cuda-gpu-arch=sm_50",
             "-o",
             "foo.o"
@@ -542,9 +544,9 @@ mod test {
 
         let b = parses!(
             "-c",
-            "foo.cpp",
             "-x",
             "cu",
+            "foo.cpp",
             "--cuda-gpu-arch=sm_50",
             "--no-cuda-include-ptx=sm_50",
             "-o",
@@ -592,9 +594,9 @@ mod test {
     fn test_parse_arguments_hip_flags() {
         let a = parses!(
             "-c",
-            "foo.cpp",
             "-x",
             "hip",
+            "foo.cpp",
             "--offload-arch=gfx900",
             "-o",
             "foo.o"
@@ -616,9 +618,9 @@ mod test {
 
         let b = parses!(
             "-c",
-            "foo.cpp",
             "-x",
             "hip",
+            "foo.cpp",
             "--offload-arch=gfx900",
             "-o",
             "foo.o"
@@ -643,9 +645,9 @@ mod test {
     fn test_parse_arguments_hip_paths() {
         let a = parses!(
             "-c",
-            "foo.cpp",
             "-x",
             "hip",
+            "foo.cpp",
             "--offload-arch=gfx900",
             "-o",
             "foo.o",
@@ -671,9 +673,9 @@ mod test {
 
         let b = parses!(
             "-c",
-            "foo.cpp",
             "-x",
             "hip",
+            "foo.cpp",
             "--offload-arch=gfx900",
             "-o",
             "foo.o",
@@ -705,9 +707,9 @@ mod test {
     fn test_parse_arguments_hip_unhash_parallel_jobs() {
         let a = parses!(
             "-c",
-            "foo.cpp",
             "-x",
             "hip",
+            "foo.cpp",
             "--offload-arch=gfx900",
             "-parallel-jobs=5",
             "-o",
@@ -1410,6 +1412,169 @@ mod test {
     }
 
     #[test]
+    fn test_parse_arguments_language_objc_driver_flags() {
+        let parse_with_driver = |arguments: Vec<String>, clangplusplus: bool| {
+            let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+            Clang {
+                clangplusplus,
+                is_appleclang: false,
+                version: None,
+                assembler: None,
+            }
+            .parse_arguments(&arguments, &std::env::current_dir().unwrap(), &[])
+        };
+
+        for (args, expected_reason) in [
+            (stringvec!["-c", "foo.c", "-ObjC"], "-ObjC"),
+            (stringvec!["-c", "foo.c", "-ObjC++"], "-ObjC++"),
+            (stringvec!["-c", "-ObjC", "foo.cpp"], "-ObjC"),
+            (stringvec!["-c", "-ObjC", "foo.mm"], "-ObjC"),
+            (stringvec!["-c", "-ObjC++", "foo.m"], "-ObjC++"),
+            (stringvec!["-c", "-ObjC", "foo.mi"], "-ObjC"),
+            (stringvec!["-c", "-ObjC++", "foo.mii"], "-ObjC++"),
+            (stringvec!["-c", "-ObjC", "foo.h"], "-ObjC"),
+            (stringvec!["-c", "-ObjC", "foo.S"], "-ObjC"),
+            (
+                stringvec!["-c", "-ObjC", "-fthinlto-index=a.bc", "a.o"],
+                "-ObjC",
+            ),
+            (stringvec!["-c", "-ObjC", "-ObjC++", "foo.m"], "-ObjC++"),
+            (stringvec!["-c", "-ObjC++", "-ObjC", "foo.m"], "-ObjC++"),
+            (stringvec!["-c", "-ObjC", "-ObjC++", "foo.mm"], "-ObjC"),
+            (stringvec!["-c", "-ObjC++", "-ObjC", "foo.mm"], "-ObjC"),
+            (stringvec!["-c", "-Xclang", "-ObjC", "foo.m"], "-ObjC"),
+            (
+                stringvec!["-c", "-ObjC", "foo.m", "-x", "objective-c"],
+                "-x after input",
+            ),
+        ] {
+            assert_eq!(
+                CompilerArguments::CannotCache(expected_reason, None),
+                parse_arguments_(args)
+            );
+        }
+
+        for flag in ["-ObjC", "-ObjC++"] {
+            assert_eq!(
+                CompilerArguments::CannotCache(flag, None),
+                parse_with_driver(stringvec!["-c", flag, "foo.c"], true)
+            );
+        }
+
+        for (args, clangplusplus, expected_lang, expected_common) in [
+            (
+                stringvec!["-c", "-ObjC", "foo.m"],
+                false,
+                Language::ObjectiveC,
+                vec![],
+            ),
+            (
+                stringvec!["-c", "foo.m", "-ObjC"],
+                false,
+                Language::ObjectiveC,
+                vec![],
+            ),
+            (
+                stringvec!["-c", "-ObjC", "-ObjC", "foo.m"],
+                false,
+                Language::ObjectiveC,
+                vec![],
+            ),
+            (
+                stringvec!["-c", "-ObjC++", "foo.mm"],
+                false,
+                Language::ObjectiveCxx,
+                vec![],
+            ),
+            (
+                stringvec!["-c", "-ObjC++", "foo.M"],
+                false,
+                Language::ObjectiveCxx,
+                vec![],
+            ),
+            (
+                stringvec!["-c", "-ObjC", "foo.m"],
+                true,
+                Language::ObjectiveC,
+                vec![],
+            ),
+            (
+                stringvec!["-c", "-ObjC++", "foo.mm"],
+                true,
+                Language::ObjectiveCxx,
+                vec![],
+            ),
+            (
+                stringvec!["-c", "-x", "objective-c", "-ObjC", "foo.c"],
+                false,
+                Language::ObjectiveC,
+                ovec!["-ObjC"],
+            ),
+            (
+                stringvec!["-c", "-ObjC", "-x", "objective-c", "foo.c"],
+                false,
+                Language::ObjectiveC,
+                ovec!["-ObjC"],
+            ),
+            (
+                stringvec!["-c", "-x", "objective-c", "foo.m", "-ObjC"],
+                false,
+                Language::ObjectiveC,
+                ovec!["-ObjC"],
+            ),
+            (
+                stringvec!["-c", "-x", "objective-c++", "-ObjC++", "foo.cpp"],
+                false,
+                Language::ObjectiveCxx,
+                ovec!["-ObjC++"],
+            ),
+            (
+                stringvec!["-c", "-x", "objective-c-header", "-ObjC", "foo.h"],
+                false,
+                Language::ObjectiveCHeader,
+                ovec!["-ObjC"],
+            ),
+            (
+                stringvec!["-c", "-x", "objective-c++-header", "-ObjC++", "foo.h"],
+                false,
+                Language::ObjectiveCxxHeader,
+                ovec!["-ObjC++"],
+            ),
+            (
+                stringvec!["-c", "-x", "c", "-ObjC", "foo.c"],
+                false,
+                Language::C,
+                ovec!["-ObjC"],
+            ),
+            (
+                stringvec!["-c", "-x", "c++", "-ObjC++", "foo.cpp"],
+                false,
+                Language::Cxx,
+                ovec!["-ObjC++"],
+            ),
+            (
+                stringvec!["-c", "-x", "objective-c", "-ObjC", "-ObjC++", "foo.c"],
+                false,
+                Language::ObjectiveC,
+                ovec!["-ObjC", "-ObjC++"],
+            ),
+        ] {
+            match parse_with_driver(args, clangplusplus) {
+                CompilerArguments::Ok(a) => {
+                    assert_eq!(expected_lang, a.language);
+                    assert_eq!(expected_common, a.common_args);
+                }
+                o => panic!("Got unexpected parse result: {o:?}"),
+            }
+        }
+
+        assert_eq!(
+            CompilerArguments::NotCompilation,
+            parse_arguments_(stringvec!["-ObjC", "foo.o", "-o", "app"])
+        );
+    }
+
+    #[test]
     fn test_parse_x_ir_is_clang_only() {
         let args = ["-c", "-x", "ir", "a.bc", "-o", "a.o"].map(OsString::from);
         assert_eq!(
@@ -1770,12 +1935,12 @@ mod test {
     fn test_parse_arguments_precompile_reduced_bmi() {
         let a = parses!(
             "-c",
+            "-x",
+            "c++-module",
             "module.cppm",
             "-o",
             "module.pcm",
-            "--precompile-reduced-bmi",
-            "-x",
-            "c++-module"
+            "--precompile-reduced-bmi"
         );
         assert_eq!(Some("module.cppm"), a.input.to_str());
         assert_eq!(Language::CxxModule, a.language);
@@ -1787,12 +1952,12 @@ mod test {
         // Test --precompile flag for creating module interface units
         let a = parses!(
             "-c",
+            "-x",
+            "c++-module",
             "module.cppm",
             "-o",
             "module.pcm",
-            "--precompile",
-            "-x",
-            "c++-module"
+            "--precompile"
         );
         assert_eq!(Some("module.cppm"), a.input.to_str());
         assert_eq!(Language::CxxModule, a.language);
