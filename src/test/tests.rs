@@ -19,13 +19,16 @@ use crate::commands::{do_compile, request_shutdown, request_stats_with_cache_mod
 use crate::config::PreprocessorCacheModeConfig;
 use crate::jobserver::Client;
 use crate::mock_command::*;
+use crate::net::Acceptor;
 use crate::server::{DistClientContainer, SccacheServer, ServerMessage};
 use crate::test::utils::*;
 use fs::File;
 use fs_err as fs;
 use futures::channel::oneshot::{self, Sender};
-use std::io::{Cursor, Write};
+use std::future;
+use std::io::{self, Cursor, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -36,8 +39,6 @@ use tokio::runtime::Runtime;
 struct ServerOptions {
     /// The server's idle shutdown timeout.
     idle_timeout: Option<u64>,
-    /// The maximum size of the disk cache.
-    cache_size: Option<u64>,
 }
 
 /// Run a server on a background thread, and return a tuple of useful things.
@@ -63,37 +64,15 @@ where
     let options = options.into();
     let cache_dir = cache_dir.to_path_buf();
 
-    let cache_size = options
-        .as_ref()
-        .and_then(|o| o.cache_size.as_ref())
-        .copied()
-        .unwrap_or(u64::MAX);
     // Create a server on a background thread, get some useful bits from it.
     let (tx, rx) = mpsc::channel();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let handle = thread::spawn(move || {
         let runtime = Runtime::new().unwrap();
-        let dist_client = DistClientContainer::new_disabled();
-        let storage = Arc::new(DiskCache::new(
-            &cache_dir,
-            cache_size,
-            runtime.handle(),
-            PreprocessorCacheModeConfig::default(),
-            CacheMode::ReadWrite,
-            vec![],
-        ));
-
-        let client = Client::new();
-        let srv = SccacheServer::new(
-            0,
-            runtime,
-            client,
-            dist_client,
-            storage,
-            CacheMode::ReadWrite,
-        )
-        .unwrap();
-        let mut srv: SccacheServer<_, Arc<Mutex<MockCommandCreator>>> = srv;
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let mut srv = server_with_listener(&cache_dir, runtime, listener);
         let addr = srv.local_addr().unwrap().unwrap();
         assert!(matches!(addr, crate::net::SocketAddr::Net(a) if a.port() > 0));
         if let Some(options) = options
@@ -131,13 +110,122 @@ fn test_server_shutdown_no_idle() {
         f.tempdir.path(),
         ServerOptions {
             idle_timeout: Some(0),
-            ..Default::default()
         },
     );
 
     let conn = connect_to_server(&addr).unwrap();
     request_shutdown(conn).unwrap();
     child.join().unwrap();
+}
+
+/// A listener whose first `accept` fails because the process is out of file descriptors.
+struct FirstAcceptFails {
+    listener: tokio::net::TcpListener,
+    failed: AtomicBool,
+}
+
+impl Acceptor for FirstAcceptFails {
+    type Socket = tokio::net::TcpStream;
+
+    async fn accept(&self) -> io::Result<Self::Socket> {
+        if !self.failed.swap(true, Ordering::Relaxed) {
+            return Err(io::Error::other("Too many open files"));
+        }
+        Acceptor::accept(&self.listener).await
+    }
+
+    fn local_addr(&self) -> io::Result<Option<crate::net::SocketAddr>> {
+        Acceptor::local_addr(&self.listener)
+    }
+}
+
+fn server_with_listener<A: Acceptor>(
+    cache_dir: &Path,
+    runtime: Runtime,
+    listener: A,
+) -> SccacheServer<A, Arc<Mutex<MockCommandCreator>>> {
+    let storage = Arc::new(DiskCache::new(
+        cache_dir,
+        u64::MAX,
+        runtime.handle(),
+        PreprocessorCacheModeConfig::default(),
+        CacheMode::ReadWrite,
+        vec![],
+    ));
+    SccacheServer::with_listener(
+        listener,
+        runtime,
+        Client::new(),
+        DistClientContainer::new_disabled(),
+        storage,
+        CacheMode::ReadWrite,
+    )
+}
+
+#[test]
+fn test_server_survives_accept_error() {
+    let f = TestFixture::new();
+    let runtime = Runtime::new().unwrap();
+    let listener = FirstAcceptFails {
+        listener: runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap(),
+        failed: AtomicBool::new(false),
+    };
+    let srv = server_with_listener(f.tempdir.path(), runtime, listener);
+    let addr = srv.local_addr().unwrap().unwrap();
+    let child = thread::spawn(move || srv.run(future::pending::<()>()));
+
+    let conn = connect_to_server(&addr).unwrap();
+    request_shutdown(conn).unwrap();
+    child.join().unwrap().unwrap();
+}
+
+/// A listener that records when `accept` is called. Only the seventh call succeeds.
+struct SeventhAcceptSucceeds {
+    calls: Arc<Mutex<Vec<tokio::time::Instant>>>,
+}
+
+impl Acceptor for SeventhAcceptSucceeds {
+    type Socket = tokio::io::DuplexStream;
+
+    async fn accept(&self) -> io::Result<Self::Socket> {
+        let mut calls = self.calls.lock().unwrap();
+        calls.push(tokio::time::Instant::now());
+        if calls.len() == 7 {
+            Ok(tokio::io::duplex(1).0)
+        } else {
+            Err(io::Error::other("Too many open files"))
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Option<crate::net::SocketAddr>> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn test_server_backs_off_after_accept_errors() {
+    let f = TestFixture::new();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let calls = Arc::new(Mutex::new(vec![]));
+    let listener = SeventhAcceptSucceeds {
+        calls: calls.clone(),
+    };
+    let srv = server_with_listener(f.tempdir.path(), runtime, listener);
+    srv.run(async { tokio::time::sleep(Duration::from_secs(4)).await })
+        .unwrap();
+
+    let calls = calls.lock().unwrap();
+    let delays: Vec<_> = calls
+        .windows(2)
+        .map(|w| (w[1] - w[0]).as_millis())
+        .collect();
+    assert_eq!(delays[..8], [100, 200, 400, 800, 1000, 1000, 0, 100]);
 }
 
 #[test]
@@ -148,7 +236,6 @@ fn test_server_idle_timeout() {
         f.tempdir.path(),
         ServerOptions {
             idle_timeout: Some(1),
-            ..Default::default()
         },
     );
     // Don't connect to it.
