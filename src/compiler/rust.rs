@@ -1727,6 +1727,41 @@ fn is_incremental_arg(arg: &Argument<ArgData>) -> bool {
     matches!(arg.get_data(), Some(CodeGen(ArgCodegen { opt, .. })) if opt == "incremental")
 }
 
+/// The CPU arguments to hand back to rustc to expand a `native` CPU, if the
+/// effective CPU is `native`.
+///
+/// `native` means the host CPU, so the literal argument does not say what
+/// code rustc will generate: machines with different CPUs sharing a cache
+/// would get the same key for different code. The last `target-cpu` and
+/// `tune-cpu` win, as in rustc, so an explicit CPU after `native` needs no
+/// expansion. `target-feature` goes along so the expansion reflects it.
+fn native_cpu_args(arguments: &[Argument<ArgData>]) -> Option<Vec<OsString>> {
+    let mut target_cpu = None;
+    let mut tune_cpu = None;
+    let mut cpu_args = vec![];
+    for arg in arguments {
+        let (flag, opt, value) = match arg.get_data() {
+            Some(CodeGen(ArgCodegen { opt, value })) => ("-C", opt, value),
+            Some(Unstable(ArgUnstable { opt, value })) => ("-Z", opt, value),
+            _ => continue,
+        };
+        // rustc takes `-C target_cpu` as well as `-C target-cpu`.
+        let opt = opt.replace('_', "-");
+        match (flag, opt.as_str()) {
+            ("-C", "target-cpu") => target_cpu = value.as_deref(),
+            ("-C", "target-feature") => {}
+            ("-Z", "tune-cpu") => tune_cpu = value.as_deref(),
+            _ => continue,
+        }
+        cpu_args.push(flag.into());
+        cpu_args.push(match value {
+            Some(value) => format!("{opt}={value}").into(),
+            None => opt.into(),
+        });
+    }
+    (target_cpu == Some("native") || tune_cpu == Some("native")).then_some(cpu_args)
+}
+
 /// `SCCACHE_CACHE_PROC_MACROS=1`: proc-macro crates are cached, though rustc links them.
 fn cache_proc_macros(env_vars: &[(OsString, OsString)]) -> bool {
     env_vars
@@ -2314,6 +2349,32 @@ where
             Some(linker) => hash_all(std::slice::from_ref(linker), pool).await?.pop(),
             None => None,
         };
+        // `-C target-cpu=native` (or `-Z tune-cpu=native`) generates code for
+        // the host CPU, which the literal argument hashed below does not
+        // identify. Ask rustc what `native` expands to for this target: the
+        // CPU it resolves to and the `cfg(target_feature)` set.
+        let native_cpu_expansion = match native_cpu_args(&self.parsed_args.arguments) {
+            Some(cpu_args) => {
+                let mut cmd = creator
+                    .clone()
+                    .new_command_with_env(&self.executable, env_vars.iter().cloned());
+                cmd.current_dir(&cwd)
+                    .arg("--print=target-cpus")
+                    .arg("--print=cfg");
+                for arg in &self.parsed_args.arguments {
+                    if let Some(Target(target)) = arg.get_data() {
+                        cmd.arg("--target").arg(target.clone().into_arg_os_string());
+                    }
+                }
+                cmd.args(&cpu_args);
+                trace!(
+                    "[{}]: expanding native CPU: {:?}",
+                    self.parsed_args.crate_name, cmd
+                );
+                Some(run_input_output(cmd, None).await?.stdout)
+            }
+            None => None,
+        };
 
         // If you change any of the inputs to the hash, you should change `CACHE_VERSION`.
         let mut m = Digest::new();
@@ -2460,6 +2521,13 @@ where
         if let Some(h) = linker_hash {
             m.delimiter(b"linker");
             m.update(h.as_bytes());
+        }
+        // 12. What `native` expands to on this host, when it is used. Only
+        // such compiles get this input, so their old keys, which did not
+        // depend on the CPU, are not reused.
+        if let Some(expansion) = native_cpu_expansion {
+            m.delimiter(b"native-cpu");
+            m.update(&expansion);
         }
 
         // metadata / dep-info don't ever generate binaries, but
@@ -2719,6 +2787,11 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             }
             // The linker is local.
             if crate_types.proc_macro {
+                return None;
+            }
+            // `native` would expand to the server's CPU, not the one hashed
+            // into the key.
+            if native_cpu_args(arguments).is_some() {
                 return None;
             }
 
@@ -5017,6 +5090,165 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             assert_no_incremental_dir(&args);
             Ok(MockChild::new(exit_status(0), stdout.clone(), ""))
         });
+    }
+
+    #[test]
+    fn test_native_cpu_args() {
+        let native_cpu = |extra: &[&str]| {
+            let mut args: Vec<String> = [
+                "--emit",
+                "link",
+                "foo.rs",
+                "--out-dir",
+                "out",
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "lib",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            args.extend(extra.iter().map(|s| s.to_string()));
+            match _parse_arguments(&args) {
+                CompilerArguments::Ok(h) => native_cpu_args(&h.arguments).map(|args| {
+                    args.iter()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                }),
+                o => panic!("Got unexpected parse result: {:?}", o),
+            }
+        };
+        let some = |args: &[&str]| Some(args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(native_cpu(&[]), None);
+        assert_eq!(
+            native_cpu(&["-C", "target-cpu=native"]),
+            some(&["-C", "target-cpu=native"])
+        );
+        assert_eq!(
+            native_cpu(&["-Ctarget-cpu=native"]),
+            some(&["-C", "target-cpu=native"])
+        );
+        // rustc accepts underscores in -C option names too.
+        assert_eq!(
+            native_cpu(&["-C", "target_cpu=native"]),
+            some(&["-C", "target-cpu=native"])
+        );
+        assert_eq!(
+            native_cpu(&["--codegen", "target-cpu=native"]),
+            some(&["-C", "target-cpu=native"])
+        );
+        assert_eq!(
+            native_cpu(&["-Z", "tune-cpu=native"]),
+            some(&["-Z", "tune-cpu=native"])
+        );
+        // The last CPU wins: an explicit one after `native` is already
+        // fully described by the literal argument in the key.
+        assert_eq!(
+            native_cpu(&["-C", "target-cpu=native", "-C", "target-cpu=x86-64-v2"]),
+            None
+        );
+        assert_eq!(
+            native_cpu(&["-Z", "tune-cpu=native", "-Z", "tune-cpu=generic"]),
+            None
+        );
+        assert!(native_cpu(&["-C", "target-cpu=x86-64-v2", "-C", "target-cpu=native"]).is_some());
+        assert!(native_cpu(&["-C", "target-cpu=x86-64-v2", "-Z", "tune-cpu=native"]).is_some());
+        // Explicit features are literal in the key; with `native` they go
+        // to the expansion so it reflects them.
+        assert_eq!(native_cpu(&["-C", "target-feature=+avx2"]), None);
+        assert_eq!(
+            native_cpu(&["-C", "target-cpu=native", "-C", "target-feature=-avx2"]),
+            some(&["-C", "target-cpu=native", "-C", "target-feature=-avx2"])
+        );
+        // rustc does not recognize these as the host CPU.
+        assert_eq!(native_cpu(&["-C", "target-cpu=Native"]), None);
+        assert_eq!(native_cpu(&["-C", "target-cpu="]), None);
+        assert_eq!(native_cpu(&["-C", "target-cpu=generic"]), None);
+    }
+
+    #[test]
+    fn test_generate_hash_key_native_cpu_expansion() {
+        drop(env_logger::try_init());
+        let f = TestFixture::new();
+        f.touch("foo.rs").unwrap();
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle().clone();
+        // The same `-C target-cpu=native` compile on two hosts: only what
+        // rustc expands `native` to differs, so the keys must differ too.
+        let key_for_expansion = |expansion: &str, first: bool| {
+            let parsed_args = parses!(
+                "--emit",
+                "link",
+                "foo.rs",
+                "--out-dir",
+                "out",
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "lib",
+                "-C",
+                "target-cpu=native"
+            );
+            let mut hasher = Box::new(RustHasher {
+                executable: "rustc".into(),
+                host: TEST_HOST.to_owned(),
+                version: TEST_RUSTC_VERSION.to_string(),
+                sysroot: f.tempdir.path().join("sysroot"),
+                #[cfg(feature = "dist-client")]
+                target_libdir: f.tempdir.path().join("sysroot/lib/rustlib/fake-target/lib"),
+                compiler_shlibs_digests: vec![],
+                dist_archive: None,
+                #[cfg(feature = "dist-client")]
+                rlib_dep_reader: None,
+                parsed_args,
+            });
+            let creator = new_creator();
+            if first {
+                mock_dep_info(&creator, &["foo.rs"]);
+                mock_file_names(&creator, &["foo.rlib"]);
+            }
+            let expansion = expansion.to_owned();
+            next_command_calls(&creator, move |args| {
+                let args: Vec<String> = args
+                    .iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                assert!(args.iter().any(|a| a == "--print=target-cpus"), "{args:?}");
+                assert!(args.iter().any(|a| a == "--print=cfg"), "{args:?}");
+                assert!(args.iter().any(|a| a == "target-cpu=native"), "{args:?}");
+                Ok(MockChild::new(exit_status(0), expansion.clone(), ""))
+            });
+            hasher
+                .generate_hash_key(
+                    &creator,
+                    f.tempdir.path().to_owned(),
+                    vec![],
+                    false,
+                    &pool,
+                    false,
+                    Arc::new(MockStorage::new(None, false)),
+                    CacheControl::Default,
+                )
+                .wait()
+                .unwrap()
+                .key
+        };
+        let znver2 = key_for_expansion(
+            "native - Select the CPU of the current host (currently znver2).\ntarget_feature=\"avx2\"\n",
+            true,
+        );
+        let generic = key_for_expansion(
+            "native - Select the CPU of the current host (currently generic).\ntarget_feature=\"sse2\"\n",
+            false,
+        );
+        assert_ne!(znver2, generic);
+        // The same expansion again (dep-info now remembered) keeps the key.
+        let znver2_again = key_for_expansion(
+            "native - Select the CPU of the current host (currently znver2).\ntarget_feature=\"avx2\"\n",
+            false,
+        );
+        assert_eq!(znver2, znver2_again);
     }
 
     #[test_case(true ; "with preprocessor cache")]
