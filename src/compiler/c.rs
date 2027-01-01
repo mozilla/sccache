@@ -42,7 +42,7 @@ use std::fmt;
 use std::hash::Hash;
 use std::io;
 use std::ops::ControlFlow;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process;
 use std::sync::{Arc, LazyLock};
 
@@ -1049,7 +1049,12 @@ fn process_preprocessor_line(
                 return Ok(ControlFlow::Break((start, hash_start, false)));
             }
         };
-        let normalized = normalize_path(&path_buf);
+        // `dir/..` stays: `dir` can be a symlink, and a `..` out of a basedir leads to
+        // another header in the next checkout.
+        let normalized: PathBuf = path_buf
+            .components()
+            .filter(|c| *c != Component::CurDir)
+            .collect();
         if normalized == path_buf && matches!(unescaped, Cow::Borrowed(_)) {
             // `None` is a marker that unescaping and normalization changed nothing
             normalized_include_paths.insert(include_path.to_owned(), None);
@@ -1111,40 +1116,6 @@ fn unescape_line_marker_path(path: &[u8]) -> Cow<'_, [u8]> {
         rest = &rest[used..];
     }
     Cow::Owned(out)
-}
-
-/// Copied from cargo.
-///
-/// Normalize a path, removing things like `.` and `..`.
-///
-/// CAUTION: This does not resolve symlinks (unlike
-/// [`std::fs::canonicalize`]).
-pub fn normalize_path(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut components = path.components().peekable();
-    let mut ret = if let Some(c @ Component::Prefix(..)) = components.peek().copied() {
-        components.next();
-        PathBuf::from(c.as_os_str())
-    } else {
-        PathBuf::new()
-    };
-
-    for component in components {
-        match component {
-            Component::Prefix(..) => unreachable!(),
-            Component::RootDir => {
-                ret.push(component.as_os_str());
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                ret.pop();
-            }
-            Component::Normal(c) => {
-                ret.push(c);
-            }
-        }
-    }
-    ret
 }
 
 /// Limited abstraction of `std::fs::Metadata`, allowing us to create fake

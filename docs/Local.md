@@ -39,6 +39,8 @@ The preprocessor cache may silently produce stale results in any of the followin
   `#include` to different files. sccache only remembers the files the preprocessor opened, never the directories it looked in and
   found nothing, so it cannot tell the two apart and the second checkout can be handed the first one's object. Compiler search-path
   precedence is not modelled.
+- With `basedirs`, GCC finds a system header (`-isystem`) through a `..` or a symlink that leads out of the checkout. GCC only
+  prints where the header really is, so another checkout is not known to have its own.
 - A macro such as `__TIME__` (etc) is used in the source code and `ignore_time_macros` is enabled
 - There are other external factors influencing the preprocessing result that sccache does not know about
 
