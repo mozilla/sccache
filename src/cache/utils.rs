@@ -83,6 +83,8 @@ pub(in crate::cache) fn preprocessor_key_path(key: &str) -> Result<PathBuf> {
 mod test {
     use super::*;
 
+    use std::str::FromStr as _;
+
     #[test]
     fn test_normalize_key() {
         assert_eq!(
@@ -98,6 +100,8 @@ mod test {
             PathBuf::from_str("d/i/dinosaurbig").unwrap()
         );
     }
+
+    const KEY: &str = "0123456789abcdef";
 
     #[test]
     fn test_make_key_path_rejects_invalid_keys() {
