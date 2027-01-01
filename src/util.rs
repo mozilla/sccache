@@ -1567,6 +1567,7 @@ pub fn strip_basedirs_from_arg<'a>(arg: &'a [u8], basedirs: &[Vec<u8>]) -> Cow<'
         }
         let rest = &haystack[pos..];
         let mut matched = 0;
+        let mut slash_at_end = false;
         for &i in &order {
             // Basedirs carry a trailing slash, see Config::basedirs. A path
             // component can also end at the end of the argument, or at a
@@ -1575,6 +1576,7 @@ pub fn strip_basedirs_from_arg<'a>(arg: &'a [u8], basedirs: &[Vec<u8>]) -> Cow<'
             let bare = &with_slash[..with_slash.len() - 1];
             if rest.starts_with(with_slash) {
                 matched = with_slash.len();
+                slash_at_end = matches!(rest.get(matched), None | Some(b'=' | b'/'));
             } else if rest.starts_with(bare) && matches!(rest.get(bare.len()), None | Some(b'=')) {
                 matched = bare.len();
             }
@@ -1590,6 +1592,11 @@ pub fn strip_basedirs_from_arg<'a>(arg: &'a [u8], basedirs: &[Vec<u8>]) -> Cow<'
         if matched > 0 {
             let out = result.get_or_insert_with(|| Vec::with_capacity(arg.len()));
             out.extend_from_slice(&arg[copied..pos]);
+            if slash_at_end {
+                // A prefix map gives other paths with it. No argument contains a NUL, but
+                // one can contain just a slash.
+                out.push(0);
+            }
             copied = pos + matched;
         }
     }
@@ -2432,6 +2439,32 @@ mod tests {
             strip(b"-ic:/users/user/project-docs/include"),
             b"-ic:/users/user/project-docs/include"
         );
+    }
+
+    /// `/home/user/project/src/a.c` becomes `./src/a.c` with one and `.src/a.c` with the other.
+    #[test]
+    fn test_strip_basedirs_from_arg_keeps_trailing_slash() {
+        let basedir = b"/home/user/project/".to_vec();
+        let strip = |arg: &[u8]| {
+            super::strip_basedirs_from_arg(arg, std::slice::from_ref(&basedir)).into_owned()
+        };
+        assert_eq!(
+            strip(b"-ffile-prefix-map=/home/user/project=."),
+            b"-ffile-prefix-map==."
+        );
+        assert_eq!(
+            strip(b"-ffile-prefix-map=/home/user/project/=."),
+            b"-ffile-prefix-map=\0=."
+        );
+        // Not the same as the root.
+        for arg in [
+            b"-ffile-prefix-map=/home/user/project/=.".as_slice(),
+            b"-ffile-prefix-map=/home/user/project//=.",
+        ] {
+            assert_ne!(strip(arg), strip(b"-ffile-prefix-map=/=."));
+        }
+        assert_eq!(strip(b"-I/home/user/project"), b"-I");
+        assert_eq!(strip(b"-I/home/user/project/"), b"-I\0");
     }
 
     #[test]
