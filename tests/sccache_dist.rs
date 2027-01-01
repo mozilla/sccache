@@ -5,8 +5,8 @@ use base64::Engine;
 use nix::sys::prctl;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
-use openssl::rsa::Rsa;
 use reqwest::{Client, StatusCode};
+use rsa::{RsaPrivateKey, pkcs1::EncodeRsaPrivateKey, traits::PublicKeyParts};
 use sccache::dist::{AllocJobResult, SchedulerStatusResult, Toolchain};
 use sccache::util::BASE64_URL_SAFE_ENGINE;
 use serde_json::{Value, json};
@@ -330,14 +330,14 @@ async fn scheduler_daemon_startup_errors_reach_launcher() {
 #[serial]
 async fn scheduler_daemon_waits_for_jwks_and_serves_authenticated_requests() {
     for closed_stdio in [false, true] {
-        let rsa = Rsa::generate(2048).unwrap();
+        let rsa = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
         let jwks = JwksServer::new(
             StatusCode::OK,
             json!({ "keys": [{
             "kid": "test-key",
             "kty": "RSA",
-            "n": BASE64_URL_SAFE_ENGINE.encode(rsa.n().to_vec()),
-            "e": BASE64_URL_SAFE_ENGINE.encode(rsa.e().to_vec()),
+            "n": BASE64_URL_SAFE_ENGINE.encode(rsa.n().to_bytes_be()),
+            "e": BASE64_URL_SAFE_ENGINE.encode(rsa.e().to_bytes_be()),
         }] }),
         )
         .await;
@@ -419,7 +419,7 @@ async fn scheduler_daemon_waits_for_jwks_and_serves_authenticated_requests() {
                     "iss": "test-issuer",
                     "exp": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 3600,
                 }),
-                &jwt::EncodingKey::from_rsa_pem(&rsa.private_key_to_pem().unwrap()).unwrap(),
+                &jwt::EncodingKey::from_rsa_der(rsa.to_pkcs1_der().unwrap().as_bytes()),
             )
             .unwrap();
             let (claims, _) = token.rsplit_once('.').unwrap();

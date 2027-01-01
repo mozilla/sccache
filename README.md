@@ -278,19 +278,13 @@ rustup component add llvm-tools
 
 ### Building portable binaries
 
-When building with the `dist-server` feature, `sccache` will depend on OpenSSL, which can be an annoyance if you want to distribute portable binaries. It is possible to statically link against OpenSSL using the `openssl/vendored` feature.
+`sccache` uses Rustls for TLS and does not require OpenSSL, even with `dist-server` enabled. The `vendored-openssl` feature is still accepted for backwards compatibility but has no effect.
 
-#### Linux
-
-Build with `cargo` and use `ldd` to check that the resulting binary does not depend on OpenSSL anymore.
-
-#### macOS
-
-Build with `cargo` and use `otool -L` to check that the resulting binary does not depend on OpenSSL anymore.
+To inspect the binary's shared library dependencies, use `ldd` on Linux or `otool -L` on macOS.
 
 #### Windows
 
-On Windows, the binary might also depend on a few MSVC CRT DLLs that are not available on older Windows versions.
+On Windows, the binary might depend on a few MSVC CRT DLLs that are not available on older Windows versions.
 
 It is possible to statically link against the CRT using a `.cargo/config.toml` file with the following contents.
 
@@ -299,9 +293,7 @@ It is possible to statically link against the CRT using a `.cargo/config.toml` f
 rustflags = ["-Ctarget-feature=+crt-static"]
 ```
 
-Build with `cargo` and use `dumpbin /dependents` to check that the resulting binary does not depend on MSVC CRT DLLs anymore.
-
-When statically linking with OpenSSL, you will need Perl available in your `$PATH`.
+After building with `cargo`, use `dumpbin /dependents` to verify that the binary no longer depends on MSVC CRT DLLs.
 
 ---
 
