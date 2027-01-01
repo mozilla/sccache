@@ -313,6 +313,25 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     flag!("-mrelax-all", PassThroughFlag),
     flag!("-no-integrated-as", NoIntegratedAs),
     flag!("-no-opaque-pointers", PreprocessorArgumentFlag),
+    // Without their own rows, these would be read as `-o<file>`.
+    take_arg!("-objcmt-allowlist-dir-path", OsString, Concatenated(b'='), PassThrough),
+    flag!("-objcmt-atomic-property", PassThroughFlag),
+    flag!("-objcmt-migrate-all", PassThroughFlag),
+    flag!("-objcmt-migrate-annotation", PassThroughFlag),
+    flag!("-objcmt-migrate-designated-init", PassThroughFlag),
+    flag!("-objcmt-migrate-instancetype", PassThroughFlag),
+    flag!("-objcmt-migrate-literals", PassThroughFlag),
+    flag!("-objcmt-migrate-ns-macros", PassThroughFlag),
+    flag!("-objcmt-migrate-property", PassThroughFlag),
+    flag!("-objcmt-migrate-property-dot-syntax", PassThroughFlag),
+    flag!("-objcmt-migrate-protocol-conformance", PassThroughFlag),
+    flag!("-objcmt-migrate-readonly-property", PassThroughFlag),
+    flag!("-objcmt-migrate-readwrite-property", PassThroughFlag),
+    flag!("-objcmt-migrate-subscripting", PassThroughFlag),
+    flag!("-objcmt-ns-nonatomic-iosonly", PassThroughFlag),
+    flag!("-objcmt-returns-innerpointer-property", PassThroughFlag),
+    take_arg!("-objcmt-whitelist-dir-path", OsString, Concatenated(b'='), PassThrough),
+    take_arg!("-object-file-name", OsString, Concatenated(b'='), PassThrough),
     // Note: this is ROCm clang specific. Parallelism level shouldn't affect output.
     take_arg!("-parallel-jobs", OsString, Concatenated(b'='), Unhashed),
     take_arg!("-plugin-arg", OsString, Concatenated(b'-'), PassThrough),
@@ -441,6 +460,45 @@ mod test {
             "-resource-dir=/usr/lib/clang/15"
         );
         assert_eq!(ovec!["-resource-dir", "/usr/lib/clang/15"], a.common_args);
+    }
+
+    #[test]
+    fn test_parse_arguments_objcmt_and_object_file_name_are_not_output() {
+        let args = stringvec![
+            "-c",
+            "foo.m",
+            "-o",
+            "foo.o",
+            "-object-file-name=bar.obj",
+            "-objcmt-migrate-literals",
+            "-objcmt-whitelist-dir-path=dir"
+        ];
+        let ParsedArguments {
+            outputs,
+            common_args,
+            ..
+        } = match parse_arguments_(args) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_map_contains!(
+            outputs,
+            (
+                "obj",
+                ArtifactDescriptor {
+                    path: PathBuf::from("foo.o"),
+                    optional: false
+                }
+            )
+        );
+        assert_eq!(
+            ovec![
+                "-object-file-name=bar.obj",
+                "-objcmt-migrate-literals",
+                "-objcmt-whitelist-dir-path=dir"
+            ],
+            common_args
+        );
     }
 
     #[test]
