@@ -21,6 +21,7 @@ use crate::compiler::args::*;
 use crate::compiler::c::{CCompiler, CCompilerKind};
 use crate::compiler::cicc::Cicc;
 use crate::compiler::clang::Clang;
+use crate::compiler::clang_tidy::ClangTidy;
 use crate::compiler::cudafe::CudaFE;
 use crate::compiler::diab::Diab;
 use crate::compiler::gcc::Gcc;
@@ -474,6 +475,7 @@ impl CompilerKind {
         let textual_lang = lang.as_str().to_owned();
         match self {
             CompilerKind::C(CCompilerKind::Clang) => textual_lang + " [clang]",
+            CompilerKind::C(CCompilerKind::ClangTidy) => textual_lang + " [clang-tidy]",
             CompilerKind::C(CCompilerKind::Diab) => textual_lang + " [diab]",
             CompilerKind::C(CCompilerKind::Gcc) => textual_lang + " [gcc]",
             CompilerKind::C(CCompilerKind::Msvc) => textual_lang + " [msvc]",
@@ -834,7 +836,7 @@ where
                         compiler_result,
                     ));
                 }
-                if cacheable != Cacheable::Yes {
+                if cacheable != Cacheable::Yes || !self.should_cache_output(&compiler_result) {
                     // Not cacheable
                     debug!(
                         "[{}]: Compiled in {}, but not cacheable",
@@ -894,6 +896,11 @@ where
             }
         }
         .with_context(|| format!("failed to store `{}` to cache", out_pretty))
+    }
+
+    /// Whether to cache a successful compile with this output.
+    fn should_cache_output(&self, _output: &process::Output) -> bool {
+        true
     }
 
     /// A descriptive string about the file that we're going to be producing.
@@ -1589,6 +1596,47 @@ fn is_nvidia_ptxas<P: AsRef<Path>>(p: P) -> bool {
     )
 }
 
+/// Returns true for `clang-tidy[.exe]` and versioned forms like
+/// `clang-tidy-17`, `clang-tidy-18.exe`.
+fn is_clang_tidy<P: AsRef<Path>>(p: P) -> bool {
+    p.as_ref()
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .as_deref()
+        .and_then(|s| s.strip_prefix("clang-tidy"))
+        .is_some_and(|rest| {
+            rest.is_empty()
+                || rest
+                    .strip_prefix('-')
+                    .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+        })
+}
+
+/// The version that `executable`, which may be a wrapper script, reports.
+async fn clang_tidy_version<T>(
+    creator: &T,
+    executable: &Path,
+    env: &[(OsString, OsString)],
+    cwd: &Path,
+) -> Result<String>
+where
+    T: CommandCreatorSync,
+{
+    let mut cmd = creator.clone().new_command_sync(executable);
+    cmd.arg("--version")
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = run_input_output(cmd, None).await?;
+    // Some releases also print the CPU, which would keep machines from sharing.
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.contains("version"))
+        .collect())
+}
+
 /// Returns true if the given path looks like a c compiler program
 ///
 /// This does not check c compilers, it only report programs that are definitely not rustc
@@ -1680,6 +1728,18 @@ where
             Ptxas {
                 // TODO: Use nvcc --version
                 version: Some(String::new()),
+            },
+            executable.to_owned(),
+            &pool,
+        )
+        .await
+        .map(|c| (Box::new(c) as Box<dyn Compiler<T>>, None));
+    } else if is_clang_tidy(executable) {
+        debug!("Found clang-tidy");
+        let version = clang_tidy_version(&creator, executable, env, cwd).await?;
+        return CCompiler::new(
+            ClangTidy {
+                version: Some(version),
             },
             executable.to_owned(),
             &pool,
@@ -3371,6 +3431,85 @@ LLVM version: 6.0",
         assert_eq!(CompilerKind::C(CCompilerKind::Gcc), c.kind());
     }
 
+    #[test_case(0, "", "", true ; "nothing to report")]
+    #[test_case(1, "", "", false ; "preprocessor fails")]
+    #[test_case(0, "a.cpp:1:1: warning: w", "", false ; "warning")]
+    #[test_case(0, "", "error: e", false ; "message on stderr")]
+    #[test_case(0, "", "2 warnings generated.\n", true ; "summary on stderr")]
+    fn test_clang_tidy_stores_only_clean_runs(
+        preprocessor_status: i32,
+        stdout: &'static str,
+        stderr: &'static str,
+        stored: bool,
+    ) {
+        let creator = new_creator();
+        let f = TestFixture::new();
+        let clang_tidy = f.mk_bin("clang-tidy").unwrap();
+        let cwd = f.tempdir.path();
+        fs::write(cwd.join("a.cpp"), "int x;\n").unwrap();
+        let runtime = Runtime::new().unwrap();
+        let pool = runtime.handle().clone();
+        let storage = Arc::new(DiskCache::new(
+            cwd.join("cache"),
+            u64::MAX,
+            &pool,
+            PreprocessorCacheModeConfig::default(),
+            CacheMode::ReadWrite,
+            vec![],
+        ));
+        let service = server::SccacheService::mock_with_storage(storage.clone(), pool.clone());
+
+        next_command(
+            &creator,
+            Ok(MockChild::new(exit_status(0), "LLVM version 21.1.0", "")),
+        );
+        let compiler = get_compiler_info(creator.clone(), &clang_tidy, cwd, &[], &[], &pool, None)
+            .wait()
+            .unwrap()
+            .0;
+        let arguments = ovec!["a.cpp", "--", "g++"];
+        let mut hasher = match compiler.parse_arguments(&arguments, cwd, &[]) {
+            CompilerArguments::Ok(hasher) => hasher,
+            o => panic!("Bad result from parse_arguments: {:?}", o),
+        };
+
+        let config = MockChild::new(exit_status(0), "Checks: '*'", "");
+        next_command(&creator, Ok(config));
+        let preprocessed = "# 1 \"a.cpp\"\nint x;\n";
+        next_command(
+            &creator,
+            Ok(MockChild::new(
+                exit_status(preprocessor_status as _),
+                preprocessed,
+                "",
+            )),
+        );
+        next_command(&creator, Ok(MockChild::new(exit_status(0), stdout, stderr)));
+        let (result, output) = runtime
+            .block_on(hasher.get_cached_or_compile(
+                &service,
+                None,
+                creator,
+                storage,
+                arguments,
+                cwd.to_path_buf(),
+                vec![],
+                CacheControl::Default,
+                pool,
+            ))
+            .unwrap();
+
+        assert_eq!(output.stdout, stdout.as_bytes());
+        match result {
+            CompileResult::CacheMiss(_, _, _, _, write) => {
+                assert!(stored);
+                write.wait().unwrap();
+            }
+            CompileResult::NotCacheable(..) => assert!(!stored),
+            other => panic!("Unexpected compile result: {:?}", other),
+        }
+    }
+
     #[test_case(true ; "with preprocessor cache")]
     #[test_case(false ; "without preprocessor cache")]
     fn test_compiler_get_cached_or_compile(preprocessor_cache_mode: bool) {
@@ -4362,6 +4501,27 @@ LLVM version: 6.0",
             String::from_utf8(output.stdout).unwrap(),
             "SCCACHE_TEST_ONLY=1\n"
         );
+    }
+
+    #[test]
+    fn test_is_clang_tidy_versioned() {
+        // Recognized
+        assert!(is_clang_tidy("clang-tidy"));
+        assert!(is_clang_tidy("clang-tidy.exe"));
+        assert!(is_clang_tidy("clang-tidy-17"));
+        assert!(is_clang_tidy("clang-tidy-18.exe"));
+        assert!(is_clang_tidy("Clang-Tidy-19"));
+        assert!(is_clang_tidy("/usr/bin/clang-tidy-17"));
+        #[cfg(windows)]
+        assert!(is_clang_tidy("C:\\LLVM\\bin\\clang-tidy.exe"));
+
+        // Rejected: similar prefixes that aren't clang-tidy
+        assert!(!is_clang_tidy("clang"));
+        assert!(!is_clang_tidy("clangtidy"));
+        assert!(!is_clang_tidy("clang-tidy_wrapper"));
+        assert!(!is_clang_tidy("clang-format"));
+        assert!(!is_clang_tidy("clang-tidy-diff.py"));
+        assert!(!is_clang_tidy("clang-tidy-cache"));
     }
 }
 

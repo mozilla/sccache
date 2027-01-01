@@ -166,6 +166,8 @@ cargo build
 
 sccache supports gcc, clang, MSVC, rustc, [NVCC](https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/index.html), [NVC++](https://docs.nvidia.com/hpc-sdk//compilers/hpc-compilers-user-guide/index.html), [hipcc](https://rocm.docs.amd.com/projects/HIP/en/latest/index.html), and [Wind River's diab compiler](https://www.windriver.com/products/development-tools/#diab_compiler). Both gcc and msvc support Response Files, read more about their implementation [here](docs/ResponseFiles.md).
 
+sccache can also cache `clang-tidy` runs, see [clang-tidy](docs/ClangTidy.md).
+
 With clang and lld, sccache can also cache the ThinLTO code generation that runs at link time, see [ThinLTO](docs/ThinLTO.md).
 
 If you don't [specify otherwise](#storage-options), sccache will use a local disk cache.

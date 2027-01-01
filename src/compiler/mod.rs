@@ -18,6 +18,7 @@ mod basedirs;
 mod c;
 mod cicc;
 mod clang;
+mod clang_tidy;
 #[macro_use]
 #[allow(clippy::module_inception)]
 mod compiler;

@@ -168,6 +168,7 @@ struct CCompilation<I: CCompilerImpl> {
     cwd: PathBuf,
     env_vars: Vec<(OsString, OsString)>,
     tree_root: Option<PathBuf>,
+    preprocessor_succeeded: bool,
 }
 
 /// Supported C compilers.
@@ -177,6 +178,8 @@ pub enum CCompilerKind {
     Gcc,
     /// clang
     Clang,
+    /// clang-tidy (static analyzer, not a compiler)
+    ClangTidy,
     /// Diab
     Diab,
     /// Microsoft Visual C++
@@ -225,6 +228,10 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
     ) -> Vec<u8> {
         stdout
     }
+    /// Whether to cache a successful run with this output.
+    fn should_cache_output(&self, _output: &process::Output) -> bool {
+        true
+    }
     /// Determine whether `arguments` are supported by this compiler.
     fn parse_arguments(
         &self,
@@ -233,6 +240,9 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
         env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<ParsedArguments>;
     /// Run the C preprocessor with the specified set of arguments.
+    ///
+    /// An output with a failed status, as opposed to an error, still compiles
+    /// but keeps the result out of the cache.
     #[allow(clippy::too_many_arguments)]
     async fn preprocess<T>(
         &self,
@@ -548,6 +558,7 @@ where
             tree_root.clone()
         };
 
+        let mut preprocessor_succeeded = true;
         let (preprocessor_output, preprocessor_stderr, include_files) = if needs_preprocessing {
             if let Some(preprocessor_key) = &preprocessor_key
                 && cache_control == CacheControl::Default
@@ -585,6 +596,7 @@ where
                             cwd: cwd.clone(),
                             env_vars: env_vars.clone(),
                             tree_root: tree_root.clone(),
+                            preprocessor_succeeded,
                         }),
                         weak_toolchain_key,
                         direct_cache_type: DirectCacheType::Hit,
@@ -660,6 +672,8 @@ where
                     Err(err) => Err(err),
                 }
             })?;
+
+            preprocessor_succeeded = preprocessor_result.status.success();
 
             // Remember include files needed in this preprocessing step
             let mut include_files = HashMap::new();
@@ -768,6 +782,7 @@ where
                 cwd,
                 env_vars,
                 tree_root,
+                preprocessor_succeeded,
             }),
             weak_toolchain_key,
             direct_cache_type: if direct_attempted {
@@ -784,6 +799,10 @@ where
 
     fn output_pretty(&self) -> Cow<'_, str> {
         self.parsed_args.output_pretty()
+    }
+
+    fn should_cache_output(&self, output: &process::Output) -> bool {
+        self.compiler.should_cache_output(output)
     }
 
     fn box_clone(&self) -> Box<dyn CompilerHasher<T>> {
@@ -1087,7 +1106,7 @@ fn process_preprocessor_line(
 /// Undo the escaping that GCC and Clang apply to the file name in a line
 /// marker: `\\`, `\"`, `\n`, `\t` and three-digit octal bytes (Clang writes
 /// non-ASCII bytes that way). Anything else is left as it is.
-fn unescape_line_marker_path(path: &[u8]) -> Cow<'_, [u8]> {
+pub(super) fn unescape_line_marker_path(path: &[u8]) -> Cow<'_, [u8]> {
     if !path.contains(&b'\\') {
         return Cow::Borrowed(path);
     }
@@ -1368,14 +1387,20 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
         Option<dist::CompileCommand>,
         Cacheable,
     )> {
-        self.compiler.generate_compile_commands(
+        let (command, dist_command, cacheable) = self.compiler.generate_compile_commands(
             path_transformer,
             &self.executable,
             &self.parsed_args,
             &self.cwd,
             &self.env_vars,
             rewrite_includes_only,
-        )
+        )?;
+        let cacheable = if self.preprocessor_succeeded {
+            cacheable
+        } else {
+            Cacheable::No
+        };
+        Ok((command, dist_command, cacheable))
     }
 
     #[cfg(feature = "dist-client")]
