@@ -457,6 +457,32 @@ fn test_msvc_responsefile(compiler: Compiler, tempdir: &Path) {
     fs::remove_file(&out_file).unwrap();
 }
 
+/// The options in a response file can be too long for a command line.
+fn test_msvc_long_responsefile(compiler: Compiler, tempdir: &Path) {
+    zero_stats();
+    write_source(tempdir, "long.c", "int long_response_file;\n");
+    let mut content = format!("-c long.c -Fo{OUTPUT}");
+    for i in 0..2000 {
+        content.push_str(&format!(" -I missing\\include\\directory\\{i}"));
+    }
+    fs::write(tempdir.join("long.rsp"), content).unwrap();
+
+    let out_file = tempdir.join(OUTPUT);
+    for _ in 0..2 {
+        compiler
+            .sccache(tempdir)
+            .arg("@long.rsp")
+            .assert()
+            .success();
+        assert!(fs::metadata(&out_file).unwrap().len() > 0);
+        fs::remove_file(&out_file).unwrap();
+    }
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(1, info.stats.cache_hits.all());
+    });
+}
+
 fn test_msvc_show_includes_cache_hit(
     compiler: Compiler,
     tempdir: &Path,
@@ -709,6 +735,7 @@ fn run_sccache_command_tests(compiler: Compiler, tempdir: &Path, preprocessor_ca
         test_msvc_path_mapping(compiler.clone(), tempdir);
         test_msvc_deps(compiler.clone(), tempdir);
         test_msvc_responsefile(compiler.clone(), tempdir);
+        test_msvc_long_responsefile(compiler.clone(), tempdir);
         test_msvc_show_includes_cache_hit(compiler.clone(), tempdir, preprocessor_cache_mode);
     }
     if compiler.name == "gcc" {
