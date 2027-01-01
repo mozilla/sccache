@@ -820,8 +820,12 @@ where
             dependency_args.push(dep_target.unwrap_or_else(|| output.clone().into_os_string()));
         }
         if let DepArgumentRequirePath::Missing = need_explicit_dep_argument_path {
+            // With plain -MD the compiler writes the depfile next to the object. It is recorded as
+            // an output like an explicit -MF, so a cache hit writes it back.
+            let generated = Path::new(&output).with_extension("d").into_os_string();
             dependency_args.push(OsString::from("-MF"));
-            dependency_args.push(Path::new(&output).with_extension("d").into_os_string());
+            dependency_args.push(generated.clone());
+            dep_path = Some(PathBuf::from(generated));
         }
 
         if let Some(path) = dep_path {
@@ -2827,12 +2831,20 @@ mod test {
         };
         assert_eq!(Some("foo/bar.c"), input.to_str());
         assert_eq!(Language::C, language);
+        // The generated depfile is an output, so a cache hit writes it back.
         assert_map_contains!(
             outputs,
             (
                 "obj",
                 ArtifactDescriptor {
                     path: PathBuf::from("foo/bar.o"),
+                    optional: false
+                }
+            ),
+            (
+                "d",
+                ArtifactDescriptor {
+                    path: PathBuf::from("foo/bar.d"),
                     optional: false
                 }
             )
