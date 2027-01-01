@@ -785,9 +785,6 @@ where
             // is not in the key, so the empty object would be served later.
             cannot_cache!("-gsplit-dwarf writes the object to the .dwo path");
         }
-        let mut define = OsString::from("-D_gsplit_dwarf_path=");
-        define.push(&dwo);
-        common_args.push(define);
         // -gsplit-dwarf doesn't guarantee .dwo file if no -g is specified
         outputs.insert(
             "dwo",
@@ -1698,10 +1695,7 @@ mod test {
             )
         );
         assert!(preprocessor_args.is_empty());
-        assert!(
-            common_args.contains(&"-gsplit-dwarf".into())
-                && common_args.contains(&"-D_gsplit_dwarf_path=foo.dwo".into())
-        );
+        assert_eq!(common_args, ovec!["-gsplit-dwarf"]);
         assert!(!msvc_show_includes);
     }
 
@@ -1717,14 +1711,14 @@ mod test {
             "-o".into(),
             output,
         ];
-        let common_args =
+        let hashed_args =
             match parse_arguments(&args, ".".as_ref(), &ARGS[..], false, CCompilerKind::Gcc) {
-                CompilerArguments::Ok(args) => args.common_args,
+                CompilerArguments::Ok(args) => args.hashed_common_args(),
                 o => panic!("Got unexpected parse result: {:?}", o),
             };
         let mut define = OsString::from("-D_gsplit_dwarf_path=");
         define.push(OsString::from_vec(b"f\xffo.dwo".to_vec()));
-        assert!(common_args.contains(&define));
+        assert!(hashed_args.contains(&define));
     }
 
     #[test]

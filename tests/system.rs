@@ -640,6 +640,26 @@ fn test_split_dwarf_object_generate_output_dir_changes(compiler: Compiler, tempd
     });
 }
 
+/// The precompiled header and the source have different `.dwo` paths.
+fn test_split_dwarf_with_precompiled_header(compiler: Compiler, tempdir: &Path) {
+    trace!("test -gsplit-dwarf with a precompiled header");
+    write_source(tempdir, "pch.h", "int in_header;");
+    write_source(tempdir, "uses_pch.c", "int f(void) { return in_header; }");
+    let flags = ["-g", "-gsplit-dwarf", "-Winvalid-pch", "-Werror"];
+    compiler
+        .sccache(tempdir)
+        .args(["-x", "c-header", "-c", "pch.h", "-o", "pch.h.gch"])
+        .args(flags)
+        .assert()
+        .success();
+    compiler
+        .compile(tempdir, "uses_pch.c", "uses_pch.o")
+        .args(["-include", "pch.h"])
+        .args(flags)
+        .assert()
+        .success();
+}
+
 fn test_gcc_clang_no_warnings_from_macro_expansion(compiler: Compiler, tempdir: &Path) {
     println!(
         "test_gcc_clang_no_warnings_from_macro_expansion: {}",
@@ -718,6 +738,7 @@ fn run_sccache_command_tests(compiler: Compiler, tempdir: &Path, preprocessor_ca
     if compiler.name == "clang" || compiler.name == "gcc" {
         test_gcc_clang_no_warnings_from_macro_expansion(compiler.clone(), tempdir);
         test_split_dwarf_object_generate_output_dir_changes(compiler.clone(), tempdir);
+        test_split_dwarf_with_precompiled_header(compiler.clone(), tempdir);
         test_gcc_clang_depfile(compiler.clone(), tempdir);
     }
     if compiler.name == "clang++" {
