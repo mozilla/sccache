@@ -44,7 +44,7 @@ group =
 endgroup =
 endif
 
-BACKENDS := redis redis-deprecated memcached memcached-deprecated s3 azblob webdav basedirs multilevel multilevel-chain
+BACKENDS := redis redis-deprecated redis-sentinel memcached memcached-deprecated s3 azblob webdav basedirs multilevel multilevel-chain
 TOOLS := gcc clang cmake cmake-modules cmake-modules-v4 autotools coverage zstd file-prefix-map thinlto
 
 # Map backends to their compose profiles
@@ -64,6 +64,7 @@ PROFILES_multilevel := multilevel redis memcached s3 azblob webdav
 PROFILES_multilevel-chain := multilevel-chain redis memcached s3
 PROFILES_redis := redis
 PROFILES_redis-deprecated := redis
+PROFILES_redis-sentinel := redis
 PROFILES_s3 := s3
 PROFILES_thinlto := thinlto
 PROFILES_webdav := webdav
@@ -86,6 +87,7 @@ SERVICES_multilevel := redis memcached silo silo-setup azurite azurite-setup web
 SERVICES_multilevel-chain := redis memcached silo silo-setup
 SERVICES_redis := redis
 SERVICES_redis-deprecated := redis
+SERVICES_redis-sentinel := redis-sentinel-master redis-sentinel-replica redis-sentinel
 SERVICES_s3 := silo silo-setup
 SERVICES_thinlto :=
 SERVICES_webdav := webdav
@@ -100,6 +102,7 @@ help:
 	@echo "Backend Storage Tests:"
 	@echo "  make test-redis              Run Redis (new endpoint) test"
 	@echo "  make test-redis-deprecated   Run Redis (deprecated) test"
+	@echo "  make test-redis-sentinel     Run Redis Sentinel failover test"
 	@echo "  make test-memcached          Run Memcached (new endpoint) test"
 	@echo "  make test-memcached-deprecated Run Memcached (deprecated) test"
 	@echo "  make test-s3                 Run S3/Silo test"

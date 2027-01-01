@@ -48,6 +48,7 @@ strip = true
 anyhow = { version = "1.0", features = ["backtrace"] }
 ar = "0.9"
 async-trait = "0.1"
+asyncband = { version = "0.7", optional = true, features = ["pool"] }
 backon = { version = "1", default-features = false, features = [
   "std-blocking-sleep",
 ] }
@@ -94,6 +95,10 @@ opendal-layer-timeout = { version = "0.59.4", optional = true }
 openssl = { version = "0.10.75", optional = true }
 rand = "0.8.4"
 ratatui = { version = "0.30", optional = true }
+redis = { version = "1.8", optional = true, default-features = false, features = [
+  "sentinel",
+  "tokio-comp",
+] }
 regex = "1.10.3"
 reqsign-core = { version = "3.3", optional = true }
 reqsign-google = { version = "3.2", optional = true }
@@ -254,6 +259,8 @@ oss = [
   "reqwest",
 ]
 redis = [
+  "dep:redis",
+  "dep:asyncband",
   "url",
   "opendal/services-redis",
   "opendal-layer-logging",

@@ -35,6 +35,8 @@ pub mod oss;
 pub mod readonly;
 #[cfg(feature = "redis")]
 pub mod redis;
+#[cfg(feature = "redis")]
+mod redis_sentinel;
 #[cfg(feature = "s3")]
 pub mod s3;
 pub mod storage;
