@@ -133,12 +133,27 @@ impl Drop for SccacheTest<'_> {
 }
 
 /// Copies `tests/test-crate` to `parent/name`, so tests don't build in a shared directory.
+/// The copy builds offline from the dependencies vendored in `tests/test-crate/vendor`.
 pub fn copy_test_crate(parent: &Path, name: &str) -> Result<PathBuf> {
     let dest = parent.join(name);
     fs::create_dir_all(dest.join("src"))?;
     for file in ["Cargo.toml", "Cargo.lock", "src/lib.rs", "src/bin.rs"] {
         fs::copy(CRATE_DIR.join(file), dest.join(file))?;
     }
+
+    let vendor = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/test-crate/vendor");
+    fs::create_dir(dest.join(".cargo"))?;
+    fs::write(
+        dest.join(".cargo/config.toml"),
+        format!(
+            "[source.crates-io]\n\
+             replace-with = \"test-crate-vendor\"\n\
+             \n\
+             [source.test-crate-vendor]\n\
+             directory = '{}'\n",
+            vendor.display()
+        ),
+    )?;
     Ok(dest)
 }
 
