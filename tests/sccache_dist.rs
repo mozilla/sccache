@@ -326,6 +326,57 @@ async fn scheduler_daemon_startup_errors_reach_launcher() {
     startup_errors(false).await;
 }
 
+/// Rejected requests need distinct, matched log IDs just like successful requests.
+#[tokio::test]
+#[serial]
+async fn scheduler_correlates_request_and_response_logs() {
+    let jwks = JwksServer::new(StatusCode::OK, json!({ "keys": [] })).await;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (directory, mut command) = scheduler_command(
+        address,
+        jwks.address,
+        json!({ "type": "token", "token": "server-token" }),
+    );
+    command
+        .env("SCCACHE_NO_DAEMON", "1")
+        .env("SCCACHE_LOG", "sccache_http=trace");
+    drop(listener);
+    let scheduler = SchedulerProcess::spawn(directory, command);
+    jwks.release.notify_one();
+    let client = Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://{address}/api/v1/scheduler");
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            match client.get(format!("{base}/status")).send().await {
+                Err(e) if e.is_connect() => sleep(POLL_INTERVAL).await,
+                result => {
+                    result.unwrap().error_for_status().unwrap();
+                    break;
+                }
+            }
+        }
+        let response = client
+            .post(format!("{base}/alloc_job"))
+            .bearer_auth("private-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    })
+    .await
+    .unwrap();
+    let log = scheduler.log();
+    assert!(log.contains("Req 0: GET /api/v1/scheduler/status"), "{log}");
+    assert!(log.contains("Res 0: 200"), "{log}");
+    assert!(
+        log.contains("Req 1: POST /api/v1/scheduler/alloc_job"),
+        "{log}"
+    );
+    assert!(log.contains("Res 1: 401"), "{log}");
+    assert!(!log.contains("private-token"));
+}
+
 #[tokio::test]
 #[serial]
 async fn scheduler_daemon_waits_for_jwks_and_serves_authenticated_requests() {

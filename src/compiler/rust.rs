@@ -35,7 +35,7 @@ use crate::{counted_array, dist};
 use async_trait::async_trait;
 use filetime::FileTime;
 use fs_err as fs;
-use log::Level::Trace;
+
 #[cfg(feature = "dist-client")]
 use semver::Version;
 #[cfg(feature = "dist-client")]
@@ -3136,7 +3136,7 @@ impl pkg::InputsPackager for RustInputsPackager {
             tar_inputs.push((input_path, dist_input_path));
         }
 
-        if log_enabled!(Trace)
+        if log_enabled!(log::Level::Trace)
             && let Some((_, ref dep_crate_names)) = rlib_dep_reader_and_names
         {
             trace!("Identified dependency crate names: {:?}", dep_crate_names);

@@ -3,8 +3,11 @@ use crate::lru_disk_cache::Result as LruResult;
 use crate::lru_disk_cache::{LruDiskCache, ReadSeek, TEMPFILE_PREFIX};
 use anyhow::{Result, anyhow};
 use fs_err as fs;
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
+use tokio::sync::Mutex as AsyncMutex;
 
 #[cfg(feature = "dist-client")]
 pub use self::client::ClientToolchains;
@@ -555,6 +558,7 @@ mod client {
 
 pub struct TcCache {
     inner: LruDiskCache,
+    uploads: HashMap<Toolchain, Weak<AsyncMutex<()>>>,
 }
 
 impl TcCache {
@@ -562,6 +566,7 @@ impl TcCache {
         trace!("Using TcCache({:?}, {})", cache_dir, cache_size);
         Ok(TcCache {
             inner: LruDiskCache::new(cache_dir, cache_size)?,
+            uploads: HashMap::new(),
         })
     }
 
@@ -569,24 +574,107 @@ impl TcCache {
         self.inner.contains_key(make_lru_key_path(&tc.archive_id))
     }
 
+    fn staging_file(&self) -> io::Result<tempfile::NamedTempFile> {
+        tempfile::Builder::new()
+            .prefix(TEMPFILE_PREFIX)
+            .tempfile_in(self.inner.path())
+    }
+
+    /// Keep the cache available to other jobs while the client uploads.
+    pub async fn insert_stream(
+        cache: Arc<Mutex<Self>>,
+        tc: Toolchain,
+        reader: super::ToolchainReader<'_>,
+    ) -> Result<()> {
+        // Wait without holding the disk cache lock. If the uploader fails or is
+        // cancelled, the next waiter can stage its own copy instead.
+        let upload = tokio::task::spawn_blocking({
+            let cache = cache.clone();
+            let tc = tc.clone();
+            move || {
+                let mut cache = cache.lock().expect("cache lock poisoned");
+                if cache.contains_toolchain(&tc) {
+                    return None;
+                }
+                if let Some(upload) = cache.uploads.get(&tc).and_then(Weak::upgrade) {
+                    return Some(upload);
+                }
+                cache.uploads.retain(|_, upload| upload.strong_count() > 0);
+                let upload = Arc::new(AsyncMutex::new(()));
+                cache.uploads.insert(tc, Arc::downgrade(&upload));
+                Some(upload)
+            }
+        })
+        .await?;
+        let Some(upload) = upload else {
+            return Ok(());
+        };
+        let guard = upload.lock_owned().await;
+        let staging = tokio::task::spawn_blocking({
+            let cache = cache.clone();
+            let tc = tc.clone();
+            move || {
+                let cache = cache.lock().expect("cache lock poisoned");
+                if cache.contains_toolchain(&tc) {
+                    return Ok(None);
+                }
+                cache
+                    .staging_file()
+                    .map(|file| Some((file, cache.inner.capacity(), guard)))
+            }
+        })
+        .await??;
+        let Some((tmp, remaining, guard)) = staging else {
+            return Ok(());
+        };
+        let (file, path) = tmp.into_parts();
+
+        let digest = write_file_with_digest(reader, remaining, file).await?;
+
+        tokio::task::spawn_blocking(move || {
+            // Move the lock into the blocking task so cancelling the upload
+            // cannot release it before the toolchain is added to the cache.
+            let _guard = guard;
+            let mut cache = cache.lock().expect("cache lock poisoned");
+            cache.publish(&tc, path, digest.finish())
+        })
+        .await?
+    }
+
+    #[cfg(all(test, feature = "dist-server"))]
+    pub(super) fn has_duplicate_upload(&self, tc: &Toolchain) -> bool {
+        self.uploads
+            .get(tc)
+            .is_some_and(|lock| lock.strong_count() > 1)
+    }
+
     pub fn insert_with<F: FnOnce(fs::File) -> io::Result<()>>(
         &mut self,
         tc: &Toolchain,
         with: F,
     ) -> Result<()> {
-        // Only a file whose digest matches goes under the archive id: otherwise later jobs
-        // for that id would be told it is cached and run another client's upload.
-        let tmp = tempfile::Builder::new()
-            .prefix(TEMPFILE_PREFIX)
-            .tempfile_in(self.inner.path())?
-            .into_temp_path();
+        let tmp = self.staging_file()?.into_temp_path();
         with(fs::File::create(&*tmp)?)?;
         let verified_archive_id = file_key(fs::File::open(&*tmp)?)?;
+        self.publish(tc, tmp, verified_archive_id)
+    }
+
+    fn publish(
+        &mut self,
+        tc: &Toolchain,
+        tmp: tempfile::TempPath,
+        verified_archive_id: String,
+    ) -> Result<()> {
+        // Only a file whose digest matches goes under the archive id: otherwise later jobs
+        // for that id would be told it is cached and run another client's upload.
         if verified_archive_id != tc.archive_id {
             return Err(anyhow!("written file does not match expected hash key"));
         }
-        self.inner
-            .insert_file(make_lru_key_path(&tc.archive_id), &*tmp)?;
+        // Another job may have finished uploading the same archive first.
+        if !self.contains_toolchain(tc) {
+            self.inner
+                .insert_file(make_lru_key_path(&tc.archive_id), &*tmp)?;
+        }
         Ok(())
     }
 
@@ -617,6 +705,31 @@ impl TcCache {
             .insert_file(make_lru_key_path(&archive_id), path)?;
         Ok(Toolchain { archive_id })
     }
+}
+
+async fn write_file_with_digest(
+    mut reader: super::ToolchainReader<'_>,
+    mut remaining: u64,
+    file: std::fs::File,
+) -> anyhow::Result<Digest> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut file = tokio::fs::File::from_std(file);
+    let mut digest = Digest::new();
+    let mut buf = vec![0; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        remaining = remaining
+            .checked_sub(n as u64)
+            .ok_or_else(|| anyhow!("toolchain exceeds cache capacity"))?;
+        digest.update(&buf[..n]);
+        file.write_all(&buf[..n]).await?;
+    }
+    file.flush().await?;
+    Ok(digest)
 }
 
 #[cfg(feature = "dist-client")]
@@ -659,6 +772,67 @@ mod tc_cache_test {
             archive_id: file_key(&b"genuine toolchain"[..]).unwrap(),
         };
         (td, cache, tc)
+    }
+
+    #[test_case::test_case(false; "after successful upload")]
+    #[test_case::test_case(true; "after cancelled upload")]
+    #[tokio::test]
+    async fn concurrent_uploads_stage_only_one_copy_per_archive(cancel_first: bool) {
+        use crate::dist::ToolchainReader;
+        use futures::{StreamExt, stream::FuturesUnordered};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+
+        let (dir, cache, tc) = genuine_toolchain_cache();
+        let cache = Arc::new(Mutex::new(cache));
+        let (mut writer, reader) = tokio::io::duplex(1);
+        let mut first = Box::pin(TcCache::insert_stream(
+            cache.clone(),
+            tc.clone(),
+            ToolchainReader::new(reader),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            // With a one-byte pipe this cannot finish until the first upload is staged.
+            tokio::select! {
+                result = &mut first => panic!("upload finished before EOF: {result:?}"),
+                result = writer.write_all(b"genuine ") => result.unwrap(),
+            }
+            let mut duplicates = (0..8).map(|_| {
+                TcCache::insert_stream(
+                    cache.clone(),
+                    tc.clone(),
+                    ToolchainReader::new(&b"genuine toolchain"[..]),
+                )
+            }).collect::<FuturesUnordered<_>>();
+            let other = Toolchain {
+                archive_id: file_key(&b"other"[..]).unwrap(),
+            };
+            tokio::select! {
+                biased;
+                result = duplicates.next() => panic!("duplicate finished before the first: {result:?}"),
+                result = TcCache::insert_stream(cache.clone(), other, ToolchainReader::new(&b"other"[..])) => result.unwrap(),
+            }
+            // Only the unrelated archive and the first, incomplete upload should exist.
+            assert_eq!(cache_files(dir.path()).len(), 2);
+            assert!(!cache.lock().unwrap().contains_toolchain(&tc));
+            if cancel_first {
+                drop(first);
+            } else {
+                let send = async {
+                    writer.write_all(b"toolchain").await.unwrap();
+                    writer.shutdown().await.unwrap();
+                };
+                let (result, ()) = tokio::join!(first, send);
+                result.unwrap();
+            }
+            while let Some(result) = duplicates.next().await {
+                result.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert!(cache.lock().unwrap().contains_toolchain(&tc));
+        assert_eq!(cache_files(dir.path()).len(), 2);
     }
 
     #[test]
