@@ -14,12 +14,15 @@
 
 use crate::cache::{FileObjectSource, Storage};
 use crate::compiler::basedirs::{compile_basedirs, compile_uses_git_root, with_worktree_roots};
+use crate::compiler::clang::Clang;
+use crate::compiler::gcc::Gcc;
+use crate::compiler::msvc::Msvc;
 use crate::compiler::preprocessor_cache::{
     compilation_tree_root, preprocessor_cache_entry_hash_key, time_macro_adjusted_digest,
 };
 use crate::compiler::{
-    Cacheable, ColorMode, Compilation, CompileCommand, Compiler, CompilerArguments, CompilerHasher,
-    CompilerKind, HashResult, Language,
+    Cacheable, ColorMode, Compilation, CompileCommand, Compiler, CompilerArguments,
+    CompilerDescriptor, CompilerHasher, CompilerKind, HashResult, Language,
 };
 #[cfg(feature = "dist-client")]
 use crate::compiler::{DistPackagers, NoopOutputsRewriter};
@@ -35,6 +38,7 @@ use crate::util::{
 use crate::{compiler::DirectCacheType, errors::*};
 use async_trait::async_trait;
 use fs_err as fs;
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -195,6 +199,15 @@ pub enum CCompilerKind {
     TaskingVX,
 }
 
+/// A detected C/C++ compiler implementation, in a form that can be sent to
+/// another process.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum CCompilerImplDescriptor {
+    Clang(Clang),
+    Gcc(Gcc),
+    Msvc(Msvc),
+}
+
 /// An interface to a specific C compiler.
 #[async_trait]
 pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
@@ -224,6 +237,11 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
         _preprocessor_stderr: &[u8],
     ) -> Vec<u8> {
         stdout
+    }
+    /// Return a copy of this compiler that can be sent to another process, if
+    /// the implementation supports it.
+    fn descriptor(&self) -> Option<CCompilerImplDescriptor> {
+        None
     }
     /// Determine whether `arguments` are supported by this compiler.
     fn parse_arguments(
@@ -291,6 +309,16 @@ where
             },
             compiler,
         })
+    }
+
+    /// Rebuild a compiler that was detected elsewhere, see
+    /// [`CompilerDescriptor`].
+    pub(crate) fn from_parts(compiler: I, executable: PathBuf, executable_digest: String) -> Self {
+        CCompiler {
+            executable,
+            executable_digest,
+            compiler,
+        }
     }
 
     fn extract_rocm_arg(args: &ParsedArguments, flag: &str) -> Option<PathBuf> {
@@ -402,6 +430,13 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
         }
     }
 
+    fn descriptor(&self) -> Option<CompilerDescriptor> {
+        Some(CompilerDescriptor::C {
+            executable: self.executable.clone(),
+            executable_digest: self.executable_digest.clone(),
+            compiler: self.compiler.descriptor()?,
+        })
+    }
     fn box_clone(&self) -> Box<dyn Compiler<T>> {
         Box::new((*self).clone())
     }
@@ -1839,6 +1874,39 @@ mod test {
     use std::{collections::VecDeque, sync::Mutex};
 
     use super::*;
+
+    #[test]
+    fn test_descriptor_round_trip() {
+        use crate::mock_command::MockCommandCreator;
+        type Creator = Arc<std::sync::Mutex<MockCommandCreator>>;
+
+        let clang = Clang {
+            clangplusplus: true,
+            is_appleclang: false,
+            version: Some("\"21.1.8\"".to_owned()),
+            assembler: None,
+        };
+        let compiler = CCompiler::from_parts(clang, "/usr/bin/clang++".into(), "efgh".to_owned());
+        let descriptor = Compiler::<Creator>::descriptor(&compiler).unwrap();
+        let bytes = bincode::serialize(&descriptor).unwrap();
+        let descriptor: CompilerDescriptor = bincode::deserialize(&bytes).unwrap();
+        let rebuilt = descriptor.into_compiler::<Creator>(Path::new("/"), &[]);
+        assert_eq!(rebuilt.kind(), CompilerKind::C(CCompilerKind::Clang));
+        match rebuilt.descriptor().unwrap() {
+            CompilerDescriptor::C {
+                executable,
+                executable_digest,
+                compiler: CCompilerImplDescriptor::Clang(c),
+            } => {
+                assert_eq!(executable, Path::new("/usr/bin/clang++"));
+                assert_eq!(executable_digest, "efgh");
+                assert!(c.clangplusplus);
+                assert_eq!(c.version.as_deref(), Some("\"21.1.8\""));
+                assert!(c.assembler.is_some());
+            }
+            other => panic!("unexpected descriptor: {other:?}"),
+        }
+    }
 
     #[test]
     fn test_same_content() {
