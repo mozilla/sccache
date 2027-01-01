@@ -846,7 +846,11 @@ fn test_rust_cargo_proc_macro_cached() -> Result<()> {
     let test_info = SccacheTest::new(None)?;
     let root = test_info.tempdir.path();
     let src = write_proc_macro_workspace(root)?;
-    let opt_in = [("SCCACHE_CACHE_PROC_MACROS", OsStr::new("1"))];
+    let opt_in = [
+        ("SCCACHE_CACHE_PROC_MACROS", OsStr::new("1")),
+        // Inherited `-C link-arg` flags make proc-macros ineligible for caching.
+        ("CARGO_ENCODED_RUSTFLAGS", OsStr::new("")),
+    ];
 
     build_proc_macro_workspace(&test_info, &src, &root.join("t1"), &opt_in)?;
     // A change to the user only: it misses, and rustc loads the cached proc-macro.
