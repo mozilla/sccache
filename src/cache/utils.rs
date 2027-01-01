@@ -64,8 +64,6 @@ pub(in crate::cache) fn set_file_mode(_path: &Path, _mode: u32) -> Result<()> {
 }
 
 /// Make a path to the cache entry with key `key`.
-/// e.g. `abcdefg` -> `a/b/abcdefg`
-/// NOTE: This is different from `normalize_key`, which returns a String rather than a PathBuf.
 pub(in crate::cache) fn make_key_path(key: &str) -> Result<PathBuf> {
     validate_key(key, 2)?;
     Ok(Path::new(&key[0..1]).join(&key[1..2]).join(key))
