@@ -57,6 +57,9 @@ fn is_valid_result_digest(digest: &str) -> bool {
 /// of the [`PreprocessorCacheEntry`] struct.
 const FORMAT_VERSION: u8 = 2;
 const MAX_PREPROCESSOR_CACHE_ENTRIES: usize = 100;
+/// Largest preprocessor cache entry that is read. Real entries are far smaller;
+/// the cap stops a padded entry from using unbounded memory on every compile.
+pub const MAX_PREPROCESSOR_CACHE_ENTRY_BYTES: u64 = 256 << 20;
 const MAX_PREPROCESSOR_CACHE_FILE_INFO_ENTRIES: usize = 10000;
 
 #[derive(Clone, Deserialize, Serialize, Debug, Default, PartialEq, Eq)]

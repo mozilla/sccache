@@ -17,10 +17,11 @@ use crate::cache::{
 };
 use crate::compiler::PreprocessorCacheEntry;
 use crate::lru_disk_cache::{Error as LruError, LruDiskCache, ReadSeek, Result as LruResult};
+use crate::util::read_up_to;
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::ffi::OsStr;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -167,19 +168,22 @@ impl CacheStorage for DiskCache {
 
         self.pool
             .spawn_blocking(move || {
-                match open_entry(
-                    lru.lock()
-                        .expect("disk cache lock poisoned")
-                        .get_or_init()?,
-                    &path,
-                    rw_mode,
-                ) {
-                    Ok(mut io) => {
-                        let mut data = Vec::new();
-                        io.read_to_end(&mut data)?;
-                        trace!("DiskCache::get_raw({}): Found {} bytes", key, data.len());
-                        Ok(Some(Bytes::from(data)))
-                    }
+                let mut lru = lru.lock().expect("disk cache lock poisoned");
+                let lru = lru.get_or_init()?;
+                // An entry cannot be larger than the cache itself, so a bigger file is
+                // a sparse or replaced one and is not read in full.
+                let max_size = lru.capacity();
+                match open_entry(lru, &path, rw_mode) {
+                    Ok(io) => match read_up_to(io, max_size)? {
+                        Some(data) => {
+                            trace!("DiskCache::get_raw({}): Found {} bytes", key, data.len());
+                            Ok(Some(Bytes::from(data)))
+                        }
+                        None => {
+                            trace!("DiskCache::get_raw({}): larger than the cache", key);
+                            Ok(None)
+                        }
+                    },
                     Err(LruError::FileNotInCache) => {
                         trace!("DiskCache::get_raw({}): FileNotInCache", key);
                         Ok(None)

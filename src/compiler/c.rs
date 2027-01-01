@@ -47,7 +47,7 @@ use std::process;
 use std::sync::{Arc, LazyLock};
 
 use super::CacheControl;
-use super::preprocessor_cache::PreprocessorCacheEntry;
+use super::preprocessor_cache::{MAX_PREPROCESSOR_CACHE_ENTRY_BYTES, PreprocessorCacheEntry};
 
 /// A generic implementation of the `Compiler` trait for C/C++ compilers.
 #[derive(Clone)]
@@ -804,15 +804,18 @@ const COMPRESSED_CLANG_OFFLOAD_BUNDLE_MAGIC: &[u8] = b"CCOB";
 /// An entry that cannot be read, such as one truncated by a crash, is a miss
 /// rather than a failed compilation: the miss path overwrites it.
 fn read_preprocessor_cache_entry(
-    mut entry: impl io::Read,
+    entry: impl io::Read,
     key: &str,
     out_pretty: &str,
 ) -> Option<PreprocessorCacheEntry> {
-    let mut buf = vec![];
-    let result = entry
-        .read_to_end(&mut buf)
-        .map_err(Into::into)
-        .and_then(|_| PreprocessorCacheEntry::read(&buf));
+    let result = crate::util::read_up_to(entry, MAX_PREPROCESSOR_CACHE_ENTRY_BYTES)
+        .map_err(anyhow::Error::from)
+        .and_then(|buf| match buf {
+            Some(buf) => PreprocessorCacheEntry::read(&buf).map_err(anyhow::Error::from),
+            None => Err(anyhow::anyhow!(
+                "larger than {MAX_PREPROCESSOR_CACHE_ENTRY_BYTES} bytes"
+            )),
+        });
     match result {
         Ok(entry) => Some(entry),
         Err(e) => {
