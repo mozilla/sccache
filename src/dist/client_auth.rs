@@ -35,6 +35,12 @@ fn query_pairs(url: &str) -> Result<HashMap<String, String>> {
         .collect())
 }
 
+// A request target may carry non-ASCII UTF-8, C1 controls such as U+009B (CSI) included,
+// so print it escaped to keep a request from rewriting what the terminal shows.
+fn escaped_uri(uri: &hyper::Uri) -> String {
+    uri.to_string().escape_default().to_string()
+}
+
 fn html_response(body: &'static str) -> Response<Full<Bytes>> {
     Response::builder()
         .header(CONTENT_TYPE, mime::TEXT_HTML.to_string())
@@ -81,8 +87,8 @@ const REDIRECT_WITH_AUTH_JSON: &str = r##"<!doctype html>
 
 mod code_grant_pkce {
     use super::{
-        MIN_TOKEN_VALIDITY, MIN_TOKEN_VALIDITY_WARNING, REDIRECT_WITH_AUTH_JSON, html_response,
-        json_response, query_pairs,
+        MIN_TOKEN_VALIDITY, MIN_TOKEN_VALIDITY_WARNING, REDIRECT_WITH_AUTH_JSON, escaped_uri,
+        html_response, json_response, query_pairs,
     };
     use crate::util::BASE64_URL_SAFE_ENGINE;
     use crate::util::new_reqwest_blocking_client;
@@ -206,7 +212,7 @@ mod code_grant_pkce {
         let state = state
             .as_mut()
             .context("Auth server received a request before it was ready")?;
-        debug!("Handling {} {}", req.method(), req.uri());
+        debug!("Handling {} {}", req.method(), escaped_uri(req.uri()));
         let response = match (req.method(), req.uri().path()) {
             (&Method::GET, "/") => html_response(REDIRECT_WITH_AUTH_JSON),
             (&Method::GET, "/auth_detail.json") => json_response(&state.auth_url)?,
@@ -284,8 +290,8 @@ mod code_grant_pkce {
 
 mod implicit {
     use super::{
-        MIN_TOKEN_VALIDITY, MIN_TOKEN_VALIDITY_WARNING, REDIRECT_WITH_AUTH_JSON, html_response,
-        json_response, query_pairs,
+        MIN_TOKEN_VALIDITY, MIN_TOKEN_VALIDITY_WARNING, REDIRECT_WITH_AUTH_JSON, escaped_uri,
+        html_response, json_response, query_pairs,
     };
     use bytes::Bytes;
     use futures::channel::oneshot;
@@ -392,7 +398,7 @@ mod implicit {
         let state = state
             .as_mut()
             .context("Auth server received a request before it was ready")?;
-        debug!("Handling {} {}", req.method(), req.uri());
+        debug!("Handling {} {}", req.method(), escaped_uri(req.uri()));
         let response = match (req.method(), req.uri().path()) {
             (&Method::GET, "/") => html_response(REDIRECT_WITH_AUTH_JSON),
             (&Method::GET, "/auth_detail.json") => json_response(&state.auth_url)?,
@@ -497,7 +503,8 @@ where
     let body = format!("{:?}", e);
     eprintln!(
         "sccache: Error during a request to {} on the client auth web server\n{}",
-        uri, body
+        escaped_uri(&uri),
+        body
     );
     let len = body.len();
     let builder = Response::builder().status(StatusCode::INTERNAL_SERVER_ERROR);
@@ -683,5 +690,15 @@ mod test {
                 "a request arriving before the auth flow set STATE must not kill the connection: {response:?}"
             );
         });
+    }
+
+    #[test]
+    fn escaped_uri_has_no_control_characters() {
+        let uri: hyper::Uri = "/redirect?x=\u{9b}2J\u{9b}31m".parse().unwrap();
+        let escaped = escaped_uri(&uri);
+        assert!(!escaped.chars().any(char::is_control), "{escaped:?}");
+        assert_eq!(escaped, r"/redirect?x=\u{9b}2J\u{9b}31m");
+        let plain: hyper::Uri = "/redirect?code=abc&state=def".parse().unwrap();
+        assert_eq!(escaped_uri(&plain), "/redirect?code=abc&state=def");
     }
 }
