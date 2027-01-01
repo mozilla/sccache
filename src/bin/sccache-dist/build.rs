@@ -248,7 +248,7 @@ fn run_in_root<T: Send>(root: &Path, f: impl FnOnce() -> Result<T> + Send) -> Re
                 }
                 f()
             })
-            .map_err(|e| Error::new(e).context(ChrootThreadSpawnError))?
+            .context(ChrootThreadSpawnError)?
             .join()
             .unwrap_or_else(|_e| Err(anyhow!("Chroot thread exited unsuccessfully")))
     })
