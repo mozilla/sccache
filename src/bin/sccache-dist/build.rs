@@ -210,14 +210,25 @@ fn join_suffix<P: AsRef<Path>>(path: &Path, suffix: P) -> PathBuf {
 const BUILD_UID: u32 = 65534;
 const BUILD_GID: u32 = 65534;
 
+#[derive(Debug)]
+struct ChrootThreadSpawnError;
+
+impl std::fmt::Display for ChrootThreadSpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Failed to spawn chroot thread")
+    }
+}
+
+impl std::error::Error for ChrootThreadSpawnError {}
+
 // Run `f` on a thread whose root directory is `root`. Toolchains and inputs are packaged on
 // the client and routinely contain absolute symlinks (e.g. `lib -> /usr/lib`), which the
 // sandboxed compiler resolves inside the toolchain. Resolve paths below them the same way here,
 // instead of against the build server's own root directory.
 fn run_in_root<T: Send>(root: &Path, f: impl FnOnce() -> Result<T> + Send) -> Result<T> {
     std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
+        std::thread::Builder::new()
+            .spawn_scoped(scope, || {
                 // Give this thread its own root directory and cwd, so the chroot affects
                 // nothing else and ends when the thread does
                 nix::sched::unshare(nix::sched::CloneFlags::CLONE_FS)
@@ -237,6 +248,7 @@ fn run_in_root<T: Send>(root: &Path, f: impl FnOnce() -> Result<T> + Send) -> Re
                 }
                 f()
             })
+            .context(ChrootThreadSpawnError)?
             .join()
             .unwrap_or_else(|_e| Err(anyhow!("Chroot thread exited unsuccessfully")))
     })
@@ -386,9 +398,11 @@ impl OverlayBuilder {
                     warn!("Failed to unpack toolchain: {:?}", e);
                     fs::remove_dir_all(&toolchain_dir)
                         .context("Failed to remove unpacked toolchain")?;
-                    tccache
-                        .remove(tc)
-                        .context("Failed to remove corrupt toolchain")?;
+                    if !e.is::<ChrootThreadSpawnError>() {
+                        tccache
+                            .remove(tc)
+                            .context("Failed to remove corrupt toolchain")?;
+                    }
                     Err(e)
                 })?;
 
@@ -467,8 +481,8 @@ impl OverlayBuilder {
         );
 
         std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
+            std::thread::Builder::new()
+                .spawn_scoped(scope, || {
                     // Now mounted filesystems will be automatically unmounted when this thread dies
                     // (and tmpfs filesystems will be completely destroyed)
                     nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNS)
@@ -587,6 +601,7 @@ impl OverlayBuilder {
                     })
                     // Bizarrely there's no way to actually get any information from a thread::Result::Err
                 })
+                .context("Failed to spawn build thread")?
                 .join()
                 .unwrap_or_else(|_e| Err(anyhow!("Build thread exited unsuccessfully")))
         })
