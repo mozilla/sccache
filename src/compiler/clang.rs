@@ -107,14 +107,17 @@ impl CCompilerImpl for Clang {
         &self,
         arguments: &[OsString],
         cwd: &Path,
-        _env_vars: &[(OsString, OsString)],
+        env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<ParsedArguments> {
-        gcc::parse_arguments(
-            arguments,
-            cwd,
-            (&gcc::ARGS[..], &ARGS[..]),
-            self.clangplusplus,
-            self.kind(),
+        gcc::too_hard_for_dep_file_env(
+            gcc::parse_arguments(
+                arguments,
+                cwd,
+                (&gcc::ARGS[..], &ARGS[..]),
+                self.clangplusplus,
+                self.kind(),
+            ),
+            env_vars,
         )
     }
 

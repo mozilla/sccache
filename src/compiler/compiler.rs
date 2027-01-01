@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::cache::cache_io::{is_regular_or_absent, open_output};
 use crate::cache::utils::get_file_mode;
 use crate::cache::{
     Cache, CacheRead, CacheWrite, DecompressionFailure, FileObjectSource, Storage, write_output,
@@ -846,6 +847,18 @@ where
                         compiler_result,
                     ));
                 }
+                if let Some(output) = outputs.iter().find(|o| !is_regular_or_absent(&o.path)) {
+                    debug!(
+                        "[{}]: Compiled in {}, but {:?} is not a regular file, not storing in cache",
+                        out_pretty,
+                        fmt_duration_as_secs(&duration_compilation),
+                        output.path
+                    );
+                    return Ok((
+                        CompileResult::NotCacheable(dist_type, duration_compilation),
+                        compiler_result,
+                    ));
+                }
                 debug!(
                     "[{}]: Compiled in {}, storing in cache",
                     out_pretty,
@@ -1269,7 +1282,7 @@ async fn outputs_to_cache_entry(
     if let (Some(depfile), Some(root)) = (depfile, depfile_root) {
         entry = pool
             .spawn_blocking(move || -> Result<CacheWrite> {
-                let mut f = match fs::File::open(&depfile.path) {
+                let mut f = match open_output(&depfile.path) {
                     Ok(f) => f,
                     Err(_) if depfile.optional => return Ok(entry),
                     Err(e) => return Err(e.into()),
