@@ -370,8 +370,9 @@ impl DistSystem {
                     SchedulerStatusResult {
                         num_servers: 0,
                         num_cpus: _,
-                        in_progress: 0
-                    }
+                        in_progress: 0,
+                        ref servers
+                    } if servers.is_empty()
                 ) {
                     Ok(())
                 } else {
@@ -545,8 +546,8 @@ impl DistSystem {
                     status,
                     SchedulerStatusResult {
                         num_servers: 1,
-                        num_cpus: _,
-                        in_progress: 0
+                        in_progress: 0,
+                        ..
                     }
                 ) {
                     Ok(())
@@ -564,7 +565,7 @@ impl DistSystem {
         HTTPUrl::from_url(reqwest::Url::parse(&url).unwrap())
     }
 
-    fn scheduler_status(&self) -> SchedulerStatusResult {
+    pub fn scheduler_status(&self) -> SchedulerStatusResult {
         let res = reqwest::blocking::get(dist::http::urls::scheduler_status(
             &self.scheduler_url().to_url(),
         ))
