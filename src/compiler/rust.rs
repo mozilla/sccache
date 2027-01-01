@@ -1562,6 +1562,8 @@ counted_array!(static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("-Z", ArgUnstable, CanBeSeparated, Unstable),
     take_arg!("-l", ArgLinkLibrary, CanBeSeparated, LinkLibrary),
     take_arg!("-o", PathBuf, CanBeSeparated, TooHardPath),
+    // cargo's version probe. Listed so it isn't taken for clustered short options.
+    flag!("-vV", NotCompilationFlag),
 ]);
 
 /// Split the contents of a rustc `@response` file into arguments.
@@ -1908,7 +1910,19 @@ fn parse_arguments(
                         }
                         input = Some(val.clone());
                     }
-                    Argument::UnknownFlag(_) => {}
+                    Argument::UnknownFlag(ref flag) => {
+                        // getopts also accepts clustered short options (`-Olstatic=foo`) and
+                        // one letter long options (`--l=static=foo`). `ARGS` doesn't decode
+                        // either, so an input they name would be left out of the cache key.
+                        let flag = flag.to_string_lossy();
+                        let undecoded = match flag.strip_prefix("--") {
+                            Some(long) => long.find('=').unwrap_or(long.len()) == 1,
+                            None => flag.len() > 2,
+                        };
+                        if undecoded {
+                            cannot_cache!("clustered or one letter long option", flag.into_owned());
+                        }
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -4263,6 +4277,55 @@ LLVM version: 15.0.2
             "link",
             "-l",
             "dylib=bar",
+            "foo.rs",
+            "--out-dir",
+            "out"
+        );
+    }
+
+    /// getopts accepts these spellings of `-l`, `-L` and `-C`, which `ARGS` doesn't decode.
+    #[test_case("-Olstatic=bar" ; "clustered link library")]
+    #[test_case("-gLnative=dir" ; "clustered link path")]
+    #[test_case("-vCincremental=dir" ; "clustered codegen")]
+    #[test_case("--l=static=bar" ; "one letter long with value")]
+    #[test_case("--C" ; "one letter long without value")]
+    fn test_parse_arguments_undecoded_short_option_spellings(flag: &str) {
+        let o = fails!(
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+            "--emit",
+            "link",
+            flag,
+            "foo.rs",
+            "--out-dir",
+            "out"
+        );
+        assert!(matches!(o, CompilerArguments::CannotCache(..)), "{o:?}");
+    }
+
+    #[test]
+    fn test_parse_arguments_version_probe() {
+        assert_eq!(
+            CompilerArguments::NotCompilation,
+            _parse_arguments(&["-vV".into()])
+        );
+    }
+
+    #[test_case("-g" ; "debuginfo")]
+    #[test_case("-O" ; "optimize")]
+    #[test_case("-v" ; "verbose")]
+    #[test_case("--verbose" ; "long flag")]
+    fn test_parse_arguments_value_less_flags(flag: &str) {
+        parses!(
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+            "--emit",
+            "link",
+            flag,
             "foo.rs",
             "--out-dir",
             "out"

@@ -69,6 +69,7 @@ use tokio::{
 };
 use tokio_serde::Framed;
 use tokio_util::codec::{LengthDelimitedCodec, length_delimited};
+use tokio_util::sync::CancellationToken;
 use tower_service::Service;
 use unit_prefix::NumberPrefix;
 
@@ -772,6 +773,7 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
 
         // Create our "server future" which will simply handle all incoming
         // connections in separate tasks.
+        let listener_closed = service.listener_closed.clone();
         let server = async move {
             loop {
                 let socket = listener.accept().await?;
@@ -824,6 +826,10 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
                 _res = shutdown_idle.fuse() => Ok::<_, io::Error>(()),
             }
         })?;
+
+        // Dropping the accept future releases the address. Wake shutdown RPCs
+        // before waiting for clients, since those RPCs are themselves active.
+        listener_closed.cancel();
 
         const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
         info!(
@@ -918,6 +924,8 @@ where
     /// (reset the idle timer) and this channel can also be used to shut down
     /// the entire server immediately via a message.
     tx: mpsc::Sender<ServerMessage>,
+    /// Cancelled once the listener is dropped, so that shutdown RPCs can reply.
+    listener_closed: CancellationToken,
 
     /// Information tracking how many services (connected clients) are active.
     /// This field causes [WaitUntilZero] to wait until this struct drops.
@@ -1003,6 +1011,7 @@ where
                     future::try_join(
                         async {
                             let _ = tx.send(ServerMessage::Shutdown).await;
+                            me.listener_closed.cancelled().await;
                             Ok(())
                         },
                         me.get_info(),
@@ -1123,6 +1132,7 @@ where
             rt,
             creator: C::new(client),
             tx,
+            listener_closed: CancellationToken::new(),
             info,
             notification_tx: None,
         }
@@ -1146,6 +1156,7 @@ where
             rt,
             creator: C::new(&client),
             tx,
+            listener_closed: CancellationToken::new(),
             info,
             notification_tx: None,
         }
@@ -1183,6 +1194,7 @@ where
             rt: rt.clone(),
             creator: C::new(&client),
             tx,
+            listener_closed: CancellationToken::new(),
             info,
             notification_tx: None,
         }
@@ -1966,7 +1978,9 @@ impl std::ops::AddAssign for ServerStats {
         self.requests_executed += rhs.requests_executed;
         self.cache_errors += rhs.cache_errors;
         self.cache_hits += rhs.cache_hits;
+        self.direct_cache_hits += rhs.direct_cache_hits;
         self.cache_misses += rhs.cache_misses;
+        self.direct_cache_misses += rhs.direct_cache_misses;
         self.cache_timeouts += rhs.cache_timeouts;
         self.cache_read_errors += rhs.cache_read_errors;
         self.non_cacheable_compilations += rhs.non_cacheable_compilations;
@@ -2817,6 +2831,20 @@ mod tests {
         let status = runtime.block_on(container.get_status());
 
         assert!(matches!(status, DistInfo::Disabled(_)));
+    }
+
+    #[test]
+    fn test_direct_cache_counts_of_clients_are_added_up() {
+        let kind = CompilerKind::C(crate::compiler::CCompilerKind::Gcc);
+        let mut delta = ServerStats::default();
+        delta.direct_cache_hits.increment(&kind, &Language::C);
+        delta.direct_cache_misses.increment(&kind, &Language::C);
+
+        let mut stats = delta.clone();
+        stats += delta;
+
+        assert_eq!(stats.direct_cache_hits.all(), 2);
+        assert_eq!(stats.direct_cache_misses.all(), 2);
     }
 
     #[test]
