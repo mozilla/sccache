@@ -427,7 +427,13 @@ where
         let start_of_compilation = std::time::SystemTime::now();
         let out_pretty: &str = &self.parsed_args.output_pretty();
 
-        let extra_hashes = hash_all(&self.parsed_args.extra_hash_files, &pool.clone()).await?;
+        let mut extra_hashes = hash_all(&self.parsed_args.extra_hash_files, &pool.clone()).await?;
+        // The colon of `/Fo:foo.obj` used to be read as part of the path, so an entry could be
+        // stored with the contents of an unrelated `:foo.obj`. The output is not in the key, so
+        // `/Fofoo.obj` finds those entries too: don't reuse any of them.
+        if self.compiler.kind() == CCompilerKind::Msvc {
+            extra_hashes.push(MSVC_OUTPUT_COLON.to_owned());
+        }
         // The assembler that turns the compiler's output into the object file is
         // as much a part of the result as the compiler itself.
         let assembler_digest = if self.parsed_args.uses_external_assembler {
@@ -1647,6 +1653,9 @@ fn hashed_input_file_name(language: Language, input: &Path) -> Option<&OsStr> {
 
 /// The cache is versioned by the inputs to `HashKeyParams::compute`.
 pub const CACHE_VERSION: &[u8] = b"15";
+
+/// Hashed for MSVC and clang-cl to leave out the entries stored when `/Fo:` was misread.
+pub const MSVC_OUTPUT_COLON: &str = "msvc-output-colon";
 
 /// Environment variables that are factored into the cache key.
 static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
