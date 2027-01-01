@@ -1211,6 +1211,32 @@ fn msvc_input_arg(parsed_args: &ParsedArguments, input: &OsStr) -> OsString {
     arg
 }
 
+fn has_explicit_source_charset(parsed_args: &ParsedArguments) -> bool {
+    parsed_args
+        .preprocessor_args
+        .iter()
+        .chain(parsed_args.common_args.iter())
+        .any(|arg| {
+            let Some(s) = arg.to_str() else {
+                return false;
+            };
+            let s = s
+                .strip_prefix('/')
+                .or_else(|| s.strip_prefix('-'))
+                .unwrap_or(s);
+            let lower = s.to_ascii_lowercase();
+            lower == "utf-8" || lower.starts_with("source-charset:")
+        })
+}
+
+fn has_utf8_bom(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut bom = [0u8; 3];
+    matches!(file.read_exact(&mut bom), Ok(()) if bom == [0xEF, 0xBB, 0xBF])
+}
+
 #[allow(clippy::too_many_arguments)]
 fn preprocess_cmd<T>(
     cmd: &mut T,
@@ -1256,6 +1282,14 @@ fn preprocess_cmd<T>(
         // Read for more info: https://github.com/mozilla/sccache/issues/1725
         // And here: https://github.com/mozilla/sccache/issues/2250
         cmd.arg("/WX-");
+        // On non-UTF-8 ANSI code pages, `cl /EP` replaces characters outside
+        // the code page with `?`, causing distinct UTF-8 BOM sources to share
+        // a cache key. Only pass `/source-charset:utf-8` when the input starts
+        // with a UTF-8 BOM so BOM-less ANSI sources do not fail with C1004.
+        if !has_explicit_source_charset(parsed_args) && has_utf8_bom(&cwd.join(&parsed_args.input))
+        {
+            cmd.arg("/source-charset:utf-8");
+        }
     }
 
     if rewrite_includes_only && is_clang {
@@ -3889,6 +3923,75 @@ mod test {
         };
         assert_eq!(preprocess_flag(true), "-E");
         assert_eq!(preprocess_flag(false), "-EP");
+    }
+
+    #[test]
+    fn test_preprocess_adds_source_charset_utf8_only_for_utf8_bom_without_explicit_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let bom_file = dir.path().join("bom.cpp");
+        let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
+        bom_bytes.extend_from_slice("int main() { return L\"日\"[0]; }\n".as_bytes());
+        std::fs::write(&bom_file, bom_bytes).unwrap();
+
+        let ansi_file = dir.path().join("ansi.cpp");
+        std::fs::write(&ansi_file, b"int main() { return '\xe9'; }\n").unwrap();
+
+        let run_preprocess = |extra: Vec<OsString>, input: &str, is_clang: bool| {
+            let mut args = vec!["-c".into(), input.into(), "-Fofoo.obj".into()];
+            args.extend(extra);
+            let parsed_args = match parse_arguments(args) {
+                CompilerArguments::Ok(args) => args,
+                other => panic!("unexpected result: {other:?}"),
+            };
+            let mut cmd = MockCommand::default();
+            preprocess_cmd(
+                &mut cmd,
+                &parsed_args,
+                dir.path(),
+                false,
+                false,
+                false,
+                is_clang,
+            );
+            cmd.args
+        };
+
+        // UTF-8 BOM input without explicit charset gets /source-charset:utf-8 on cl.exe.
+        let args = run_preprocess(vec![], "bom.cpp", false);
+        assert!(
+            args.contains(&OsString::from("/source-charset:utf-8")),
+            "{args:?}"
+        );
+
+        // BOM-less ANSI input must not get /source-charset:utf-8 (avoids C1004).
+        let args = run_preprocess(vec![], "ansi.cpp", false);
+        assert!(
+            !args.contains(&OsString::from("/source-charset:utf-8")),
+            "{args:?}"
+        );
+
+        // Explicit /utf-8 or /source-charset:* must not be overridden.
+        let args = run_preprocess(vec!["/utf-8".into()], "bom.cpp", false);
+        assert!(
+            !args.contains(&OsString::from("/source-charset:utf-8")),
+            "{args:?}"
+        );
+        let args = run_preprocess(
+            vec!["/source-charset:windows-1252".into()],
+            "bom.cpp",
+            false,
+        );
+        assert!(
+            !args.contains(&OsString::from("/source-charset:utf-8")),
+            "{args:?}"
+        );
+
+        // clang-cl path is unchanged.
+        let args = run_preprocess(vec![], "bom.cpp", true);
+        assert!(
+            !args.contains(&OsString::from("/source-charset:utf-8")),
+            "{args:?}"
+        );
     }
 
     #[test]
