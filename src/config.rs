@@ -278,7 +278,8 @@ pub struct PreprocessorCacheModeConfig {
     /// See other flags below for more control over this behavior.
     pub file_stat_matches: bool,
     /// If true (default), uses the ctime (file status change on UNIX,
-    /// creation time on Windows) to check that a file has/hasn't changed.
+    /// NTFS change time on Windows, falling back to content hashing when
+    /// unavailable) to check that a file has/hasn't changed.
     /// Can be useful to disable when backdating modification times
     /// in a controlled manner.
     pub use_ctime_for_stat: bool,

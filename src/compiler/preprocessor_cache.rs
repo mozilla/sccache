@@ -34,11 +34,14 @@ use anyhow::Context;
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 
+#[cfg(unix)]
+use crate::util::MetadataCtimeExt;
 use crate::{
     config::PreprocessorCacheModeConfig,
     util::{
-        Digest, HashToDigest, MetadataCtimeExt, TimeMacroFinder, Timestamp, basedir_prefix_len,
-        decode_path, encode_path, replace_basedirs, strip_basedirs,
+        Digest, HashToDigest, TimeMacroFinder, Timestamp, basedir_prefix_len, decode_path,
+        encode_path, is_symlink_or_reparse_point, path_change_time, replace_basedirs,
+        strip_basedirs,
     },
 };
 
@@ -186,14 +189,19 @@ impl PreprocessorCacheEntry {
             .into_iter()
             .map(|(digest, path)| {
                 let meta = std::fs::symlink_metadata(&path)?;
-                let mtime: Option<Timestamp> = meta.modified().ok().map(|t| t.into());
-                let ctime = meta.ctime_or_creation().ok();
-
-                let should_cache_time = match (mtime, ctime) {
-                    (Some(mtime), Some(ctime)) => {
-                        Timestamp::from(compilation_time_start) > mtime.max(ctime)
+                let (mtime, ctime) = if is_symlink_or_reparse_point(&meta) {
+                    (None, None)
+                } else {
+                    let mtime: Option<Timestamp> = meta.modified().ok().map(|t| t.into());
+                    let ctime = mtime.and_then(|_| path_change_time(&path, &meta, false));
+                    match (mtime, ctime) {
+                        (Some(m), Some(c))
+                            if Timestamp::from(compilation_time_start) > m.max(c) =>
+                        {
+                            (Some(m), Some(c))
+                        }
+                        _ => (None, None),
                     }
-                    _ => false,
                 };
                 let (path, is_pinned) = relativize_include(&path, basedirs, tree_root)?;
                 pinned |= is_pinned;
@@ -201,8 +209,8 @@ impl PreprocessorCacheEntry {
                     path,
                     digest,
                     file_size: meta.len(),
-                    mtime: if should_cache_time { mtime } else { None },
-                    ctime: if should_cache_time { ctime } else { None },
+                    mtime,
+                    ctime,
                 })
             })
             .collect();
@@ -310,19 +318,18 @@ impl PreprocessorCacheEntry {
                 }
             };
 
-            if config.file_stat_matches {
+            if config.file_stat_matches && !is_symlink_or_reparse_point(&meta) {
                 match (include.mtime, include.ctime) {
                     (Some(mtime), Some(ctime)) if config.use_ctime_for_stat => {
                         let mtime_matches = meta.modified().map(Into::into).ok() == Some(mtime);
-                        let ctime_matches = meta.ctime_or_creation().ok() == Some(ctime);
-                        if mtime_matches && ctime_matches {
+                        if mtime_matches && path_change_time(path, &meta, false) == Some(ctime) {
                             trace!("mtime+ctime hit for {}", path.display());
                             continue;
                         } else {
                             trace!("mtime+ctime miss for {}", path.display());
                         }
                     }
-                    (Some(mtime), None) => {
+                    (Some(mtime), _) if !config.use_ctime_for_stat => {
                         let mtime_matches = meta.modified().map(Into::into).ok() == Some(mtime);
                         if mtime_matches {
                             trace!("mtime hit for {}", path.display());
@@ -1964,5 +1971,104 @@ mod test {
             mixed.lookup_result_digest(config, None).as_deref(),
             Some(TEST_RESULT_KEY)
         );
+    }
+
+    #[test]
+    fn test_file_stat_matches_detects_rewritten_header_with_same_size_and_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = dir.path().join("v.h");
+        let original = b"#define V 1\n";
+        let updated = b"#define V 2\n";
+        assert_eq!(original.len(), updated.len());
+        std::fs::write(&header, original).unwrap();
+
+        let meta_before = std::fs::symlink_metadata(&header).unwrap();
+        let mtime_before = meta_before.modified().unwrap();
+        let ctime_before = path_change_time(&header, &meta_before, false).unwrap();
+
+        let mut entry = PreprocessorCacheEntry::new();
+        let settled_start = SystemTime::now() + std::time::Duration::from_secs(60);
+        entry.add_result(
+            settled_start,
+            TEST_RESULT_KEY,
+            vec![(Digest::reader_sync(&original[..]).unwrap(), header.clone())],
+            &[],
+            None,
+        );
+        let config = PreprocessorCacheModeConfig {
+            use_preprocessor_cache_mode: true,
+            file_stat_matches: true,
+            use_ctime_for_stat: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            entry.lookup_result_digest(config, None).as_deref(),
+            Some(TEST_RESULT_KEY)
+        );
+
+        let mut ctime_after = ctime_before;
+        for _ in 0..300 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::fs::write(&header, updated).unwrap();
+            filetime::set_file_mtime(&header, filetime::FileTime::from_system_time(mtime_before))
+                .unwrap();
+            let meta_after = std::fs::symlink_metadata(&header).unwrap();
+            ctime_after = path_change_time(&header, &meta_after, false).unwrap();
+            if ctime_after != ctime_before {
+                break;
+            }
+        }
+        let meta_after = std::fs::symlink_metadata(&header).unwrap();
+        assert_eq!(meta_after.len(), meta_before.len());
+        assert_eq!(meta_after.modified().unwrap(), mtime_before);
+        assert_ne!(ctime_after, ctime_before);
+
+        assert_eq!(entry.lookup_result_digest(config, None), None);
+
+        // With use_ctime_for_stat disabled, the unchanged mtime + size takes the stat shortcut.
+        let mtime_only = PreprocessorCacheModeConfig {
+            use_ctime_for_stat: false,
+            ..config
+        };
+        assert_eq!(
+            entry.lookup_result_digest(mtime_only, None).as_deref(),
+            Some(TEST_RESULT_KEY)
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_file_stat_matches_hashes_symlink_target_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.h");
+        let link = dir.path().join("link.h");
+        std::fs::write(&target, b"#define V 1\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let mut entry = PreprocessorCacheEntry::new();
+        let settled_start = SystemTime::now() + std::time::Duration::from_secs(60);
+        entry.add_result(
+            settled_start,
+            TEST_RESULT_KEY,
+            vec![(
+                Digest::reader_sync(&b"#define V 1\n"[..]).unwrap(),
+                link.clone(),
+            )],
+            &[],
+            None,
+        );
+        let config = PreprocessorCacheModeConfig {
+            use_preprocessor_cache_mode: true,
+            file_stat_matches: true,
+            use_ctime_for_stat: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            entry.lookup_result_digest(config, None).as_deref(),
+            Some(TEST_RESULT_KEY)
+        );
+
+        std::fs::write(&target, b"#define V 2\n").unwrap();
+        assert_eq!(entry.lookup_result_digest(config, None), None);
     }
 }

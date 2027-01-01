@@ -1036,13 +1036,14 @@ impl Timestamp {
     }
 }
 
-/// Adds a fallback for trying Unix's `ctime` semantics on Windows systems.
+/// Adds Unix `ctime` access for `std::fs::Metadata`.
+#[cfg(unix)]
 pub trait MetadataCtimeExt {
     fn ctime_or_creation(&self) -> std::io::Result<Timestamp>;
 }
 
+#[cfg(unix)]
 impl MetadataCtimeExt for std::fs::Metadata {
-    #[cfg(unix)]
     fn ctime_or_creation(&self) -> std::io::Result<Timestamp> {
         use std::os::unix::prelude::MetadataExt;
         Ok(Timestamp {
@@ -1050,12 +1051,98 @@ impl MetadataCtimeExt for std::fs::Metadata {
             nanoseconds: self.ctime_nsec().try_into().unwrap_or(0),
         })
     }
-    #[cfg(windows)]
-    fn ctime_or_creation(&self) -> std::io::Result<Timestamp> {
-        // Windows does not have the actual notion of ctime in the Unix sense.
-        // Best effort is creation time (also called ctime in windows libs...)
-        self.created().map(Into::into)
+}
+
+/// Returns whether `meta` represents a symlink (or, on Windows, a reparse point).
+pub fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns the Unix `ctime` or, on Windows, NTFS `ChangeTime` when available.
+/// Returns `None` on Windows when `ChangeTime` cannot be queried so callers fall
+/// back to content hashing instead of comparing creation time.
+#[cfg(unix)]
+pub fn path_change_time(
+    _path: &Path,
+    meta: &std::fs::Metadata,
+    _follow_symlinks: bool,
+) -> Option<Timestamp> {
+    meta.ctime_or_creation().ok()
+}
+
+#[cfg(windows)]
+pub fn path_change_time(
+    path: &Path,
+    _meta: &std::fs::Metadata,
+    follow_symlinks: bool,
+) -> Option<Timestamp> {
+    windows_change_time(path, follow_symlinks)
+}
+
+#[cfg(windows)]
+fn windows_file_time_to_timestamp(change_time: i64) -> Option<Timestamp> {
+    const WINDOWS_TO_UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+
+    if change_time <= 0 {
+        return None;
+    }
+    let unix_ticks = change_time.checked_sub(WINDOWS_TO_UNIX_EPOCH_TICKS)?;
+    let seconds = unix_ticks.div_euclid(10_000_000);
+    let nanoseconds = (unix_ticks.rem_euclid(10_000_000) * 100) as u32;
+    Some(Timestamp::new(seconds, nanoseconds))
+}
+
+#[cfg(windows)]
+fn windows_change_time(path: &Path, follow_symlinks: bool) -> Option<Timestamp> {
+    use std::fs::OpenOptions;
+    use std::mem::size_of;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo,
+        GetFileInformationByHandleEx,
+    };
+
+    let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+    if !follow_symlinks {
+        flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    }
+
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(flags)
+        .open(path)
+        .ok()?;
+
+    // SAFETY: `FILE_BASIC_INFO` is a plain Win32 struct of integer fields where all-zeroes is valid.
+    let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` holds a valid handle for the duration of this call and `info` has exact size `FILE_BASIC_INFO`.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as _,
+            FileBasicInfo,
+            (&mut info as *mut FILE_BASIC_INFO).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+
+    windows_file_time_to_timestamp(info.ChangeTime)
 }
 
 pub struct HashToDigest<'a> {
@@ -2924,5 +3011,30 @@ mod tests {
         let body = bincode::serialize(&data).unwrap();
         assert_eq!(BigEndian::read_u32(&frame[..4]) as usize, body.len());
         assert_eq!(&frame[4..], &body[..]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_file_time_to_timestamp() {
+        use super::Timestamp;
+        assert_eq!(super::windows_file_time_to_timestamp(0), None);
+        assert_eq!(super::windows_file_time_to_timestamp(-1), None);
+        assert_eq!(super::windows_file_time_to_timestamp(i64::MIN), None);
+        assert_eq!(
+            super::windows_file_time_to_timestamp(1),
+            Some(Timestamp::new(-11_644_473_600, 100))
+        );
+        assert_eq!(
+            super::windows_file_time_to_timestamp(116_444_735_999_999_999),
+            Some(Timestamp::new(-1, 999_999_900))
+        );
+        assert_eq!(
+            super::windows_file_time_to_timestamp(116_444_736_000_000_000),
+            Some(Timestamp::new(0, 0))
+        );
+        assert_eq!(
+            super::windows_file_time_to_timestamp(116_444_736_012_345_678),
+            Some(Timestamp::new(1, 234_567_800))
+        );
     }
 }
