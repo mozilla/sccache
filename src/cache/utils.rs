@@ -64,7 +64,7 @@ pub(in crate::cache) fn set_file_mode(_path: &Path, _mode: u32) -> Result<()> {
 }
 
 /// Make a path to the cache entry with key `key`.
-/// e.g. `abcdefg` -> `a/b/cdefg/`
+/// e.g. `abcdefg` -> `a/b/abcdefg`
 /// NOTE: This is different from `normalize_key`, which returns a String rather than a PathBuf.
 pub(in crate::cache) fn make_key_path(key: &str) -> Result<PathBuf> {
     validate_key(key, 2)?;
@@ -81,8 +81,6 @@ pub(in crate::cache) fn preprocessor_key_path(key: &str) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod test {
-    use std::str::FromStr as _;
-
     use super::*;
 
     #[test]
@@ -98,6 +96,42 @@ mod test {
         assert_eq!(
             make_key_path("dinosaurbig").unwrap(),
             PathBuf::from_str("d/i/dinosaurbig").unwrap()
+        );
+    }
+
+    #[test]
+    fn test_make_key_path_rejects_invalid_keys() {
+        for bad in [
+            "",
+            "a",
+            "..",
+            "..foo",
+            "a.foo",
+            "/tmp/outside",
+            "ab/../../outside",
+            r"ab\..\..\outside",
+            "C:outside",
+            "ab\0cd",
+            "\u{e9}abcdef",
+        ] {
+            assert!(
+                make_key_path(bad).is_err(),
+                "make_key_path should reject {bad:?}"
+            );
+            assert!(
+                preprocessor_key_path(bad).is_err(),
+                "preprocessor_key_path should reject {bad:?}"
+            );
+        }
+        assert!(preprocessor_key_path("ab").is_err());
+        assert!(preprocessor_key_path("ab.foo").is_err());
+        assert_eq!(
+            make_key_path(KEY).unwrap(),
+            Path::new("0").join("1").join(KEY)
+        );
+        assert_eq!(
+            preprocessor_key_path(KEY).unwrap(),
+            Path::new("0").join("1").join("2").join(KEY)
         );
     }
 }
