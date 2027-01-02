@@ -709,6 +709,11 @@ where
             Some(s) => s == "-plugin-arg",
             _ => false,
         };
+        // It makes clang's `-E` write the binary PCH, which has no line markers to
+        // find the headers with, and can have bytes that look like one.
+        if arg.flag_str() == Some("-emit-pch") {
+            too_hard_for_preprocessor_cache_mode = Some(arg.to_os_string());
+        }
 
         // Normalize attributes such as "-I foo", "-D FOO=bar", as
         // "-Ifoo", "-DFOO=bar", etc. and "-includefoo", "idirafterbar" as
