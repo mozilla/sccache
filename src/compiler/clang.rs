@@ -229,7 +229,7 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-MT", OsString, CanBeSeparated, DepTarget),
     flag!("-Wno-unknown-cuda-version", PassThroughFlag),
     flag!("-Wno-unused-parameter", PassThroughFlag),
-    take_arg!("-Xclang", OsString, Separated, XClang),
+    take_arg!("-Xclang", OsString, CanBeSeparated(b'='), XClang),
     take_arg!("-add-plugin", OsString, Separated, PassThrough),
     take_arg!("-debug-info-kind", OsString, Concatenated(b'='), PassThrough),
     take_arg!("-dependency-dot", OsString, Separated, TooHard),
@@ -883,6 +883,10 @@ mod test {
             a.preprocessor_args
         );
         assert_eq!(ovec!["-Xclang", "-emit-pch"], a.common_args);
+        assert_eq!(
+            Some(OsString::from("-emit-pch")),
+            a.too_hard_for_preprocessor_cache_mode
+        );
     }
 
     #[test]
@@ -1019,6 +1023,47 @@ mod test {
             ovec![std::env::current_dir().unwrap().join("plugin.so")],
             a.extra_hash_files
         );
+    }
+
+    #[test]
+    fn test_parse_xclang_joined() {
+        let a = parses!(
+            "-c",
+            "foo.c",
+            "-o",
+            "foo.o",
+            "-Xclang=-fsanitize-ignorelist=list.txt",
+            "-Xclang=-emit-pch"
+        );
+        assert_eq!(
+            ovec![
+                "-Xclang",
+                "-fsanitize-ignorelist=list.txt",
+                "-Xclang",
+                "-emit-pch"
+            ],
+            a.common_args
+        );
+        assert_eq!(
+            ovec![std::env::current_dir().unwrap().join("list.txt")],
+            a.extra_hash_files
+        );
+        assert_eq!(
+            Some(OsString::from("-emit-pch")),
+            a.too_hard_for_preprocessor_cache_mode
+        );
+
+        assert_eq!(
+            CompilerArguments::CannotCache(
+                "Can't handle UnknownFlag arguments with -Xclang",
+                Some("-broken".to_string())
+            ),
+            parse_arguments_(stringvec!["-c", "foo.c", "-o", "foo.o", "-Xclang=-broken"])
+        );
+
+        // Not the joined form, so still an unknown flag.
+        let a = parses!("-c", "foo.c", "-o", "foo.o", "-Xclangfoo");
+        assert_eq!(ovec!["-Xclangfoo"], a.common_args);
     }
 
     #[test]
