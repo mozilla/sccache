@@ -32,6 +32,7 @@ pub mod memcached;
 pub mod multilevel;
 #[cfg(feature = "oss")]
 pub mod oss;
+pub mod preprocessor_cache;
 pub mod readonly;
 #[cfg(feature = "redis")]
 pub mod redis;
