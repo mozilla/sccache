@@ -978,10 +978,11 @@ fn process_preprocessor_line(
             return Ok(ControlFlow::Break((start, hash_start, true)));
         } else if slice.starts_with(HASH_32_COMMAND_LINE_2_NEWLINE) {
             // Bogus wrong line with #32, instead of regular #1:
-            // Replace the line number with the usual one.
+            // Replace the line number with the usual one, but only in the digest:
+            // `bytes` is also what gets hashed for the object and compiled remotely.
             digest.update(&bytes[hash_start..start]);
-            start += 1;
-            bytes[start..=start + 2].copy_from_slice(b"# 1");
+            digest.update(b"# 1");
+            start += b"# 32".len();
             hash_start = start;
             slice = &bytes[start..];
         }
@@ -2295,6 +2296,33 @@ mod test {
         assert_eq!(&bytes, &original_bytes);
         assert!(success);
         assert_eq!(include_files.len(), 0);
+    }
+
+    #[test]
+    fn test_process_preprocessed_file_keeps_gcc6_line_marker() {
+        // The same bytes can also be source text, as in this raw string.
+        let mut bytes =
+            b"# 1 \"<built-in>\"\nconst char *s = R\"(\n# 32 \"<command-line>\" 2\n)\";\n".to_vec();
+        let original_bytes = bytes.clone();
+        let mut include_files = HashMap::new();
+
+        let success = process_preprocessed_file(
+            Path::new("tests/test.c"),
+            Path::new(""),
+            &mut bytes,
+            &mut include_files,
+            PreprocessorCacheModeConfig::activated(),
+            std::time::SystemTime::now(),
+            PanicFs,
+        )
+        .unwrap();
+
+        assert_eq!(
+            String::from_utf8_lossy(&bytes),
+            String::from_utf8_lossy(&original_bytes)
+        );
+        assert!(success);
+        assert!(include_files.is_empty());
     }
 
     #[test]
