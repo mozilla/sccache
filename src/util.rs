@@ -26,7 +26,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::env::consts::DLL_EXTENSION;
 use std::ffi::{OsStr, OsString};
-use std::hash::Hasher;
+use std::hash::{Hash, Hasher};
 use std::io::prelude::*;
 use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
@@ -67,6 +67,10 @@ fn read_chunks<R: Read + ?Sized>(reader: &mut R, f: impl FnMut(&[u8])) -> Result
     std::io::copy(reader, &mut Chunks(f))?;
     Ok(())
 }
+
+/// BLAKE3 `derive_key` context for directories, so that no file contents can hash
+/// the same as a directory.
+const DIRECTORY_DIGEST_CONTEXT: &str = "mozilla/sccache 2026-12-29 directory digest";
 
 #[derive(Clone)]
 pub struct Digest {
@@ -129,10 +133,17 @@ impl Digest {
                 let mut entries = Vec::new();
                 Self::collect_dir_entries(&path, &mut entries)?;
                 entries.sort();
+                digest.inner = blake3_Hasher::new_derive_key(DIRECTORY_DIGEST_CONTEXT);
                 for entry in &entries {
                     let rel = entry.strip_prefix(&path).unwrap_or(entry);
-                    digest.delimiter(rel.to_string_lossy().as_bytes());
-                    digest.update_from_file(entry)?;
+                    // The raw bytes with a length prefix, then a fixed-size digest:
+                    // file contents can't pass for the start of the next entry.
+                    rel.as_os_str().hash(&mut HashToDigest {
+                        digest: &mut digest,
+                    });
+                    let mut contents = Digest::new();
+                    contents.update_from_file(entry)?;
+                    digest.update(contents.finish().as_bytes());
                 }
             } else {
                 digest.update_from_file(&path)?;
@@ -2805,8 +2816,8 @@ mod tests {
     #[tokio::test]
     async fn test_digest_reader_directory_detects_path_change() {
         // Two dirs with identical file *contents* but different file *names*
-        // must hash to different values, because collect_dir_entries mixes
-        // the relative path into the digest as a delimiter.
+        // must hash to different values, because Digest::reader mixes
+        // the relative path into the digest.
         let t1 = tempfile::tempdir().unwrap();
         let t2 = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(t1.path().join("sub")).unwrap();
@@ -2821,6 +2832,69 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(h1, h2);
+    }
+
+    // Regression for https://github.com/mozilla/sccache/issues/3279: different
+    // directories, or a directory and a file, must not share a digest.
+
+    #[tokio::test]
+    async fn test_digest_reader_directory_separates_files() {
+        let t1 = tempfile::tempdir().unwrap();
+        let t2 = tempfile::tempdir().unwrap();
+        std::fs::write(t1.path().join("a"), b"x\0SCCACHE\0b\0y").unwrap();
+        std::fs::write(t2.path().join("a"), b"x").unwrap();
+        std::fs::write(t2.path().join("b"), b"y").unwrap();
+        let pool = tokio::runtime::Handle::current();
+        let h1 = Digest::reader(t1.path().to_path_buf(), &pool)
+            .await
+            .unwrap();
+        let h2 = Digest::reader(t2.path().to_path_buf(), &pool)
+            .await
+            .unwrap();
+        assert_ne!(h1, h2);
+    }
+
+    #[tokio::test]
+    async fn test_digest_reader_directory_differs_from_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("dir");
+        let file = temp.path().join("file");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a"), b"x").unwrap();
+        std::fs::write(&file, b"\0SCCACHE\0a\0x").unwrap();
+        let pool = tokio::runtime::Handle::current();
+        let h1 = Digest::reader(dir, &pool).await.unwrap();
+        let h2 = Digest::reader(file, &pool).await.unwrap();
+        assert_ne!(h1, h2);
+
+        let empty_dir = temp.path().join("empty_dir");
+        let empty_file = temp.path().join("empty_file");
+        std::fs::create_dir(&empty_dir).unwrap();
+        std::fs::write(&empty_file, b"").unwrap();
+        let h1 = Digest::reader(empty_dir, &pool).await.unwrap();
+        let h2 = Digest::reader(empty_file, &pool).await.unwrap();
+        assert_ne!(h1, h2);
+    }
+
+    // macOS refuses to create a file whose name is not valid UTF-8.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn test_digest_reader_directory_separates_non_utf8_names() {
+        #[cfg(unix)]
+        let names = [b"\xfe", b"\xff"]
+            .map(|name| <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name).to_owned());
+        #[cfg(windows)]
+        let names = [0xd800, 0xd801]
+            .map(|unit| <OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[unit]));
+        let pool = tokio::runtime::Handle::current();
+        let mut hashes = Vec::new();
+        for name in names {
+            let temp = tempfile::tempdir().unwrap();
+            std::fs::write(temp.path().join(name), b"x").unwrap();
+            let hash = Digest::reader(temp.path().to_path_buf(), &pool).await;
+            hashes.push(hash.unwrap());
+        }
+        assert_ne!(hashes[0], hashes[1]);
     }
 
     #[test]

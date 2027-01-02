@@ -1548,6 +1548,7 @@ counted_array!(static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("--remap-path-prefix", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("--sysroot", PathBuf, CanBeSeparated(b'='), TooHardPath),
     take_arg!("--target", ArgTarget, CanBeSeparated(b'='), Target),
+    flag!("--test", TooHardFlag),
     take_arg!("--unpretty", OsString, CanBeSeparated(b'='), NotCompilation),
     flag!("--version", NotCompilationFlag),
     take_arg!("--warn", OsString, CanBeSeparated(b'='), PassThrough),
@@ -4039,6 +4040,18 @@ LLVM version: 15.0.2
         args.into_iter().map(OsString::from).collect()
     }
 
+    #[test]
+    fn test_parse_arguments_test_harness() {
+        let f = TestFixture::new();
+        for crate_type in ["lib", "rlib", "staticlib"] {
+            let args = crate_args(crate_type, None, &["--test"]);
+            assert_eq!(
+                parse_arguments(&args, f.tempdir.path(), &[], TEST_HOST),
+                CompilerArguments::CannotCache("--test", None)
+            );
+        }
+    }
+
     fn proc_macro_args(extra: &[&str]) -> Vec<OsString> {
         crate_args("proc-macro", Some("linker"), extra)
     }
@@ -4303,7 +4316,7 @@ LLVM version: 15.0.2
     #[test_case("-g" ; "debuginfo")]
     #[test_case("-O" ; "optimize")]
     #[test_case("-v" ; "verbose")]
-    #[test_case("--test" ; "long flag")]
+    #[test_case("--verbose" ; "long flag")]
     fn test_parse_arguments_value_less_flags(flag: &str) {
         parses!(
             "--crate-name",
