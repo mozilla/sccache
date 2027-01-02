@@ -18,6 +18,7 @@ use byteorder::{BigEndian, ByteOrder};
 use fs::File;
 use fs_err as fs;
 use memchr::memmem;
+use object::read::ReadCache;
 use object::read::archive::ArchiveFile;
 use object::read::macho::{FatArch, MachOFatFile32, MachOFatFile64};
 use object::{Object as _, ObjectSection as _};
@@ -27,6 +28,7 @@ use std::cell::Cell;
 use std::env::consts::DLL_EXTENSION;
 use std::ffi::{OsStr, OsString};
 use std::hash::{Hash, Hasher};
+use std::io::SeekFrom;
 use std::io::prelude::*;
 use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
@@ -473,30 +475,10 @@ pub async fn hash_all_archives(
     let iter = files.iter().map(|path| {
         let path = path.clone();
         pool.spawn_blocking(move || -> Result<String> {
-            let mut m = Digest::new();
             let archive_file = File::open(&path)
                 .with_context(|| format!("Failed to open file for hashing: {:?}", path))?;
-            // SAFETY: the mapping is private and read-only, so we never see our
-            // own writes. Truncating the file while it is mapped would raise
-            // SIGBUS; these are toolchain archives, not files rewritten while
-            // a compile that uses them is hashing them.
-            let archive_mmap =
-                unsafe { memmap2::MmapOptions::new().map_copy_read_only(&archive_file)? };
-
-            if let Ok(fat) = MachOFatFile32::parse(&*archive_mmap) {
-                for arch in fat.arches() {
-                    hash_regular_archive(&mut m, arch.data(&*archive_mmap)?)?;
-                }
-            } else if let Ok(fat) = MachOFatFile64::parse(&*archive_mmap) {
-                for arch in fat.arches() {
-                    hash_regular_archive(&mut m, arch.data(&*archive_mmap)?)?;
-                }
-            } else {
-                // Not a FatHeader at all, regular archive.
-                hash_regular_archive(&mut m, &archive_mmap)?;
-            }
-
-            Ok(m.finish())
+            hash_archive(&archive_file, archive_file.metadata()?.len())
+                .with_context(|| format!("Failed to hash archive: {:?}", path))
         })
     });
 
@@ -549,12 +531,66 @@ fn rustc_metadata_section(data: &[u8]) -> Option<&[u8]> {
     section.data().ok().filter(|bytes| !bytes.is_empty())
 }
 
-fn hash_regular_archive(m: &mut Digest, data: &[u8]) -> Result<()> {
-    let archive = ArchiveFile::parse(data)?;
+fn hash_archive(file: &File, file_len: u64) -> Result<String> {
+    let cache = ReadCache::new(file);
+    let mut m = Digest::new();
+    let mut hash_fat_arch = |(offset, size): (u64, u64)| -> Result<()> {
+        if offset.checked_add(size).is_none_or(|end| end > file_len) {
+            bail!("Invalid fat arch offset or size");
+        }
+        hash_regular_archive(&mut m, file, &cache, offset, size)
+    };
+
+    if let Ok(fat) = MachOFatFile32::parse(&cache) {
+        for arch in fat.arches() {
+            hash_fat_arch(arch.file_range())?;
+        }
+    } else if let Ok(fat) = MachOFatFile64::parse(&cache) {
+        for arch in fat.arches() {
+            hash_fat_arch(arch.file_range())?;
+        }
+    } else {
+        // Not a FatHeader at all, regular archive.
+        hash_regular_archive(&mut m, file, &cache, 0, file_len)?;
+    }
+
+    Ok(m.finish())
+}
+
+fn hash_regular_archive(
+    m: &mut Digest,
+    mut file: &File,
+    cache: &ReadCache<&File>,
+    base_offset: u64,
+    archive_len: u64,
+) -> Result<()> {
+    let archive = ArchiveFile::parse(cache.range(base_offset, archive_len))?;
     for entry in archive.members() {
         let entry = entry?;
         m.update(entry.name());
-        m.update(entry.data(data)?);
+        if entry.is_thin() {
+            continue;
+        }
+        let (offset, size) = entry.file_range();
+        if offset.checked_add(size).is_none_or(|end| end > archive_len) {
+            bail!("Archive member size is too large");
+        }
+        if size == 0 {
+            continue;
+        }
+        let abs_offset = base_offset
+            .checked_add(offset)
+            .context("Archive member offset overflow")?;
+        file.seek(SeekFrom::Start(abs_offset))?;
+        let mut reader = file.take(size);
+        read_chunks(&mut reader, |chunk| m.update(chunk))?;
+        if reader.limit() != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Archive truncated while hashing",
+            )
+            .into());
+        }
     }
     Ok(())
 }
@@ -1838,7 +1874,7 @@ pub(crate) fn make_fifo(path: &Path) {
 mod tests {
     use super::{
         Digest, OsStrExt, TimeMacroFinder, exit_status_from_code, hash_all_archives,
-        hash_all_externs, resolve_compiler_avoiding_wrapper,
+        hash_all_externs, hash_archive, resolve_compiler_avoiding_wrapper,
     };
     use crate::test::utils::single_threaded_runtime;
     use object::write::Object as WriteObject;
@@ -1951,6 +1987,168 @@ mod tests {
             format!("{err:#}").contains("missing.lib"),
             "the error should name the file that failed: {err:#}"
         );
+    }
+
+    fn fat_archive(is_64: bool, slices: &[&[u8]]) -> Vec<u8> {
+        let (magic, arch_size) = if is_64 {
+            (object::macho::FAT_MAGIC_64, 32)
+        } else {
+            (object::macho::FAT_MAGIC, 20)
+        };
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&magic.to_be_bytes());
+        buf.extend_from_slice(&(slices.len() as u32).to_be_bytes());
+        let mut offset = 8 + slices.len() * arch_size;
+        for slice in slices {
+            buf.extend_from_slice(&[0; 8]);
+            if is_64 {
+                buf.extend_from_slice(&(offset as u64).to_be_bytes());
+                buf.extend_from_slice(&(slice.len() as u64).to_be_bytes());
+                buf.extend_from_slice(&[0; 8]);
+            } else {
+                buf.extend_from_slice(&(offset as u32).to_be_bytes());
+                buf.extend_from_slice(&(slice.len() as u32).to_be_bytes());
+                buf.extend_from_slice(&[0; 4]);
+            }
+            offset += slice.len();
+        }
+        for slice in slices {
+            buf.extend_from_slice(slice);
+        }
+        buf
+    }
+
+    #[test]
+    fn test_hash_all_archives_hashes_members_ignoring_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let even = vec![0x5a; 9 * 1024];
+        let a = coff_archive(&[
+            ("odd.o/", b"abc"),
+            ("#1/5", b"bsd.oxyz"),
+            ("even.o/", &even),
+            ("empty.o/", b""),
+        ]);
+        let mut b = a.clone();
+        // Change the timestamp in the first member header.
+        b[8 + 16..8 + 26].copy_from_slice(b"1700000000");
+
+        let path_a = dir.path().join("a.a");
+        let path_b = dir.path().join("b.a");
+        std::fs::write(&path_a, &a).unwrap();
+        std::fs::write(&path_b, &b).unwrap();
+
+        let mut expected = Digest::new();
+        expected.update(b"odd.oabcbsd.oxyzeven.o");
+        expected.update(&even);
+        expected.update(b"empty.o");
+        let expected = expected.finish();
+
+        let runtime = single_threaded_runtime();
+        let hashes = runtime
+            .block_on(hash_all_archives(&[path_a, path_b], runtime.handle()))
+            .unwrap();
+        assert_eq!(hashes, vec![expected.clone(), expected]);
+    }
+
+    #[test]
+    fn test_hash_all_archives_fat_universal() {
+        let dir = tempfile::tempdir().unwrap();
+        let slice1 = coff_archive(&[("x86.o/", b"one")]);
+        let slice2 = coff_archive(&[("arm.o/", b"two!")]);
+        let fat32 = dir.path().join("fat32.a");
+        let fat64 = dir.path().join("fat64.a");
+        std::fs::write(&fat32, fat_archive(false, &[&slice1, &slice2])).unwrap();
+        std::fs::write(&fat64, fat_archive(true, &[&slice2, &slice1])).unwrap();
+
+        let mut expected32 = Digest::new();
+        expected32.update(b"x86.oonearm.otwo!");
+        let mut expected64 = Digest::new();
+        expected64.update(b"arm.otwo!x86.oone");
+
+        let runtime = single_threaded_runtime();
+        let hashes = runtime
+            .block_on(hash_all_archives(&[fat32, fat64], runtime.handle()))
+            .unwrap();
+        assert_eq!(hashes, vec![expected32.finish(), expected64.finish()]);
+    }
+
+    #[test]
+    fn test_hash_all_archives_thin() {
+        let dir = tempfile::tempdir().unwrap();
+        // Thin archive headers carry the external file's size, which may exceed
+        // the archive file itself, while member data is empty.
+        let mut thin = b"!<thin>\n".to_vec();
+        for (name, size) in [("first.o/", "99999"), ("second.o/", "4")] {
+            let mut header = [b' '; 60];
+            header[..name.len()].copy_from_slice(name.as_bytes());
+            header[48..48 + size.len()].copy_from_slice(size.as_bytes());
+            header[58..].copy_from_slice(b"`\n");
+            thin.extend_from_slice(&header);
+        }
+        let path = dir.path().join("thin.a");
+        std::fs::write(&path, &thin).unwrap();
+
+        let mut expected = Digest::new();
+        expected.update(b"first.osecond.o");
+
+        let runtime = single_threaded_runtime();
+        let hashes = runtime
+            .block_on(hash_all_archives(&[path], runtime.handle()))
+            .unwrap();
+        assert_eq!(hashes, vec![expected.finish()]);
+    }
+
+    #[test]
+    fn test_hash_all_archives_rejects_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let slice = coff_archive(&[("a.o/", b"abcd")]);
+
+        let mut member_past_eof = slice.clone();
+        member_past_eof.pop();
+
+        // Removing only the trailing pad byte leaves the odd-sized member intact,
+        // so this isolates the fat architecture bounds check.
+        let odd_slice = coff_archive(&[("a.o/", b"abc")]);
+        let mut fat32_past_eof = fat_archive(false, &[&odd_slice]);
+        fat32_past_eof.pop();
+
+        // Slice 1's member extends past slice 1's end even though those bytes
+        // still lie inside slice 2 of the outer file.
+        let mut spill_slice = slice.clone();
+        spill_slice.truncate(spill_slice.len() - 2);
+        let fat_slice_spill =
+            fat_archive(false, &[&spill_slice, &coff_archive(&[("b.o/", b"efgh")])]);
+
+        let runtime = single_threaded_runtime();
+        for (name, data) in [
+            ("member_eof.a", member_past_eof.as_slice()),
+            ("fat32_eof.a", &fat32_past_eof),
+            ("fat_spill.a", &fat_slice_spill),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, data).unwrap();
+            let err = runtime
+                .block_on(hash_all_archives(&[path], runtime.handle()))
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains(name),
+                "the error should name the file that failed: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_hash_archive_rejects_short_member_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = coff_archive(&[("a.o/", b"abcd")]);
+        let path = dir.path().join("truncated.a");
+        // Simulate truncation after reading the file length.
+        std::fs::write(&path, &full[..full.len() - 2]).unwrap();
+        let file = fs_err::File::open(&path).unwrap();
+
+        let err = hash_archive(&file, full.len() as u64).unwrap_err();
+        let io_err = err.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(io_err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
