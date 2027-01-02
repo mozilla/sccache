@@ -84,7 +84,6 @@ libc = "0.2.153"
 linked-hash-map = "0.5"
 log = "0.4"
 memchr = "2"
-memmap2 = "0.9.4"
 mime = "0.3"
 object = "0.40"
 opendal = { version = "0.59.4", optional = true, default-features = false }
